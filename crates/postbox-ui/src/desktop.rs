@@ -1445,6 +1445,21 @@ impl PostboxShell {
         self.sync_after_vm_change(window, cx);
     }
 
+    /// Points the palette list widget at the view model's selected row, so a `j`/`k` move
+    /// repaints the same row the view model will act on.
+    fn sync_palette_widget_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.vm.palette_open() || self.palette_state.read(cx).matched_count() == 0 {
+            return;
+        }
+        let Some((section, row)) = self.vm.palette_selected_section_row() else {
+            return;
+        };
+        let target = IndexPath::new(row).section(section);
+        self.palette_state.update(cx, |state, cx| {
+            state.set_selected_index(Some(target), window, cx);
+        });
+    }
+
     fn dispatch_vm_action(
         &mut self,
         action: PbAction,
@@ -1465,25 +1480,27 @@ impl PostboxShell {
                 self.vm.handle_action(PbAction::PageUpMessages, now);
                 self.sync_after_vm_change(window, cx);
             }
-            // Every way of moving the palette highlight ends the same way: the view model
-            // moves, then the list widget is told the new row so the render agrees.
-            PbAction::MoveViewUp
-            | PbAction::MoveViewDown
-            | PbAction::PaletteNext
-            | PbAction::PalettePrev => {
-                let moved = match action {
-                    PbAction::MoveViewUp | PbAction::PalettePrev => self.vm.palette_move_view_up(),
-                    _ => self.vm.palette_move_view_down(),
+            PbAction::MoveViewUp | PbAction::MoveViewDown => {
+                let moved = if matches!(action, PbAction::MoveViewUp) {
+                    self.vm.palette_move_view_up()
+                } else {
+                    self.vm.palette_move_view_down()
                 };
-                if moved
-                    && self.palette_state.read(cx).matched_count() > 0
-                    && let Some((section, row)) = self.vm.palette_selected_section_row()
-                {
-                    let target = IndexPath::new(row).section(section);
-                    self.palette_state.update(cx, |state, cx| {
-                        state.set_selected_index(Some(target), window, cx);
-                    });
+                if moved {
+                    self.sync_palette_widget_selection(window, cx);
                 }
+                self.sync_after_vm_change(window, cx);
+            }
+            // `j`/`k`/`Ctrl+N`/`Ctrl+P` walk the open list whatever its mode, so they use the
+            // list's own cursor rather than the sort-views account reorder.
+            PbAction::PaletteNext => {
+                self.vm.palette_next();
+                self.sync_palette_widget_selection(window, cx);
+                self.sync_after_vm_change(window, cx);
+            }
+            PbAction::PalettePrev => {
+                self.vm.palette_prev();
+                self.sync_palette_widget_selection(window, cx);
                 self.sync_after_vm_change(window, cx);
             }
             // Recording and dictation capture the microphone, so every action path (tests,

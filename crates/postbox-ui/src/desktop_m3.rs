@@ -932,11 +932,8 @@ impl PostboxShell {
         for (span_ix, span) in spans.iter().enumerate() {
             let base_id = format!("{id_prefix}-md-{ix}-{block_ix}-{line_ix}-{span_ix}");
             match span {
-                postbox_media::mrkdwn::MrkdwnSpan::Text(text) => {
-                    parts.extend(self.render_slack_text_run(
-                        msg, ix, text, style, emoji_ix, &base_id,
-                    ))
-                }
+                postbox_media::mrkdwn::MrkdwnSpan::Text(text) => parts
+                    .extend(self.render_slack_text_run(msg, ix, text, style, emoji_ix, &base_id)),
                 postbox_media::mrkdwn::MrkdwnSpan::Bold(text) => {
                     parts.push(
                         div()

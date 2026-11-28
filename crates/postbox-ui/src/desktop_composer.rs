@@ -236,6 +236,8 @@ impl PostboxShell {
                 IconName::Hash,
                 |this, window, cx| {
                     this.close_composer_menu();
+                    this.sync_selections_to_vm(cx);
+                    this.refresh_giphy_key_availability();
                     this.vm.open_giphy_picker();
                     this.sync_after_vm_change(window, cx);
                 },
@@ -266,6 +268,7 @@ impl PostboxShell {
                 IconName::FaceSlightlySmiling,
                 |this, window, cx| {
                     this.close_composer_menu();
+                    this.sync_selections_to_vm(cx);
                     this.vm.open_insert_emoji_picker();
                     this.sync_after_vm_change(window, cx);
                 },

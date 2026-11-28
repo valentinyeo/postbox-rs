@@ -31,7 +31,7 @@ use postbox_keymap::{
 };
 use postbox_media::drain::MediaItemStatus;
 use postbox_store::{MessageCursor, Store, StoreError};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -211,6 +211,7 @@ pub struct PostboxViewModel {
 
     pub(crate) chats: Vec<Chat>,
     selected_chat_idx: Option<usize>,
+    last_fetched_chat_ts: HashMap<ChatKey, String>,
     bulk_selected: BTreeSet<ChatKey>,
     pub(crate) drafts: BTreeMap<ChatKey, Draft>,
 
@@ -325,6 +326,7 @@ impl PostboxViewModel {
             search_filter: String::new(),
             chats: Vec::new(),
             selected_chat_idx: None,
+            last_fetched_chat_ts: HashMap::new(),
             bulk_selected: BTreeSet::new(),
             drafts,
             messages: Vec::new(),
@@ -1311,6 +1313,36 @@ impl PostboxViewModel {
             self.load_active_draft();
         }
         self.refresh_messages();
+        if let Some(selected) = self.selected_chat().cloned()
+            && (chat_changed || self.chat_has_unfetched_newer_messages(&selected))
+        {
+            self.emit_fetch_chat_messages(&selected);
+        }
+    }
+
+    fn emit_fetch_chat_messages(&mut self, chat: &Chat) {
+        self.last_fetched_chat_ts
+            .insert(chat.key.clone(), chat.last_msg_ts.clone());
+        self.emit_sync_command(SyncCommand::FetchChatMessages {
+            chat: chat.key.clone(),
+            limit: OLDER_PAGE_LIMIT,
+        });
+    }
+
+    fn chat_has_unfetched_newer_messages(&self, chat: &Chat) -> bool {
+        if chat.last_msg_ts.is_empty()
+            || self
+                .last_fetched_chat_ts
+                .get(&chat.key)
+                .is_some_and(|ts| ts == &chat.last_msg_ts)
+        {
+            return false;
+        }
+        let Some(newest) = self.messages.last() else {
+            return true;
+        };
+        postbox_core::views::compare_message_order(&chat.last_msg_ts, "", &newest.ts, "")
+            == std::cmp::Ordering::Greater
     }
 
     fn effective_replies_fold(&self, chat: &Chat) -> bool {
@@ -1500,6 +1532,12 @@ impl PostboxViewModel {
         self.user_viewed = true;
         if self.selected_chat_idx == Some(idx) {
             self.maybe_mark_selected_chat_read();
+            if let Some(chat) = self.chats.get(idx).cloned()
+                && (!self.last_fetched_chat_ts.contains_key(&chat.key)
+                    || self.chat_has_unfetched_newer_messages(&chat))
+            {
+                self.emit_fetch_chat_messages(&chat);
+            }
             return true;
         }
         self.persist_active_draft();
@@ -1524,10 +1562,8 @@ impl PostboxViewModel {
         self.load_active_draft();
         self.refresh_messages();
         self.maybe_mark_selected_chat_read();
-        self.emit_sync_command(SyncCommand::FetchChatMessages {
-            chat: key,
-            limit: OLDER_PAGE_LIMIT,
-        });
+        let chat = self.chats[idx].clone();
+        self.emit_fetch_chat_messages(&chat);
         self.scroll_to_latest_pending = true;
         self.observe_dictation_context();
         true
@@ -4028,6 +4064,109 @@ mod tests {
             assert!(vm.take_pending_external_url().is_none());
             assert!(vm.status_notice().unwrap().contains("POSTBOX_HUB_URL"));
         }
+    }
+
+    #[test]
+    fn refresh_chats_fetches_restored_or_fallback_selection() {
+        for remembered in [None, Some(ChatKey::new(Provider::Slack, "T1", "C-eng"))] {
+            let store = seeded_store();
+            store
+                .set_view_selected_chat("all", remembered.as_ref())
+                .unwrap();
+            let mut vm =
+                PostboxViewModel::new_uninitialized(store, Keymap::postbox_defaults(), "0.1.0");
+
+            vm.refresh_chats();
+
+            let selected = vm.selected_chat().unwrap().key.clone();
+            if let Some(remembered) = remembered {
+                assert_eq!(selected, remembered);
+            }
+            let fetches: Vec<_> = vm
+                .take_emitted_sync_commands()
+                .into_iter()
+                .filter(|cmd| matches!(cmd, SyncCommand::FetchChatMessages { .. }))
+                .collect();
+            assert_eq!(
+                fetches,
+                vec![SyncCommand::FetchChatMessages {
+                    chat: selected,
+                    limit: OLDER_PAGE_LIMIT,
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn chats_updated_fetches_newer_selected_chat_once() {
+        let mut vm = PostboxViewModel::new(seeded_store(), Keymap::postbox_defaults(), "0.1.0");
+        vm.take_emitted_sync_commands();
+        let mut chat = vm.selected_chat().unwrap().clone();
+        chat.last_msg_ts = "2025-01-15T12:00:00.1Z".into();
+        vm.store.upsert_chat(&chat, 101).unwrap();
+
+        vm.apply_sync_event(SyncEvent::ChatsUpdated { reset: false });
+
+        assert_eq!(
+            vm.take_emitted_sync_commands()
+                .iter()
+                .filter(|cmd| matches!(
+                    cmd,
+                    SyncCommand::FetchChatMessages { chat: key, limit }
+                        if key == &chat.key && *limit == OLDER_PAGE_LIMIT
+                ))
+                .count(),
+            1
+        );
+        // A folded reaction or filtered stub may leave the newest visible message unchanged.
+        assert_ne!(vm.messages.last().unwrap().ts, chat.last_msg_ts);
+        vm.apply_sync_event(SyncEvent::ChatsUpdated { reset: false });
+        assert!(
+            !vm.take_emitted_sync_commands()
+                .iter()
+                .any(|cmd| matches!(cmd, SyncCommand::FetchChatMessages { .. }))
+        );
+    }
+
+    #[test]
+    fn reselecting_chat_fetches_unfetched_or_newer_messages_once() {
+        for never_fetched in [false, true] {
+            let mut vm = PostboxViewModel::new(seeded_store(), Keymap::postbox_defaults(), "0.1.0");
+            vm.take_emitted_sync_commands();
+            let idx = vm.selected_chat_idx.unwrap();
+            if never_fetched {
+                vm.last_fetched_chat_ts.clear();
+            } else {
+                vm.chats[idx].last_msg_ts = "2025-01-15T12:00:01Z".into();
+            }
+            let key = vm.chats[idx].key.clone();
+
+            assert!(vm.select_chat_index(idx));
+            assert!(vm.take_emitted_sync_commands().iter().any(|cmd| matches!(
+                cmd,
+                SyncCommand::FetchChatMessages { chat, limit }
+                    if chat == &key && *limit == OLDER_PAGE_LIMIT
+            )));
+            assert!(vm.select_chat_index(idx));
+            assert!(
+                !vm.take_emitted_sync_commands()
+                    .iter()
+                    .any(|cmd| matches!(cmd, SyncCommand::FetchChatMessages { .. }))
+            );
+        }
+    }
+
+    #[test]
+    fn selected_chat_refetch_uses_newest_message_and_handles_empty_history() {
+        let mut vm = PostboxViewModel::new(seeded_store(), Keymap::postbox_defaults(), "0.1.0");
+        let mut chat = vm.selected_chat().unwrap().clone();
+        vm.last_fetched_chat_ts.clear();
+        assert_eq!(vm.messages.last().unwrap().ts, chat.last_msg_ts);
+        assert!(!vm.chat_has_unfetched_newer_messages(&chat));
+        vm.messages.clear();
+        assert!(vm.chat_has_unfetched_newer_messages(&chat));
+        chat.last_msg_ts.clear();
+        assert!(!vm.chat_has_unfetched_newer_messages(&chat));
     }
 
     #[test]

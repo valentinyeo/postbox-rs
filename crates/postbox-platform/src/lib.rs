@@ -70,7 +70,7 @@ pub use update_source::{MockReleaseSource, ReleaseSource, manifest_from_file};
 pub use updater::{
     ArchiveExtractor, AtomicReplacer, InstallReport, NativeReplacer, PlainFileExtractor,
     ProcessRelauncher, Relauncher, StagedUpdate, UpdateError, cleanup_backup, commit, discard,
-    install, stage, stage_release, swap_with_rollback, verify_download,
+    discard_replaced, install, stage, stage_release, swap_with_rollback, verify_download,
 };
 pub use video::{
     MockVideoBackend, MockVideoConfig, MockVideoSession, THUMBNAIL_SEEK_MS, VideoAudioChunk,
@@ -111,7 +111,7 @@ pub enum PlatformError {
     AudioError(String),
     #[error("video_error: {0}")]
     VideoError(String),
-    #[error("io_error")]
+    #[error("io_error: {0}")]
     Io(#[from] std::io::Error),
 }
 

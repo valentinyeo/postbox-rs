@@ -33,6 +33,10 @@ pub const STAGED_SUFFIX: &str = ".staged";
 pub const PENDING_SUFFIX: &str = ".staged.exe";
 /// Suffix of the live binary moved aside just before the swap.
 pub const BACKUP_SUFFIX: &str = ".old";
+/// Prefix of the fallback backup used while `*.old` is still locked.
+pub const BACKUP_FALLBACK_PREFIX: &str = ".old.";
+/// How many PID-tagged fallback names `commit` tries before giving up.
+const BACKUP_FALLBACK_ATTEMPTS: usize = 16;
 /// Name of the executable inside the release zip and of the installed binary.
 pub const EXE_ASSET_NAME: &str = "postbox.exe";
 
@@ -151,8 +155,48 @@ pub fn backup_exe_path(install_dir: &Path, exe_name: &str) -> PathBuf {
 }
 
 /// Best-effort cleanup of the previous executable after an update relaunch.
+///
+/// A backup a still-exiting process or an AV scanner holds open stays on disk, which is why
+/// every removal here ignores errors. The PID-tagged fallbacks left by a run that could not
+/// use `postbox.exe.old` are removed too, so they never pile up beside the install.
 pub fn cleanup_backup(install_dir: &Path, exe_name: &str) {
     let _ = std::fs::remove_file(backup_exe_path(install_dir, exe_name));
+    for path in fallback_backup_paths(install_dir, exe_name) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Every `postbox.exe.old.*` fallback backup beside the live binary.
+fn fallback_backup_paths(install_dir: &Path, exe_name: &str) -> Vec<PathBuf> {
+    let prefix = format!("{exe_name}{BACKUP_FALLBACK_PREFIX}");
+    let Ok(entries) = std::fs::read_dir(install_dir) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&prefix))
+        })
+        .collect()
+}
+
+/// A `postbox.exe.old.<pid>` path that does not exist yet, plus a counted suffix if needed.
+fn unique_backup_path(install_dir: &Path, exe_name: &str, pid: u32) -> Option<PathBuf> {
+    for attempt in 0..BACKUP_FALLBACK_ATTEMPTS {
+        let name = if attempt == 0 {
+            format!("{exe_name}{BACKUP_FALLBACK_PREFIX}{pid}")
+        } else {
+            format!("{exe_name}{BACKUP_FALLBACK_PREFIX}{pid}.{attempt}")
+        };
+        let candidate = install_dir.join(name);
+        if !candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 /// Verifies downloaded bytes against the manifest before anything is extracted.
@@ -313,10 +357,29 @@ pub fn discard(staged: &StagedUpdate) {
     let _ = std::fs::remove_file(&staged.pending_exe);
 }
 
+/// Deletes the files of a superseded staged release, skipping any path the new release now
+/// owns.
+///
+/// Both releases usually live at the same names beside the install directory, and the newer
+/// one has already overwritten them, so removing by name would delete the fresh download.
+pub fn discard_replaced(previous: &StagedUpdate, current: &StagedUpdate) {
+    for path in [&previous.staged_archive, &previous.pending_exe] {
+        if path == &current.staged_archive || path == &current.pending_exe {
+            continue;
+        }
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// Steps 4-6: move the live binary aside, move the staged one in and clean up.
 ///
 /// A failed swap restores the backup. If restoring also fails, the error reports the backup
 /// path so the previous executable can be recovered.
+///
+/// Moving the running binary to `postbox.exe.old` needs that name free. When an earlier
+/// `postbox.exe.old` is still held by the process that is exiting, or by an AV scanner, the
+/// move fails and so would the install, so the live binary goes to a PID-tagged fallback
+/// beside it instead and the swap carries on.
 pub fn commit(
     staged: &StagedUpdate,
     replacer: &dyn AtomicReplacer,
@@ -325,11 +388,9 @@ pub fn commit(
         return Err(UpdateError::MissingExecutable);
     }
     let live = staged.install_dir.join(&staged.exe_name);
-    let backup = backup_exe_path(&staged.install_dir, &staged.exe_name);
+    let mut backup = backup_exe_path(&staged.install_dir, &staged.exe_name);
     if live.exists() {
-        let _ = std::fs::remove_file(&backup);
-        // Windows permits renaming a running executable, but not replacing it in place.
-        replacer.replace(&live, &backup)?;
+        backup = move_aside(replacer, staged, &live, &backup)?;
     }
 
     swap_with_rollback(replacer, &staged.pending_exe, &live, &backup)?;
@@ -342,6 +403,34 @@ pub fn commit(
         backup: backup.exists().then_some(backup),
         installed_exe: live,
     })
+}
+
+/// Moves the live binary to `backup`, falling back to a unique name when that one is taken.
+fn move_aside(
+    replacer: &dyn AtomicReplacer,
+    staged: &StagedUpdate,
+    live: &Path,
+    backup: &Path,
+) -> Result<PathBuf, UpdateError> {
+    let _ = std::fs::remove_file(backup);
+    let first = replacer.replace(live, backup);
+    match first {
+        Ok(()) => Ok(backup.to_path_buf()),
+        // A stale backup still on disk is the only reason to look for another name: without
+        // one, the failure is real and the install reports it instead of swapping blind.
+        Err(err) if backup.exists() => {
+            let fallback = unique_backup_path(
+                &staged.install_dir,
+                &staged.exe_name,
+                std::process::id(),
+            )
+            .ok_or_else(|| UpdateError::Io(err.to_string()))?;
+            let _ = std::fs::remove_file(&fallback);
+            replacer.replace(live, &fallback)?;
+            Ok(fallback)
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// Runs the whole install with injected pieces and no network.
@@ -507,6 +596,39 @@ mod tests {
                 self.fail_calls.contains(&calls.len())
             };
             if should_fail {
+                return Err(PlatformError::OsUnavailable);
+            }
+            assert!(
+                !target.exists(),
+                "the running exe must be moved aside first"
+            );
+            std::fs::rename(staged, target)?;
+            Ok(())
+        }
+    }
+
+    /// Refuses to move onto `locked`, the way Windows refuses a backup an exiting process or
+    /// an AV scanner still holds, and records every call it was asked to make.
+    struct LockedBackupReplacer {
+        calls: Mutex<Vec<(PathBuf, PathBuf)>>,
+        locked: PathBuf,
+    }
+
+    impl LockedBackupReplacer {
+        fn new(locked: &Path) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                locked: locked.to_path_buf(),
+            }
+        }
+    }
+
+    impl AtomicReplacer for LockedBackupReplacer {
+        fn replace(&self, staged: &Path, target: &Path) -> Result<(), PlatformError> {
+            if let Ok(mut calls) = self.calls.lock() {
+                calls.push((staged.to_path_buf(), target.to_path_buf()));
+            }
+            if target == self.locked {
                 return Err(PlatformError::OsUnavailable);
             }
             assert!(
@@ -966,6 +1088,120 @@ mod tests {
         let staged = stage_release(&asset, bytes, &dir, "postbox.exe").expect("plain stages");
 
         assert_eq!(std::fs::read(&staged.pending_exe).unwrap(), bytes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_locked_backup_falls_back_to_a_unique_pid_tagged_copy() {
+        // An older `postbox.exe.old` still held by the process that is exiting (or by an AV
+        // scanner) cannot be removed and cannot be replaced, which is what fails the install.
+        // The live binary must go to a unique fallback beside it instead.
+        let dir = temp_dir("backupfallback");
+        let live = dir.join("postbox.exe");
+        let backup = backup_exe_path(&dir, "postbox.exe");
+        let bytes = b"new build bytes";
+        std::fs::write(&live, b"old build").unwrap();
+        // A directory stands in for a file another process holds open: `remove_file` fails.
+        std::fs::create_dir(&backup).unwrap();
+        let staged = stage(
+            &asset_for(bytes),
+            bytes,
+            &dir,
+            "postbox.exe",
+            &PlainFileExtractor,
+        )
+        .unwrap();
+
+        let replacer = LockedBackupReplacer::new(&backup);
+        let report = commit(&staged, &replacer).expect("the install still commits");
+
+        assert_eq!(std::fs::read(&live).unwrap(), bytes);
+        let fallback = report.backup.expect("the previous build is kept");
+        assert_ne!(fallback, backup, "it never overwrites the locked backup");
+        let name = fallback.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.starts_with("postbox.exe.old."),
+            "the fallback is PID tagged beside the live binary: {name}"
+        );
+        assert_eq!(fallback.parent(), Some(dir.as_path()));
+        assert_eq!(std::fs::read(&fallback).unwrap(), b"old build");
+        assert!(
+            backup.exists(),
+            "the locked backup is left where it was, never deleted"
+        );
+
+        cleanup_backup(&dir, "postbox.exe");
+        assert!(
+            !fallback.exists(),
+            "the PID-tagged fallback is cleaned up too"
+        );
+        assert_eq!(std::fs::read(&live).unwrap(), bytes);
+        let _ = std::fs::remove_dir(&backup);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_backup_removes_both_backup_names_and_touches_nothing_else() {
+        let dir = temp_dir("cleanupboth");
+        let live = dir.join("postbox.exe");
+        let backup = backup_exe_path(&dir, "postbox.exe");
+        let fallback = dir.join("postbox.exe.old.4321");
+        let second_fallback = dir.join("postbox.exe.old.1234.2");
+        let unrelated = dir.join("postboxctl.exe");
+        let notes = dir.join("notes.txt");
+        for (path, body) in [
+            (&live, b"new build".as_slice()),
+            (&backup, b"old build".as_slice()),
+            (&fallback, b"fallback".as_slice()),
+            (&second_fallback, b"second fallback".as_slice()),
+            (&unrelated, b"ctl".as_slice()),
+            (&notes, b"read me".as_slice()),
+        ] {
+            std::fs::write(path, body).unwrap();
+        }
+
+        cleanup_backup(&dir, "postbox.exe");
+
+        assert!(!backup.exists(), "the plain backup is removed");
+        assert!(!fallback.exists(), "a PID-tagged backup is removed");
+        assert!(!second_fallback.exists(), "a counted backup is removed");
+        assert_eq!(std::fs::read(&live).unwrap(), b"new build");
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"ctl");
+        assert_eq!(std::fs::read(&notes).unwrap(), b"read me");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_backup_move_that_fails_without_a_stale_backup_is_still_an_error() {
+        // The fallback exists for a locked older backup, not for swallowing real failures.
+        let dir = temp_dir("backupnofallback");
+        let live = dir.join("postbox.exe");
+        let bytes = b"new build bytes";
+        std::fs::write(&live, b"old build").unwrap();
+        let staged = stage(
+            &asset_for(bytes),
+            bytes,
+            &dir,
+            "postbox.exe",
+            &PlainFileExtractor,
+        )
+        .unwrap();
+        let replacer = FailingReplacer::new(&[1]);
+
+        let err = commit(&staged, &replacer).expect_err("the failed backup move is reported");
+        assert!(matches!(err, UpdateError::Io(_)), "{err:?}");
+        assert_eq!(std::fs::read(&live).unwrap(), b"old build");
+        assert!(fallback_backup_paths(&dir, "postbox.exe").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_never_looks_outside_the_install_directory() {
+        // A missing directory is a no-op, not an error: the first launch after an update can
+        // happen after the install folder moved.
+        let dir = temp_dir("cleanupmissing");
+        cleanup_backup(&dir, "postbox.exe");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

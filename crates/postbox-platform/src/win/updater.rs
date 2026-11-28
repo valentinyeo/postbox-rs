@@ -22,19 +22,30 @@ fn wide(path: &Path) -> Vec<u16> {
 }
 
 /// `MoveFileExW(from, to, REPLACE_EXISTING | WRITE_THROUGH)`.
+///
+/// The failure keeps the real Win32 reason: the `windows::core::Error` text carries the
+/// system message and the HRESULT, so a locked target or a missing path reads as what it is
+/// instead of a bare `os_unavailable`.
 pub fn move_replace(from: &Path, to: &Path) -> Result<(), PlatformError> {
     let wide_from = wide(from);
     let wide_to = wide(to);
     // SAFETY: both paths are NUL-terminated UTF-16 buffers that outlive the call. The flags
     // make the replacement atomic on one volume and flush it before returning.
-    unsafe {
+    let result = unsafe {
         MoveFileExW(
             PCWSTR(wide_from.as_ptr()),
             PCWSTR(wide_to.as_ptr()),
             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
         )
-    }
-    .map_err(|_| PlatformError::OsUnavailable)
+    };
+    result.map_err(|err| {
+        let message = format!(
+            "MoveFileExW({} -> {}): {err}",
+            from.display(),
+            to.display()
+        );
+        PlatformError::Io(std::io::Error::other(message))
+    })
 }
 
 pub use crate::zip::{ZipEntry, ZipExtractor, extract_entry, find_zip_entry};

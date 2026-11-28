@@ -403,14 +403,20 @@ fn resolve_startup_role(cfg: &StartupConfig, data_dir: &std::path::Path) -> Star
         // The updater relaunch replaces a process that is still exiting, so it waits for the
         // mutex instead of forwarding a focus signal to a window that is about to close.
         if cfg.update_relaunch {
-            return startup_relaunch(
+            let decision = relaunch_decision(startup_relaunch(
                 &exe_path,
                 &user,
                 &registry,
                 &instance,
                 postbox_platform::UPDATE_RELAUNCH_WAIT,
-            )
-            .unwrap_or(StartupRole::Primary { link: None });
+            ));
+            if decision.keep_lock {
+                // Winning the lock makes this process the only Postbox, so the mutex must
+                // outlive `main`; dropping it here would hand single-instance protection to
+                // the next launch while this one is still running.
+                std::mem::forget(instance);
+            }
+            return decision.role;
         }
         let pipe = postbox_platform::win::os::WindowsLinkPipe::new();
         match startup(
@@ -444,6 +450,41 @@ fn resolve_startup_role(cfg: &StartupConfig, data_dir: &std::path::Path) -> Star
             link: link
                 .as_deref()
                 .and_then(|raw| postbox_core::deep_link::parse(raw).ok()),
+        }
+    }
+}
+
+/// What the relaunch handshake decided.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RelaunchDecision {
+    role: StartupRole,
+    /// `true` when this process won the single-instance lock and must hold it until exit.
+    keep_lock: bool,
+}
+
+/// Folds the relaunch handshake into a role and tells the caller whether to keep the lock.
+///
+/// Only a winning `Primary` launch owns the mutex. A `Forwarded` relaunch never took it, and
+/// an OS registration failure must not keep a lock it may not own, so both release it.
+#[cfg_attr(not(all(windows, feature = "desktop")), allow(dead_code))]
+fn relaunch_decision(
+    result: Result<StartupRole, postbox_platform::PlatformError>,
+) -> RelaunchDecision {
+    match result {
+        Ok(role @ StartupRole::Primary { .. }) => RelaunchDecision {
+            role,
+            keep_lock: true,
+        },
+        Ok(role) => RelaunchDecision {
+            role,
+            keep_lock: false,
+        },
+        Err(err) => {
+            eprintln!("postbox: OS registration failed ({err}); starting anyway");
+            RelaunchDecision {
+                role: StartupRole::Primary { link: None },
+                keep_lock: false,
+            }
         }
     }
 }
@@ -553,6 +594,30 @@ mod tests {
         assert_eq!(cfg.db_path, Some(PathBuf::from("custom.db")));
         assert_eq!(cfg.keymap_path, Some(PathBuf::from("keys.json")));
         assert_eq!(cfg.hub_url.as_deref(), Some("http://127.0.0.1:8080"));
+    }
+
+    #[test]
+    fn a_relaunch_keeps_the_lock_only_when_it_wins_it() {
+        let primary = relaunch_decision(Ok(StartupRole::Primary { link: None }));
+        assert!(matches!(primary.role, StartupRole::Primary { .. }));
+        assert!(
+            primary.keep_lock,
+            "a winning relaunch owns the mutex and must leak it"
+        );
+
+        let forwarded = relaunch_decision(Ok(StartupRole::Forwarded { link: None }));
+        assert!(matches!(forwarded.role, StartupRole::Forwarded { .. }));
+        assert!(
+            !forwarded.keep_lock,
+            "a forwarded relaunch never held the mutex"
+        );
+
+        let failed = relaunch_decision(Err(postbox_platform::PlatformError::OsUnavailable));
+        assert!(matches!(failed.role, StartupRole::Primary { link: None }));
+        assert!(
+            !failed.keep_lock,
+            "a failed handshake starts anyway but keeps no lock"
+        );
     }
 
     #[test]

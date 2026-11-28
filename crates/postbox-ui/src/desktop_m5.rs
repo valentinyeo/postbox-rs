@@ -55,8 +55,9 @@ impl PostboxShell {
         self.dictation_timer_task = Some(task);
     }
 
-    /// Renders the live 8-bar `micPill` above the main composer (`for_thread == false`)
-    /// or inside the thread panel footer (`for_thread == true`). Returns `None` when idle.
+    /// Renders the live 8-bar `micPill` inline inside the main composer's action cluster
+    /// (`for_thread == false`) or as the full-width strip inside the thread panel footer
+    /// (`for_thread == true`). Returns `None` when idle.
     pub(crate) fn render_dictation_mic_pill(
         &self,
         for_thread: bool,
@@ -96,6 +97,65 @@ impl PostboxShell {
             );
         }
 
+        let stop_btn = || {
+            div()
+                .id("dictation-stop-btn")
+                .test_support()
+                .w(px(20.0))
+                .h(px(20.0))
+                .rounded(px(RADIUS_CHIP_PX))
+                .bg(rgb(p.muted))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.vm.stop_dictation();
+                    this.sync_after_vm_change(window, cx);
+                }))
+                .child(
+                    div()
+                        .w(px(10.0))
+                        .h(px(10.0))
+                        .rounded(px(2.0))
+                        .bg(rgb(p.destructive)),
+                )
+        };
+        let elapsed_el = || {
+            div()
+                .id("dictation-elapsed")
+                .test_support()
+                .font_family(FONT_MONO)
+                .text_size(px(scaled_px(12.0, scale)))
+                .text_color(rgb(p.foreground))
+                .child(elapsed_label.clone())
+        };
+
+        if !for_thread {
+            // Compact inline pill for the floating composer's action cluster: stop square,
+            // elapsed clock and the live bars. `Ctrl+Enter` / `Esc` keep working through the
+            // dictation key handling, so the pill stays as small as Multibot's.
+            return Some(
+                div()
+                    .id("dictation-mic-pill")
+                    .test_support()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_full()
+                    .bg(rgb(p.secondary))
+                    .border_1()
+                    .border_color(rgb(p.ring))
+                    .child(stop_btn())
+                    .child(elapsed_el())
+                    .child(wave_bars)
+                    .into_any_element(),
+            );
+        }
+
         let pill = div()
             .id("dictation-mic-pill")
             .test_support()
@@ -117,39 +177,8 @@ impl PostboxShell {
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .child(
-                        div()
-                            .id("dictation-stop-btn")
-                            .test_support()
-                            .w(px(20.0))
-                            .h(px(20.0))
-                            .rounded(px(RADIUS_CHIP_PX))
-                            .bg(rgb(p.muted))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.vm.stop_dictation();
-                                this.sync_after_vm_change(window, cx);
-                            }))
-                            .child(
-                                div()
-                                    .w(px(10.0))
-                                    .h(px(10.0))
-                                    .rounded(px(2.0))
-                                    .bg(rgb(p.destructive)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("dictation-elapsed")
-                            .test_support()
-                            .font_family(FONT_MONO)
-                            .text_size(px(scaled_px(12.0, scale)))
-                            .text_color(rgb(p.foreground))
-                            .child(elapsed_label),
-                    )
+                    .child(stop_btn())
+                    .child(elapsed_el())
                     .child(wave_bars),
             )
             .child(

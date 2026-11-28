@@ -417,6 +417,15 @@ pub fn bind_postbox_keys(cx: &mut App, keymap: &Keymap) {
         let Some(action) = gpui_action_for(entry.action) else {
             continue;
         };
+        // Voice recording and dictation are keystroke-driven, not action-driven: the root
+        // `capture_key_down` guard needs `KeyDownEvent::is_held` (to consume held repeats) and
+        // `window.is_window_active()` (to ignore shortcuts while the window is in the
+        // background). A GPUI action binding fires *before* that guard and cannot see either
+        // value, so binding one here would silently start recording on an inactive window.
+        if entry.action == PbAction::ToggleVoiceRecord || entry.action == PbAction::ToggleDictation
+        {
+            continue;
+        }
         // Scope `ToggleThreadBroadcast` ("space") strictly to `PostboxThreadBroadcast` so
         // Space inserts `' '` normally inside `thread_composer` (`Textarea`) and toggles the
         // broadcast checkbox only when focus is on `thread-broadcast-wrap` (via `Tab`).
@@ -1425,6 +1434,20 @@ impl PostboxShell {
                     });
                 }
                 self.sync_after_vm_change(window, cx);
+            }
+            // Recording and dictation capture the microphone, so every action path (tests,
+            // future bindings) must honour the same inactive-window guard as the keystroke path.
+            PbAction::ToggleVoiceRecord => {
+                if self.vm.toggle_voice_recording(window.is_window_active()) {
+                    self.sync_after_vm_change(window, cx);
+                }
+            }
+            PbAction::ToggleDictation => {
+                self.sync_selections_to_vm(cx);
+                self.refresh_deepgram_key_availability();
+                if self.vm.toggle_dictation(window.is_window_active()) {
+                    self.sync_after_vm_change(window, cx);
+                }
             }
             other => {
                 let now = self.now_ms();
@@ -4232,8 +4255,6 @@ impl Render for PostboxShell {
                 this.dispatch_vm_action(PbAction::CancelVoiceRecord, window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleDictation, window, cx| {
-                this.refresh_deepgram_key_availability();
-                this.sync_selections_to_vm(cx);
                 this.dispatch_vm_action(PbAction::ToggleDictation, window, cx);
             }))
             .on_action(cx.listener(|this, _: &FinishDictation, window, cx| {
@@ -6821,6 +6842,100 @@ mod desktop_tests {
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 
+    /// `Ctrl+Shift+M` and `Ctrl+D` must stay off the GPUI action path.
+    ///
+    /// An action binding fires before the root `capture_key_down` guard, so it cannot see
+    /// `is_held` (held-repeat guard) or `window.is_window_active()` (inactive-window guard),
+    /// and would start the microphone from a background window. Both keys dispatch from the
+    /// keystroke guard only.
+    #[gpui_kit::test]
+    fn voice_and_dictation_keys_are_not_bound_as_gpui_actions(cx: &mut TestAppContext) {
+        let (_handle, _shell) = open_shell(cx);
+        let guarded = [
+            gpui_action_for(PbAction::ToggleVoiceRecord).unwrap(),
+            gpui_action_for(PbAction::ToggleDictation).unwrap(),
+        ];
+        cx.update(|cx| {
+            let keymap = cx.key_bindings();
+            let keymap = keymap.borrow();
+            let bound: Vec<&'static str> = keymap
+                .bindings()
+                .map(|binding| binding.action().name())
+                .collect();
+            for action in &guarded {
+                assert!(
+                    !bound.contains(&action.name()),
+                    "{} must be dispatched by the keystroke guard, not a GPUI action binding",
+                    action.name()
+                );
+            }
+            // Sanity: ordinary actions still bind, so the loop above is not checking an empty map.
+            assert!(
+                bound.contains(&OpenPalette.name()),
+                "Ctrl+K must still be bound as a GPUI action"
+            );
+        });
+    }
+
+    /// The `ToggleVoiceRecord` / `ToggleDictation` actions are the non-keystroke entry points, so
+    /// they must honour the same inactive-window guard the keystroke path applies.
+    #[gpui_kit::test]
+    fn voice_and_dictation_actions_respect_the_inactive_window_guard(cx: &mut TestAppContext) {
+        let (handle, shell) = open_shell(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(!window.is_window_active());
+            shell.update(cx, |this, cx| {
+                assert!(this.vm.select_chat_index(0));
+                this.vm.set_focus(FocusTarget::Composer);
+                this.sync_after_vm_change(window, cx);
+                this.dispatch_vm_action(PbAction::ToggleVoiceRecord, window, cx);
+                this.dispatch_vm_action(PbAction::ToggleDictation, window, cx);
+            });
+            window.render_frame(cx);
+            assert!(
+                !shell.read(cx).vm.is_voice_recording(),
+                "ToggleVoiceRecord must not start recording on an inactive window"
+            );
+            assert!(
+                !shell.read(cx).vm.is_dictation_active(),
+                "ToggleDictation must not start dictation on an inactive window"
+            );
+            window.activate_window();
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.is_window_active());
+            shell.update(cx, |this, cx| {
+                this.dispatch_vm_action(PbAction::ToggleVoiceRecord, window, cx);
+            });
+            window.render_frame(cx);
+            assert!(
+                shell.read(cx).vm.is_voice_recording(),
+                "ToggleVoiceRecord must start recording on an active window"
+            );
+            let generation = shell.read(cx).vm.active_record_generation();
+            shell.update(cx, |this, _| {
+                let _ = this.vm.take_emitted_sync_commands();
+            });
+            shell.update(cx, |this, cx| {
+                this.dispatch_vm_action(PbAction::ToggleVoiceRecord, window, cx);
+            });
+            window.render_frame(cx);
+            let cmds = shell.update(cx, |this, _| this.vm.take_emitted_sync_commands());
+            assert!(
+                cmds.iter()
+                    .any(|cmd| matches!(cmd, SyncCommand::VoiceRecordFinish)),
+                "ToggleVoiceRecord must finish recording on an active window"
+            );
+            assert_eq!(shell.read(cx).vm.active_record_generation(), generation);
+        })
+        .unwrap();
+    }
+
     #[gpui_kit::test]
     fn m4_recording_strip_repeat_guard_enter_esc_and_thread_composer_block(
         cx: &mut TestAppContext,
@@ -6839,8 +6954,11 @@ mod desktop_tests {
             shell.update(cx, |this, cx| {
                 this.vm.set_focus(FocusTarget::Composer);
                 this.sync_after_vm_change(window, cx);
+                // Start clean so the assertions below prove nothing was emitted.
+                let _ = this.vm.take_emitted_sync_commands();
             });
             window.press("ctrl-shift-m", cx);
+            window.press("ctrl-d", cx);
         })
         .unwrap();
         cx.run_until_parked();
@@ -6851,9 +6969,51 @@ mod desktop_tests {
                 !shell.read(cx).vm.is_voice_recording(),
                 "Ctrl+Shift+M must not start recording while window is inactive"
             );
+            assert!(
+                !shell.read(cx).vm.is_dictation_active(),
+                "Ctrl+D must not start dictation while window is inactive"
+            );
+            assert!(
+                !shell
+                    .update(cx, |this, _| this.vm.take_emitted_sync_commands())
+                    .iter()
+                    .any(|cmd| matches!(
+                        cmd,
+                        SyncCommand::VoiceRecordStart { .. } | SyncCommand::DictationStart { .. }
+                    )),
+                "an inactive window must never ask the audio backend to capture"
+            );
             assert!(window.try_find("voice-recording-strip").is_none());
+            assert!(window.try_find("dictation-mic-pill").is_none());
             // Bring headless test window to foreground so active-window recording paths run.
             window.activate_window();
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // 0b. The same keystroke works once the window is genuinely active, then is undone so the
+        // rest of the scenario starts from a clean recording state.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.is_window_active());
+            assert_eq!(shell.read(cx).vm.focus(), FocusTarget::Composer);
+            window.press("ctrl-shift-m", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                shell.read(cx).vm.is_voice_recording(),
+                "Ctrl+Shift+M must start recording once the window is active"
+            );
+            shell.update(cx, |this, cx| {
+                assert!(this.vm.cancel_voice_recording("test cleanup"));
+                this.sync_after_vm_change(window, cx);
+            });
+            window.render_frame(cx);
+            assert!(!shell.read(cx).vm.is_voice_recording());
         })
         .unwrap();
         cx.run_until_parked();

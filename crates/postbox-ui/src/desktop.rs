@@ -695,8 +695,8 @@ pub struct PostboxShell {
     thread_timeline_state: Entity<MessageScrollerState>,
     composer: Entity<TextareaState>,
     thread_composer: Entity<TextareaState>,
-    emoji_search_input: Entity<InputState>,
-    giphy_search_input: Entity<InputState>,
+    pub(crate) emoji_search_input: Entity<InputState>,
+    pub(crate) giphy_search_input: Entity<InputState>,
     palette_state: Entity<CommandState>,
     last_window_title: String,
     last_applied_theme: ThemeChoice,
@@ -889,6 +889,8 @@ impl PostboxShell {
                         cx.notify();
                     }
                     InputEvent::PressEnter { .. } => {
+                        let q = state.read(cx).value().to_string();
+                        this.vm.set_giphy_query(q);
                         this.vm.activate_giphy_enter();
                         this.sync_after_vm_change(window, cx);
                     }
@@ -1476,6 +1478,17 @@ impl PostboxShell {
                 postbox_platform::discover_deepgram_api_key_from_system(&plat, &plat)
             {
                 self.vm.set_deepgram_key_available(true);
+            }
+        }
+    }
+
+    pub(crate) fn refresh_giphy_key_availability(&mut self) {
+        if !self.vm.giphy_key_available() {
+            let plat = NativePlatform::default();
+            if let postbox_platform::GiphyKeyOutcome::Ready(_) =
+                postbox_platform::discover_giphy_api_key_from_system(&plat, &plat)
+            {
+                self.vm.set_giphy_key_available(true);
             }
         }
     }
@@ -2731,6 +2744,84 @@ impl PostboxShell {
                     bubble = bubble.children(content_children);
                 }
 
+                let group_name = SharedString::from(format!("{id_prefix}-row-{ix}"));
+                let mut reaction_bar = div()
+                    .id(SharedString::from(format!("{id_prefix}-react-bar-{ix}")))
+                    .test_support()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .max_w_full()
+                    .p_0p5()
+                    .rounded(px(RADIUS_CHIP_PX))
+                    .bg(rgb(p.popover))
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .opacity(if *selected { 1.0 } else { 0.0 })
+                    .group_hover(group_name.clone(), |s| s.opacity(1.0));
+                if !message.deleted {
+                    for (qix, emoji) in postbox_media::emoji::QUICK_REACTIONS
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let react_chat = message.chat.clone();
+                        let react_msg_id = message.msg_id.clone();
+                        let shell_react = shell.clone();
+                        reaction_bar = reaction_bar.child(
+                            div()
+                                .id(SharedString::from(format!("{id_prefix}-qreact-{ix}-{qix}")))
+                                .test_support()
+                                .px_1()
+                                .py_0p5()
+                                .rounded(px(RADIUS_CHIP_PX))
+                                .text_size(px(16.0))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(p.accent)))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    shell_react.update(cx, |this, cx| {
+                                        this.vm.react_to_message_with_chip(
+                                            &react_chat,
+                                            &react_msg_id,
+                                            emoji,
+                                            false,
+                                        );
+                                        this.sync_after_vm_change(window, cx);
+                                    });
+                                })
+                                .child(emoji),
+                        );
+                    }
+                    let react_chat = message.chat.clone();
+                    let react_msg_id = message.msg_id.clone();
+                    let shell_more = shell.clone();
+                    reaction_bar = reaction_bar.child(
+                        div()
+                            .id(SharedString::from(format!("{id_prefix}-react-more-{ix}")))
+                            .test_support()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(RADIUS_CHIP_PX))
+                            .text_color(rgb(p.foreground))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(p.accent)))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                shell_more.update(cx, |this, cx| {
+                                    this.vm.open_reaction_picker_for_message(
+                                        &react_chat,
+                                        &react_msg_id,
+                                    );
+                                    this.sync_after_vm_change(window, cx);
+                                });
+                            })
+                            .child("+"),
+                    );
+                }
+
                 let mut bubble_column = div()
                     .flex()
                     .flex_col()
@@ -2741,6 +2832,15 @@ impl PostboxShell {
                             .when(narrow, |el| el.w_full())
                             .when(message.from_me, |el| el.items_end())
                             .when(!message.from_me, |el| el.items_start())
+                    })
+                    .when(!message.deleted, |el| {
+                        el.child(
+                            div()
+                                .max_w_full()
+                                .min_w_0()
+                                .when(slack_style, |el| el.pl(px(SLACK_AVATAR_GUTTER_PX)))
+                                .child(reaction_bar),
+                        )
                     })
                     .child(bubble);
                 if let Some(chips) = self.render_reaction_chips(message, &p, ix, id_prefix, &shell)
@@ -2755,6 +2855,7 @@ impl PostboxShell {
                     message_group_spacing(*grouped_with_prev, *grouped_with_next)
                 };
                 let row = div()
+                    .when(!message.deleted, |el| el.group(group_name.clone()))
                     .w_full()
                     .min_w_0()
                     // The Slack timeline fills the pane on one 20px gutter; chat bubbles keep
@@ -3437,6 +3538,7 @@ impl PostboxShell {
                 .test_support()
                 .key_context(thread_key_ctx)
                 .w(px(THREAD_PANEL_WIDTH_PX))
+                .flex_shrink_0()
                 .max_w(px(620.0))
                 .h_full()
                 .bg(rgb(p.background))
@@ -4232,13 +4334,16 @@ impl Render for PostboxShell {
                                 div()
                                     .flex()
                                     .flex_row()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .items_center()
-                                    .gap_1p5()
+                                    .gap_1()
                                     .child(
                                         div()
                                             .id("composer-attach-btn")
                                             .test_support()
-                                            .px_2p5()
+                                            .px_1p5()
                                             .py_1()
                                             .rounded(px(RADIUS_CHIP_PX))
                                             .bg(rgb(p.muted))
@@ -4255,9 +4360,51 @@ impl Render for PostboxShell {
                                     )
                                     .child(
                                         div()
+                                            .id("composer-emoji-btn")
+                                            .test_support()
+                                            .px_1p5()
+                                            .py_1()
+                                            .rounded(px(RADIUS_CHIP_PX))
+                                            .bg(rgb(p.muted))
+                                            .border_1()
+                                            .border_color(rgb(p.border))
+                                            .text_size(px(TYPE_LABEL_PX))
+                                            .text_color(rgb(p.foreground))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgb(p.accent)))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.sync_selections_to_vm(cx);
+                                                this.vm.open_insert_emoji_picker();
+                                                this.sync_after_vm_change(window, cx);
+                                            }))
+                                            .child("Emoji"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("composer-gif-btn")
+                                            .test_support()
+                                            .px_1p5()
+                                            .py_1()
+                                            .rounded(px(RADIUS_CHIP_PX))
+                                            .bg(rgb(p.muted))
+                                            .border_1()
+                                            .border_color(rgb(p.border))
+                                            .text_size(px(TYPE_LABEL_PX))
+                                            .text_color(rgb(p.foreground))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgb(p.accent)))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.refresh_giphy_key_availability();
+                                                this.vm.open_giphy_picker();
+                                                this.sync_after_vm_change(window, cx);
+                                            }))
+                                            .child("GIF"),
+                                    )
+                                    .child(
+                                        div()
                                             .id("composer-dictate-btn")
                                             .test_support()
-                                            .px_2p5()
+                                            .px_1p5()
                                             .py_1()
                                             .rounded(px(RADIUS_CHIP_PX))
                                             .bg(rgb(p.muted))
@@ -4288,7 +4435,7 @@ impl Render for PostboxShell {
                                         div()
                                             .id("composer-voice-btn")
                                             .test_support()
-                                            .px_2p5()
+                                            .px_1p5()
                                             .py_1()
                                             .rounded(px(RADIUS_CHIP_PX))
                                             .bg(rgb(p.muted))
@@ -4320,7 +4467,7 @@ impl Render for PostboxShell {
                                         div()
                                             .id("composer-style-btn")
                                             .test_support()
-                                            .px_2p5()
+                                            .px_1p5()
                                             .py_1()
                                             .rounded(px(RADIUS_CHIP_PX))
                                             .bg(rgb(p.muted))
@@ -4345,7 +4492,7 @@ impl Render for PostboxShell {
                                 div()
                                     .id("composer-send-btn")
                                     .test_support()
-                                    .px_3()
+                                    .px_2()
                                     .py_1()
                                     .rounded(px(RADIUS_CHIP_PX))
                                     .bg(rgb(p.primary))
@@ -4374,6 +4521,7 @@ impl Render for PostboxShell {
             .track_focus(&self.message_list_focus)
             .key_context("PostboxMessageList")
             .flex_1()
+            .min_w_0()
             .h_full()
             .flex()
             .flex_col()
@@ -5571,6 +5719,8 @@ mod desktop_tests {
             assert!(window.try_find("composer-container").is_some());
             assert!(window.try_find("composer-action-bar").is_some());
             assert!(window.try_find("composer-attach-btn").is_some());
+            assert!(window.try_find("composer-emoji-btn").is_some());
+            assert!(window.try_find("composer-gif-btn").is_some());
             assert!(window.try_find("composer-dictate-btn").is_some());
             assert!(window.try_find("composer-voice-btn").is_some());
             assert!(window.try_find("composer-style-btn").is_some());
@@ -6885,6 +7035,250 @@ mod desktop_tests {
         .unwrap();
 
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[gpui_kit::test]
+    fn per_message_reaction_controls_use_the_clicked_message(cx: &mut TestAppContext) {
+        use postbox_media::emoji::EmojiPickerMode;
+
+        let (bridge, worker) = create_sync_bridge();
+        let mut ctx = seeded_launch_ctx();
+        ctx.sync_bridge = Some(bridge);
+        let chat = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
+        ctx.store
+            .upsert_message(&Message {
+                chat: chat.clone(),
+                msg_id: "m2".into(),
+                sender_id: "me".into(),
+                sender_name: "You".into(),
+                from_me: true,
+                ts: "2025-01-15T12:01:00Z".into(),
+                body: "Another message".into(),
+                reply_to_id: None,
+                reply_broadcast: false,
+                media_kind: None,
+                mime_type: None,
+                filename: None,
+                file_size: None,
+                reactions: vec![],
+                read_status: ReadStatus::Read,
+                deleted: false,
+            })
+            .unwrap();
+        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+        for slack_style in [false, true] {
+            cx.update_window(handle.into(), |_, window, cx| {
+                shell.update(cx, |this, cx| {
+                    this.vm.set_chat_replies_fold(slack_style);
+                    this.vm.select_message_index(1);
+                    this.sync_after_vm_change(window, cx);
+                });
+                window.render_frame(cx);
+                let (left, right, _) = edges(window, "msg-react-bar-1");
+                let (bubble_left, _, _) = edges(window, "msg-bubble-1");
+                let (pane_left, pane_right, _) = edges(window, "chat-main-column");
+                assert!(left >= pane_left && right <= pane_right);
+                if slack_style {
+                    assert!((left - bubble_left - SLACK_AVATAR_GUTTER_PX).abs() < 1.5);
+                } else {
+                    let (_, react_right, _) = edges(window, "msg-react-bar-2");
+                    let (_, bubble_right, _) = edges(window, "msg-bubble-2");
+                    assert!((react_right - bubble_right).abs() < 1.5);
+                }
+                let before = window.find("msg-bubble-1").bounds();
+                window.hover("msg-bubble-1", cx);
+                window.render_frame(cx);
+                assert_eq!(window.find("msg-bubble-1").bounds(), before);
+                while worker.cmd_rx.try_recv().is_ok() {}
+                window.click("msg-qreact-1-0", cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            let mut reactions = Vec::new();
+            while let Ok(cmd) = worker.cmd_rx.try_recv() {
+                if matches!(cmd, SyncCommand::ReactToMessage { .. }) {
+                    reactions.push(cmd);
+                }
+            }
+            assert_eq!(reactions.len(), 1);
+            assert!(
+                matches!(&reactions[0], SyncCommand::ReactToMessage { chat: target, msg_id, emoji, .. }
+                if target == &chat && msg_id == "m1" && emoji == "👍")
+            );
+
+            for button in ["msg-react-more-1", "msg-react-add-1"] {
+                cx.update_window(handle.into(), |_, window, cx| {
+                    window.render_frame(cx);
+                    assert_eq!(shell.read(cx).vm.selected_message_idx(), Some(1));
+                    window.hover("msg-bubble-1", cx);
+                    window.click(button, cx);
+                })
+                .unwrap();
+                cx.run_until_parked();
+                cx.update_window(handle.into(), |_, window, cx| {
+                    window.render_frame(cx);
+                    assert_eq!(
+                        shell.read(cx).vm.emoji_picker().unwrap().mode,
+                        EmojiPickerMode::React {
+                            chat: chat.clone(),
+                            msg_id: "m1".into(),
+                        }
+                    );
+                    assert!(window.try_find("emoji-picker-overlay").is_some());
+                    window.click("emoji-picker-close-btn", cx);
+                })
+                .unwrap();
+                cx.run_until_parked();
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn composer_emoji_button_categories_selection_and_close_work(cx: &mut TestAppContext) {
+        use postbox_media::emoji::EmojiPickerMode;
+
+        let (handle, shell) = open_shell_with_ctx(cx, seeded_launch_ctx());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("composer-emoji-btn", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(matches!(
+                shell.read(cx).vm.emoji_picker().unwrap().mode,
+                EmojiPickerMode::InsertIntoComposer { .. }
+            ));
+            window.click("emoji-picker-close-btn", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("emoji-picker-overlay").is_none());
+            window.click("composer-emoji-btn", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        for (category, query) in [
+            ("smileys", "face"),
+            ("hands", "hand"),
+            ("hearts", "heart"),
+            ("party", "event"),
+            ("objects", "tool"),
+            ("recents", ""),
+        ] {
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.click(SharedString::from(format!("emoji-category-{category}")), cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let this = shell.read(cx);
+                let picker = this.vm.emoji_picker().unwrap();
+                assert_eq!(picker.query, query);
+                assert_eq!(this.emoji_search_input.read(cx).value().as_ref(), query);
+                assert!(picker.matches.len() >= 16);
+                assert!(window.try_find("emoji-cell-0").is_some());
+                assert!(window.try_find("emoji-picker-footer").is_some());
+            })
+            .unwrap();
+        }
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("emoji-cell-0", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("emoji-picker-overlay").is_none());
+            assert_eq!(shell.read(cx).vm.composer_text(), "👍");
+            assert!(shell.read(cx).vm.messages()[0].reactions.is_empty());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn composer_gif_button_opens_with_or_without_key_and_search_and_close_work(
+        cx: &mut TestAppContext,
+    ) {
+        use postbox_media::giphy::{GIPHY_MSG_NEEDS_KEY, GiphyStatus};
+
+        let (bridge, worker) = create_sync_bridge();
+        let mut ctx = seeded_launch_ctx();
+        ctx.sync_bridge = Some(bridge);
+        ctx.giphy_key_available = false;
+        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+        for available in [false, true] {
+            cx.update_window(handle.into(), |_, window, cx| {
+                shell.update(cx, |this, cx| {
+                    this.vm.set_giphy_key_available(available);
+                    this.sync_after_vm_change(window, cx);
+                });
+                window.render_frame(cx);
+                while worker.cmd_rx.try_recv().is_ok() {}
+                window.click("composer-gif-btn", cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                assert!(window.try_find("giphy-picker-overlay").is_some());
+                let vm = &shell.read(cx).vm;
+                assert_eq!(
+                    vm.giphy_picker().status,
+                    if available {
+                        GiphyStatus::Loading
+                    } else {
+                        GiphyStatus::NeedsKey
+                    }
+                );
+                if !available {
+                    assert_eq!(vm.status_notice(), Some(GIPHY_MSG_NEEDS_KEY));
+                    assert_eq!(vm.giphy_picker().empty_state_text(), GIPHY_MSG_NEEDS_KEY);
+                }
+                shell.update(cx, |this, cx| {
+                    this.giphy_search_input
+                        .update(cx, |input, cx| input.set_value("cats", window, cx));
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                while worker.cmd_rx.try_recv().is_ok() {}
+                window.click("giphy-search-btn", cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            let mut searches = Vec::new();
+            while let Ok(cmd) = worker.cmd_rx.try_recv() {
+                if matches!(cmd, SyncCommand::SearchGiphy { .. }) {
+                    searches.push(cmd);
+                }
+            }
+            assert_eq!(searches.len(), usize::from(available));
+            if available {
+                assert!(
+                    matches!(&searches[0], SyncCommand::SearchGiphy { query, .. } if query == "cats")
+                );
+            }
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.click("giphy-picker-close-btn", cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                assert!(window.try_find("giphy-picker-overlay").is_none());
+                assert!(!shell.read(cx).vm.giphy_picker().is_open());
+            })
+            .unwrap();
+        }
     }
 
     #[gpui_kit::test]
@@ -10188,6 +10582,11 @@ mod desktop_tests {
                 window.try_find("thread-md-1-0-0-0-lnk0").is_some(),
                 "the thread root URL should render as its own link span"
             );
+
+            let (react_left, react_right, _) = edges(window, "thread-react-bar-1");
+            let (body_left, _, _) = edges(window, "thread-body-1");
+            assert!((react_left - body_left).abs() < 1.5);
+            assert!(react_left >= panel_left && react_right <= panel_right);
 
             // Every element the thread panel registers stops at its trailing edge.
             let mut widest = panel_left;

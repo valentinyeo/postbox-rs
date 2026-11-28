@@ -285,6 +285,7 @@ impl GiphyPickerState {
         match self.status {
             GiphyStatus::Loading => "Searching GIPHY...",
             GiphyStatus::Failed => "Search failed. Press Enter to retry",
+            GiphyStatus::NeedsKey => GIPHY_MSG_NEEDS_KEY,
             GiphyStatus::Ready if self.items.is_empty() => "No GIFs found",
             _ => "Type a search, then press Enter",
         }

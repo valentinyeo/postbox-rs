@@ -45,6 +45,28 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, watch};
 
+pub(crate) fn normalize_confirmed_msg_id(
+    chat: &ChatKey,
+    raw_msg_id: &str,
+    client_id: &str,
+) -> String {
+    if raw_msg_id.is_empty() {
+        return client_id.to_owned();
+    }
+    if chat.provider == Provider::Whatsapp && !raw_msg_id.contains(':') {
+        let prefix = chat
+            .id
+            .split_once(':')
+            .map(|(p, _)| p)
+            .filter(|p| !p.is_empty())
+            .unwrap_or(chat.account.as_str());
+        if !prefix.is_empty() {
+            return format!("{prefix}:{raw_msg_id}");
+        }
+    }
+    raw_msg_id.to_owned()
+}
+
 pub(crate) fn fold_hub_messages_and_reactions(
     hub_msgs: &[HubMessage],
     chat: &ChatKey,
@@ -2091,11 +2113,11 @@ impl SyncEngine {
                         .acknowledge_outbox(&claimed.client_id, claimed.attempt_serial);
                     let confirmed = Message {
                         chat: claimed.chat.clone(),
-                        msg_id: if reply.msg_id.is_empty() {
-                            claimed.client_id.clone()
-                        } else {
-                            reply.msg_id
-                        },
+                        msg_id: normalize_confirmed_msg_id(
+                            &claimed.chat,
+                            &reply.msg_id,
+                            &claimed.client_id,
+                        ),
                         sender_id: "me".into(),
                         sender_name: "You".into(),
                         from_me: true,
@@ -2689,6 +2711,125 @@ mod tests {
                     vec![expected]
                 );
             }
+        }
+        server.abort();
+    }
+
+    #[test]
+    fn confirmed_message_ids_use_the_whatsapp_account_prefix() {
+        let cid = format_client_id([0x34; 16]);
+        for (provider, account, chat_id, raw_id, expected) in [
+            (
+                Provider::Whatsapp,
+                "other",
+                "personal:123@s.whatsapp.net",
+                "3EB0ABC",
+                "personal:3EB0ABC",
+            ),
+            (
+                Provider::Whatsapp,
+                "personal",
+                "personal:123@s.whatsapp.net",
+                "work:3EB0ABC",
+                "work:3EB0ABC",
+            ),
+            (
+                Provider::Whatsapp,
+                "personal",
+                "personal:123@s.whatsapp.net",
+                "",
+                cid.as_str(),
+            ),
+            (Provider::Slack, "T1", "slack:T1:C1", "3EB0ABC", "3EB0ABC"),
+            (
+                Provider::Whatsapp,
+                "personal",
+                "123@s.whatsapp.net",
+                "3EB0ABC",
+                "personal:3EB0ABC",
+            ),
+            (
+                Provider::Whatsapp,
+                "personal",
+                ":123@s.whatsapp.net",
+                "3EB0ABC",
+                "personal:3EB0ABC",
+            ),
+            (
+                Provider::Whatsapp,
+                "",
+                "123@s.whatsapp.net",
+                "3EB0ABC",
+                "3EB0ABC",
+            ),
+        ] {
+            let chat = ChatKey::new(provider, account, chat_id);
+            assert_eq!(normalize_confirmed_msg_id(&chat, raw_id, &cid), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn unprefixed_whatsapp_send_and_next_sync_keep_one_message_poru_34() {
+        let chat = ChatKey::new(
+            Provider::Whatsapp,
+            "personal",
+            "personal:777@s.whatsapp.net",
+        );
+        let state = Arc::new(Mutex::new(MockState {
+            send_reply_template: Some(
+                r#"{"client_id":"{cid}","status":"sent","msg_id":"3EB0ABC"}"#.into(),
+            ),
+            ..Default::default()
+        }));
+        let (endpoint, server) = start_mock_server(state.clone()).await;
+        let mut store = Store::open_in_memory().unwrap();
+        let cid = format_client_id([0x34; 16]);
+        store
+            .enqueue_outbox(&OutboxRecord::new_text(
+                cid,
+                chat.clone(),
+                "one outgoing message",
+                None,
+                false,
+                1_000,
+            ))
+            .unwrap();
+        let client = HubClient::new(endpoint, "test-token").unwrap();
+        let (_bridge, worker) = create_sync_bridge();
+        let mut engine = SyncEngine::new(client, store, worker);
+        engine.drain_outbox().await;
+        let after_send = engine.store.list_messages(&chat, 10, None).unwrap();
+        assert_eq!(after_send.len(), 1);
+        assert_eq!(after_send[0].msg_id, "personal:3EB0ABC");
+        assert_eq!(after_send[0].read_status, ReadStatus::Sent);
+        assert_eq!(state.lock().unwrap().send_count, 1);
+
+        state.lock().unwrap().messages_by_chat.insert(
+            chat.id.clone(),
+            serde_json::json!([{
+                "MsgID": "personal:3EB0ABC",
+                "ChatJID": chat.id,
+                "FromMe": true,
+                "Timestamp": after_send[0].ts,
+                "Text": "one outgoing message",
+                "DeliveredTo": 1,
+            }])
+            .to_string(),
+        );
+        for _ in 0..2 {
+            assert_eq!(engine.sync_chat_messages(&chat, 10, None).await.unwrap(), 1);
+            let stored = engine.store.list_messages(&chat, 10, None).unwrap();
+            assert_eq!(stored.len(), 1, "one bubble, got {stored:?}");
+            assert_eq!(stored[0].msg_id, "personal:3EB0ABC");
+            assert_eq!(stored[0].read_status, ReadStatus::Delivered);
+            assert_eq!(
+                engine
+                    .store
+                    .search_messages_fts("outgoing", 10)
+                    .unwrap()
+                    .len(),
+                1
+            );
         }
         server.abort();
     }

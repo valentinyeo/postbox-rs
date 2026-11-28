@@ -1547,11 +1547,11 @@ fn map_message_row(chat_key: &ChatKey, row: &Row<'_>) -> rusqlite::Result<Messag
     })
 }
 
-/// Deletes stored optimistic `client_id` rows that a batch is about to supersede (PORU-25).
+/// Deletes stored `client_id` or unprefixed WhatsApp rows superseded by a batch (PORU-25/34).
 ///
 /// Runs inside the batch transaction so the timeline never shows both copies. Rows still held in
-/// the outbox, failed sends, rows keyed by a server id, and anything outside the pairing window
-/// stay untouched.
+/// the outbox stay untouched. Client-id matches require sent/sending status and a close timestamp;
+/// exact WhatsApp id matches do not.
 fn reconcile_superseded_local_messages(
     tx: &rusqlite::Transaction<'_>,
     messages: &[Message],
@@ -1569,8 +1569,10 @@ fn reconcile_superseded_local_messages(
                    filename, file_size, reactions_json, read_status, deleted
             FROM messages
             WHERE provider = ?1 AND account_id = ?2 AND chat_id = ?3
-              AND from_me = 1 AND read_status IN ('sending', 'sent')
-              AND length(msg_id) = 32
+              AND (
+                  (from_me = 1 AND read_status IN ('sending', 'sent') AND length(msg_id) = 32)
+                  OR (provider = 'whatsapp' AND instr(msg_id, ':') = 0)
+              )
             "#,
         )?;
         let stored = stmt
@@ -2819,6 +2821,70 @@ mod tests {
             store.search_messages_fts("liam_fallen", 10).unwrap().len(),
             1
         );
+    }
+
+    #[test]
+    fn unprefixed_whatsapp_duplicates_reconcile_search_and_media_cache_poru_34() {
+        for (from_me, status) in [
+            (true, ReadStatus::Sent),
+            (true, ReadStatus::Delivered),
+            (false, ReadStatus::Read),
+        ] {
+            let mut store = Store::open_in_memory().unwrap();
+            let chat = ChatKey::new(
+                Provider::Whatsapp,
+                "personal",
+                "personal:123@s.whatsapp.net",
+            );
+            let raw_id = "3EB00DD7C5C0BFD3C22015";
+            let server_id = format!("personal:{raw_id}");
+            let mut local = local_sent(&chat, raw_id, "2020-01-01T00:00:00Z", "staletext");
+            local.from_me = from_me;
+            local.read_status = status;
+            let mut server = server_sent(&chat, &server_id, "2026-11-26T10:57:00Z", "syncedtext");
+            server.read_status = ReadStatus::Delivered;
+            // Seed both copies, as on an upgrade from the buggy build.
+            store
+                .upsert_messages_batch(&[local, server.clone()])
+                .unwrap();
+            assert_eq!(store.list_messages(&chat, 10, None).unwrap().len(), 2);
+
+            let old_key = postbox_core::dedup::chat_msg_cache_key(&chat, raw_id);
+            let new_key = postbox_core::dedup::chat_msg_cache_key(&chat, &server_id);
+            let cache = MediaCacheEntry {
+                cache_key: old_key.clone(),
+                sha256: "cached-sha".into(),
+                rel_path: "cached-voice.ogg".into(),
+                mime_type: "audio/ogg".into(),
+                byte_size: 42,
+                last_accessed_at: 1_000,
+            };
+            store.upsert_media_cache(&cache).unwrap();
+            for _ in 0..2 {
+                store.upsert_message(&server).unwrap();
+                assert_eq!(
+                    store.list_messages(&chat, 10, None).unwrap(),
+                    vec![server.clone()]
+                );
+                assert!(
+                    store
+                        .search_messages_fts("staletext", 10)
+                        .unwrap()
+                        .is_empty()
+                );
+                let hits = store.search_messages_fts("syncedtext", 10).unwrap();
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0].msg_id, server_id);
+                assert!(store.get_media_cache(&old_key).unwrap().is_none());
+                assert_eq!(
+                    store.get_media_cache(&new_key).unwrap(),
+                    Some(MediaCacheEntry {
+                        cache_key: new_key.clone(),
+                        ..cache.clone()
+                    })
+                );
+            }
+        }
     }
 
     #[test]

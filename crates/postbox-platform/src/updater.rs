@@ -419,12 +419,9 @@ fn move_aside(
         // A stale backup still on disk is the only reason to look for another name: without
         // one, the failure is real and the install reports it instead of swapping blind.
         Err(err) if backup.exists() => {
-            let fallback = unique_backup_path(
-                &staged.install_dir,
-                &staged.exe_name,
-                std::process::id(),
-            )
-            .ok_or_else(|| UpdateError::Io(err.to_string()))?;
+            let fallback =
+                unique_backup_path(&staged.install_dir, &staged.exe_name, std::process::id())
+                    .ok_or_else(|| UpdateError::Io(err.to_string()))?;
             let _ = std::fs::remove_file(&fallback);
             replacer.replace(live, &fallback)?;
             Ok(fallback)

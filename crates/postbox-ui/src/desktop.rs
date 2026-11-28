@@ -8260,14 +8260,12 @@ mod desktop_tests {
             if let Ok(mut calls) = self.calls.lock() {
                 calls.push((exe.to_path_buf(), args.to_vec()));
             }
-            match self.failure.lock() {
-                Ok(failure) => match failure.as_deref() {
-                    Some(reason) => Err(postbox_platform::PlatformError::Io(
-                        std::io::Error::other(reason.to_owned()),
-                    )),
-                    None => Ok(()),
-                },
-                Err(_) => Ok(()),
+            let reason = self.failure.lock().ok().and_then(|failure| failure.clone());
+            match reason {
+                Some(reason) => Err(postbox_platform::PlatformError::Io(
+                    std::io::Error::other(reason),
+                )),
+                None => Ok(()),
             }
         }
     }
@@ -9503,12 +9501,8 @@ mod desktop_tests {
         let launch_ctx = update_launch_ctx(&data_dir, source);
         let relauncher = std::sync::Arc::new(RecordingRelauncher::default());
         relauncher.fail_with("process creation was denied");
-        let (handle, shell, _recorder) = open_update_shell_with_relauncher(
-            cx,
-            launch_ctx,
-            install_dir.clone(),
-            relauncher,
-        );
+        let (handle, shell, _recorder) =
+            open_update_shell_with_relauncher(cx, launch_ctx, install_dir.clone(), relauncher);
         cx.run_until_parked();
 
         cx.update_window(handle.into(), |_, window, cx| {
@@ -9544,7 +9538,11 @@ mod desktop_tests {
         cx.update(|cx| {
             let card = shell.read(cx).vm.status_card().cloned().unwrap();
             assert_eq!(card.id, "update-error");
-            assert!(card.note.contains("process creation was denied"), "{}", card.note);
+            assert!(
+                card.note.contains("process creation was denied"),
+                "{}",
+                card.note
+            );
         });
 
         let _ = std::fs::remove_dir_all(&install_dir);

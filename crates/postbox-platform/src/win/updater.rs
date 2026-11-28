@@ -39,11 +39,7 @@ pub fn move_replace(from: &Path, to: &Path) -> Result<(), PlatformError> {
         )
     };
     result.map_err(|err| {
-        let message = format!(
-            "MoveFileExW({} -> {}): {err}",
-            from.display(),
-            to.display()
-        );
+        let message = format!("MoveFileExW({} -> {}): {err}", from.display(), to.display());
         PlatformError::Io(std::io::Error::other(message))
     })
 }

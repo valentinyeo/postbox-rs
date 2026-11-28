@@ -753,10 +753,7 @@ impl PostboxShell {
                         )
                         .child(
                             div()
-                                .id(SharedString::from(format!(
-                                    "status-card-note-{}",
-                                    card.id
-                                )))
+                                .id(SharedString::from(format!("status-card-note-{}", card.id)))
                                 .test_support()
                                 .aria_label(card.note.clone())
                                 .font_family(FONT_SANS)

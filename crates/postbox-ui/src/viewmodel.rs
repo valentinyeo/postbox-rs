@@ -1840,7 +1840,26 @@ impl PostboxViewModel {
             return;
         }
 
-        let Some(mut chat) = self.selected_chat().cloned() else {
+        let Some(chat) = self.selected_chat().cloned() else {
+            return;
+        };
+        self.toggle_chat_archive(&chat.key);
+    }
+
+    /// Archives or unarchives one chat by key, so the sidebar right-click menu acts on the row
+    /// it was opened over even when another row is selected.
+    pub fn toggle_chat_archive(&mut self, key: &ChatKey) {
+        let now_s = now_epoch_secs();
+        let now_ms = now_epoch_millis();
+        self.user_viewed = false;
+
+        let Some(mut chat) = self
+            .store
+            .get_chat(key)
+            .ok()
+            .flatten()
+            .or_else(|| self.chats.iter().find(|c| &c.key == key).cloned())
+        else {
             return;
         };
         let next_archived = !(self.show_archived_only || chat.is_archived());
@@ -1871,16 +1890,14 @@ impl PostboxViewModel {
                     now_ms,
                 );
                 self.emit_sync_command(SyncCommand::WakeArchive);
-            } else {
-                if chat.archived_remote {
-                    self.archive_table.set_local_unarchived(&chat.key);
-                    if let Some(entry) = self.archive_table.get(&chat.key) {
-                        let _ = self.store.upsert_archive_entry(entry);
-                    }
-                } else {
-                    self.archive_table.remove(&chat.key);
-                    let _ = self.store.delete_archive_entry(&chat.key);
+            } else if chat.archived_remote {
+                self.archive_table.set_local_unarchived(&chat.key);
+                if let Some(entry) = self.archive_table.get(&chat.key) {
+                    let _ = self.store.upsert_archive_entry(entry);
                 }
+            } else {
+                self.archive_table.remove(&chat.key);
+                let _ = self.store.delete_archive_entry(&chat.key);
             }
             chat.archived_local = false;
             chat.archived_remote = false;
@@ -1932,7 +1949,25 @@ impl PostboxViewModel {
             return;
         }
 
-        let Some(mut chat) = self.selected_chat().cloned() else {
+        let Some(chat) = self.selected_chat().cloned() else {
+            return;
+        };
+        self.keep_chat_archived(&chat.key);
+    }
+
+    /// Archives one chat forever by key: new incoming messages never resurface it.
+    pub fn keep_chat_archived(&mut self, key: &ChatKey) {
+        let now_s = now_epoch_secs();
+        let now_ms = now_epoch_millis();
+        self.user_viewed = false;
+
+        let Some(mut chat) = self
+            .store
+            .get_chat(key)
+            .ok()
+            .flatten()
+            .or_else(|| self.chats.iter().find(|c| &c.key == key).cloned())
+        else {
             return;
         };
         let baseline = archive_baseline(&chat.last_msg_ts, now_s);
@@ -1958,6 +1993,49 @@ impl PostboxViewModel {
         let Some(chat) = self.selected_chat().cloned() else {
             return;
         };
+        self.apply_pin_toggle(&chat);
+    }
+
+    /// Menu state for one chat, so a right-click acts on the chat it opened over even when
+    /// another row is selected.
+    pub fn is_chat_pinned(&self, key: &ChatKey) -> bool {
+        let row_pinned = self
+            .chats
+            .iter()
+            .find(|c| &c.key == key)
+            .map(|c| c.pinned)
+            .or_else(|| self.store.get_chat(key).ok().flatten().map(|c| c.pinned))
+            .unwrap_or(false);
+        self.store.is_pinned(key).unwrap_or(row_pinned) || row_pinned
+    }
+
+    pub fn is_chat_kept_archived(&self, key: &ChatKey) -> bool {
+        self.archive_table.is_kept(key)
+    }
+
+    /// Target of a right-click: an already bulk-selected chat keeps the whole selection, so a
+    /// follow-up archive hits every selected row, matching the Zig menu.
+    pub fn prepare_chat_menu_target(&mut self, key: &ChatKey) -> bool {
+        if self.bulk_selected.contains(key) {
+            return true;
+        }
+        self.select_chat_key(key)
+    }
+
+    pub fn toggle_pin_chat(&mut self, key: &ChatKey) {
+        let Some(chat) = self
+            .store
+            .get_chat(key)
+            .ok()
+            .flatten()
+            .or_else(|| self.chats.iter().find(|c| &c.key == key).cloned())
+        else {
+            return;
+        };
+        self.apply_pin_toggle(&chat);
+    }
+
+    fn apply_pin_toggle(&mut self, chat: &Chat) {
         let currently_pinned =
             self.store.is_pinned(&chat.key).unwrap_or(chat.pinned) || chat.pinned;
         if currently_pinned {

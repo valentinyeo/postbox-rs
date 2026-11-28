@@ -213,7 +213,7 @@ impl Keymap {
                 KeyContext::Workspace,
                 "ctrl-shift-e",
                 Action::KeepArchivedSelected,
-                "Keep selected chat archived",
+                "Archive chat forever",
             ),
             b(
                 KeyContext::ChatList,
@@ -1079,7 +1079,11 @@ const CHATS_SHORTCUTS: &[ShortcutEntry] = &[
     },
     ShortcutEntry {
         key: "Ctrl+E or E",
-        desc: "Archive or unarchive the selected chat",
+        desc: "Archive or unarchive selected chat",
+    },
+    ShortcutEntry {
+        key: "Ctrl+Shift+E",
+        desc: "Archive chat forever",
     },
     ShortcutEntry {
         key: "Ctrl+A in the chat list or empty message box",
@@ -1825,6 +1829,39 @@ mod tests {
         assert_eq!(resolve_message_list_action(MessageListKey::R, tier4), None);
     }
 
+    #[test]
+    fn ctrl_shift_e_keeps_the_selected_chat_archived_and_f1_lists_both_archive_keys() {
+        let map = Keymap::postbox_defaults();
+        assert_eq!(
+            map.resolve(KeyContext::Workspace, "ctrl-shift-e"),
+            Some(Action::KeepArchivedSelected)
+        );
+        assert_eq!(
+            map.resolve(KeyContext::Workspace, "ctrl-e"),
+            Some(Action::ArchiveSelected)
+        );
+        assert_eq!(
+            map.resolve(KeyContext::ChatList, "e"),
+            Some(Action::ArchiveSelected)
+        );
+
+        let chats = f1_shortcut_groups()
+            .iter()
+            .find(|group| group.name == "Chats")
+            .expect("the Chats group is listed");
+        let desc = |key: &str| {
+            chats
+                .items
+                .iter()
+                .find(|item| item.key == key)
+                .map(|item| item.desc)
+        };
+        assert_eq!(desc("Ctrl+Shift+E"), Some("Archive chat forever"));
+        assert_eq!(
+            desc("Ctrl+E or E"),
+            Some("Archive or unarchive selected chat")
+        );
+    }
     #[test]
     fn f1_shortcut_groups_match_six_group_catalog_without_duplicates() {
         let groups = f1_shortcut_groups();

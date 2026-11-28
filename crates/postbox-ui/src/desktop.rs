@@ -23,10 +23,10 @@ use gpui_kit::{
     Action as GpuiAction, AnyElement, App, AppContext as _, AsyncWindowContext, Context, Entity,
     ExternalPaths, FocusHandle, Focusable, Hsla, InteractiveElement as _, IntoElement, KeyBinding,
     KeyBindingContextPredicate, KeyDownEvent, Keystroke, Modifiers, ModifiersChangedEvent,
-    MouseButton, MouseDownEvent, ObjectFit, ParentElement as _, Pixels, Render, ScrollStrategy,
-    SharedString, Size, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
-    Subscription, Task, TitlebarOptions, WeakEntity, Window, WindowOptions, div, hsla, img, px,
-    rgb, size,
+    MouseButton, MouseDownEvent, ObjectFit, ParentElement as _, Pixels, Point, Render,
+    ScrollStrategy, SharedString, Size, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, Subscription, Task, TitlebarOptions, WeakEntity, Window, WindowOptions, div,
+    hsla, img, px, rgb, size,
 };
 use postbox_core::threads::replies_line;
 use postbox_core::{FontScale, Provider, ThemeChoice};
@@ -147,6 +147,41 @@ pub fn rail_sublabels(accounts: &[postbox_core::Account]) -> Vec<Option<String>>
         labels.push(Some(from_label.unwrap_or_else(|| (idx + 1).to_string())));
     }
     labels
+}
+
+/// Sidebar chat context menu geometry, shared by the click clamp and the popover itself.
+const CHAT_MENU_WIDTH_PX: f32 = 224.0;
+const CHAT_MENU_ITEM_HEIGHT_PX: f32 = 30.0;
+const CHAT_MENU_PADDING_PX: f32 = 4.0;
+const CHAT_MENU_VIEWPORT_MARGIN_PX: f32 = 8.0;
+
+/// An open right-click menu: which chat it acts on and where the pointer opened it.
+#[derive(Debug, Clone)]
+pub(crate) struct ChatContextMenu {
+    pub(crate) key: postbox_core::ChatKey,
+    /// Window-local pointer position, clamped at render time so the popover stays on screen.
+    pub(crate) position: Point<Pixels>,
+}
+
+/// Keeps the chat menu fully inside the window, flipping nothing but sliding it in.
+fn clamp_chat_menu_position(
+    position: Point<Pixels>,
+    item_count: usize,
+    viewport: Size<Pixels>,
+) -> Point<Pixels> {
+    let menu_h = item_count as f32 * CHAT_MENU_ITEM_HEIGHT_PX + CHAT_MENU_PADDING_PX * 2.0;
+    let max_x = f32::from(viewport.width) - CHAT_MENU_WIDTH_PX - CHAT_MENU_VIEWPORT_MARGIN_PX;
+    let max_y = f32::from(viewport.height) - menu_h - CHAT_MENU_VIEWPORT_MARGIN_PX;
+    Point::new(
+        px(f32::from(position.x).clamp(
+            CHAT_MENU_VIEWPORT_MARGIN_PX,
+            max_x.max(CHAT_MENU_VIEWPORT_MARGIN_PX),
+        )),
+        px(f32::from(position.y).clamp(
+            CHAT_MENU_VIEWPORT_MARGIN_PX,
+            max_y.max(CHAT_MENU_VIEWPORT_MARGIN_PX),
+        )),
+    )
 }
 
 pub(crate) fn is_slack_display_style(id_prefix: &str, chat_replies_fold: bool) -> bool {
@@ -514,6 +549,14 @@ struct HeaderButtonSpec {
     icon: Option<gpui_kit::component::IconName>,
 }
 
+/// Text and state of one right-click menu row.
+struct ChatMenuItem {
+    id: &'static str,
+    label: &'static str,
+    shortcut: Option<&'static str>,
+    dimmed: bool,
+}
+
 fn slot_kbd_badge(slot: u8) -> Kbd {
     Kbd::new(Keystroke {
         modifiers: Modifiers::none(),
@@ -538,6 +581,8 @@ pub struct PostboxShell {
     sidebar_scroll: VirtualListScrollHandle,
     sidebar_item_sizes: Rc<Vec<Size<Pixels>>>,
     pub(crate) sidebar_rows_cache: Vec<SidebarChatRow>,
+    /// Right-click context menu for a sidebar chat row, when one is open.
+    pub(crate) chat_menu: Option<ChatContextMenu>,
     timeline_state: Entity<MessageScrollerState>,
     thread_timeline_state: Entity<MessageScrollerState>,
     composer: Entity<TextareaState>,
@@ -891,6 +936,7 @@ impl PostboxShell {
             sidebar_scroll: VirtualListScrollHandle::new(),
             sidebar_item_sizes,
             sidebar_rows_cache,
+            chat_menu: None,
             timeline_state,
             thread_timeline_state,
             composer,
@@ -1290,6 +1336,7 @@ impl PostboxShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.chat_menu = None;
         match mode {
             PaletteMode::Normal => self.vm.open_palette(),
             PaletteMode::SearchChats => self.vm.open_search_palette(),
@@ -1910,6 +1957,8 @@ impl PostboxShell {
                 .into_any_element()
         };
 
+        let menu_key = row.chat.key.clone();
+
         let badge_px = SIDEBAR_PROVIDER_BADGE_PX;
         let avatar_el = div()
             .id(SharedString::from(format!("chat-avatar-{ix}")))
@@ -1967,6 +2016,20 @@ impl PostboxShell {
                         this.vm.set_focus(FocusTarget::ChatList);
                         this.sync_after_vm_change(window, cx);
                     }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            if this.vm.prepare_chat_menu_target(&menu_key) {
+                                this.vm.set_focus(FocusTarget::ChatList);
+                            }
+                            this.chat_menu = Some(ChatContextMenu {
+                                key: menu_key.clone(),
+                                position: event.position,
+                            });
+                            this.sync_after_vm_change(window, cx);
+                        }),
+                    )
                     .child(avatar_el)
                     .child(
                         div()
@@ -3007,6 +3070,201 @@ impl PostboxShell {
         )
     }
 
+    fn close_chat_menu(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.chat_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// One row of the right-click chat menu, with its shortcut hint and dimming.
+    fn render_chat_menu_item(
+        &self,
+        p: &ShadcnPalette,
+        spec: ChatMenuItem,
+        on_click: impl Fn(&mut Self) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ChatMenuItem {
+            id,
+            label,
+            shortcut,
+            dimmed,
+        } = spec;
+        let label_color = if dimmed {
+            p.muted_foreground
+        } else {
+            p.foreground
+        };
+        div()
+            .id(SharedString::from(id))
+            .test_support()
+            .aria_label(SharedString::from(label))
+            .px_2p5()
+            .h(px(CHAT_MENU_ITEM_HEIGHT_PX))
+            .rounded(px(RADIUS_ROW_PX - 4.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(p.accent)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                on_click(this);
+                this.chat_menu = None;
+                this.sync_after_vm_change(window, cx);
+            }))
+            .child(
+                div()
+                    .text_size(px(TYPE_LABEL_PX + 1.0))
+                    .text_color(rgb(label_color))
+                    .child(SharedString::from(label)),
+            )
+            .when_some(shortcut, |el, hint| {
+                el.child(
+                    div()
+                        .font_family(FONT_MONO)
+                        .text_size(px(TYPE_LABEL_PX))
+                        .text_color(rgb(p.muted_foreground))
+                        .child(hint),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_chat_context_menu(
+        &self,
+        p: &ShadcnPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(menu) = self.chat_menu.clone() else {
+            return div().into_any_element();
+        };
+        let key = menu.key.clone();
+        let pinned = self.vm.is_chat_pinned(&key);
+        let show_archived = self.vm.show_archived_only() || self.vm.show_archived_inline();
+        let archived = self
+            .vm
+            .chats()
+            .iter()
+            .find(|c| c.key == key)
+            .map(|c| c.is_archived())
+            .unwrap_or(show_archived)
+            || show_archived;
+        let kept = self.vm.is_chat_kept_archived(&key);
+
+        let pin_key = key.clone();
+        let archive_key = key.clone();
+        let keep_key = key.clone();
+
+        let mut items = vec![
+            self.render_chat_menu_item(
+                p,
+                ChatMenuItem {
+                    id: "chat-menu-pin",
+                    label: if pinned {
+                        "Unpin selected chat"
+                    } else {
+                        "Pin chat to top"
+                    },
+                    shortcut: None,
+                    dimmed: false,
+                },
+                move |this| this.vm.toggle_pin_chat(&pin_key),
+                cx,
+            ),
+            self.render_chat_menu_item(
+                p,
+                ChatMenuItem {
+                    id: "chat-menu-archive",
+                    label: if archived { "Unarchive" } else { "Archive" },
+                    shortcut: Some("Ctrl+E"),
+                    dimmed: false,
+                },
+                move |this| this.vm.toggle_chat_archive(&archive_key),
+                cx,
+            ),
+        ];
+        items.push(self.render_chat_menu_item(
+            p,
+            ChatMenuItem {
+                id: "chat-menu-archive-forever",
+                label: if kept {
+                    "Archived forever"
+                } else {
+                    "Archive forever"
+                },
+                shortcut: Some("Ctrl+Shift+E"),
+                dimmed: kept,
+            },
+            move |this| {
+                if !this.vm.is_chat_kept_archived(&keep_key) {
+                    this.vm.keep_chat_archived(&keep_key);
+                }
+            },
+            cx,
+        ));
+
+        let bulk_count = self.vm.bulk_selected_count();
+        let item_count = items.len() + usize::from(bulk_count > 0);
+        let position = clamp_chat_menu_position(menu.position, item_count, window.viewport_size());
+
+        let mut card = div()
+            .id("chat-context-menu")
+            .test_support()
+            .absolute()
+            .left(position.x)
+            .top(position.y)
+            .w(px(CHAT_MENU_WIDTH_PX))
+            .p(px(CHAT_MENU_PADDING_PX))
+            .rounded(px(RADIUS_ROW_PX))
+            .bg(rgb(p.popover))
+            .border_1()
+            .border_color(rgb(p.border))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+        for item in items {
+            card = card.child(item);
+        }
+        if bulk_count > 0 {
+            card = card.child(
+                div()
+                    .px_2p5()
+                    .h(px(CHAT_MENU_ITEM_HEIGHT_PX))
+                    .flex()
+                    .items_center()
+                    .text_size(px(TYPE_LABEL_PX))
+                    .text_color(rgb(p.muted_foreground))
+                    .child(format!("{bulk_count} chats selected - Ctrl+E archives all")),
+            );
+        }
+
+        div()
+            .id("chat-context-menu-backdrop")
+            .test_support()
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.close_chat_menu(window, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, window, cx| {
+                    this.close_chat_menu(window, cx);
+                }),
+            )
+            .child(card)
+            .into_any_element()
+    }
+
     fn render_palette_overlay(&self, p: &ShadcnPalette, cx: &mut Context<Self>) -> AnyElement {
         let shell_query = cx.entity();
         let shell_select = cx.entity();
@@ -3762,6 +4020,11 @@ impl Render for PostboxShell {
                 this.dispatch_vm_action(PbAction::SearchChats, window, cx);
             }))
             .on_action(cx.listener(|this, _: &ClearSearchOrBack, window, cx| {
+                // `Esc` closes the right-click chat menu before it clears a filter or a reply.
+                if this.chat_menu.is_some() {
+                    this.close_chat_menu(window, cx);
+                    return;
+                }
                 this.dispatch_vm_action(PbAction::ClearSearchOrBack, window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleUnread, window, cx| {
@@ -4036,6 +4299,11 @@ impl Render for PostboxShell {
             root = root.child(self.render_palette_overlay(&p, cx));
         } else if self.vm.shortcuts_open() {
             root = root.child(self.render_shortcuts_overlay(&p, cx));
+        }
+
+        // Drawn last so the menu always wins the pointer over the rows it opened from.
+        if self.chat_menu.is_some() && !self.vm.palette_open() && !self.vm.shortcuts_open() {
+            root = root.child(self.render_chat_context_menu(&p, window, cx));
         }
 
         root
@@ -7756,6 +8024,347 @@ mod desktop_tests {
 
         let _ = std::fs::remove_dir_all(&install_dir);
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    // --- PORU-26: sidebar chat right-click menu and Archive forever -------------------------
+
+    /// Right-clicks row `ix` and leaves the menu on screen.
+    fn open_chat_menu(cx: &mut TestAppContext, handle: WindowHandle<Root>, ix: usize) {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.right_click(SharedString::from(format!("chat-row-{ix}")), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    /// The accessible label a menu row shows, empty when the row is absent.
+    fn menu_label(window: &Window, id: &'static str) -> String {
+        window
+            .try_find(id)
+            .and_then(|snapshot| snapshot.label().map(str::to_owned))
+            .unwrap_or_default()
+    }
+
+    /// The menu's rows in order, read from their accessible labels.
+    fn menu_labels(window: &Window) -> String {
+        [
+            "chat-menu-pin",
+            "chat-menu-archive",
+            "chat-menu-archive-forever",
+        ]
+        .iter()
+        .map(|id| menu_label(window, id))
+        .collect::<Vec<_>>()
+        .join(" | ")
+    }
+
+    #[gpui_kit::test]
+    fn right_clicking_a_chat_opens_a_menu_with_pin_archive_and_archive_forever(
+        cx: &mut TestAppContext,
+    ) {
+        let (handle, _shell) = open_shell(cx);
+        open_chat_menu(cx, handle, 0);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("chat-context-menu").is_some(),
+                "right-clicking a sidebar chat row opens chat-context-menu"
+            );
+            assert_eq!(
+                menu_labels(window),
+                "Pin chat to top | Archive | Archive forever",
+                "the menu offers pin, archive and archive forever"
+            );
+            let menu = window.find("chat-context-menu").bounds();
+            let row = window.find("chat-row-0").bounds();
+            assert!(
+                menu.origin.x >= px(0.0) && menu.origin.y >= px(0.0),
+                "the popover is clamped inside the window: {menu:?}"
+            );
+            assert!(
+                menu.origin.y >= row.origin.y,
+                "the popover opens near the row it was right-clicked on"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn chat_menu_archive_forever_keeps_the_chat_archived_through_new_messages(
+        cx: &mut TestAppContext,
+    ) {
+        let (handle, shell) = open_shell(cx);
+        let alice = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
+        open_chat_menu(cx, handle, 0);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("chat-menu-archive-forever", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let this = shell.read(cx);
+            assert!(
+                this.vm.is_chat_kept_archived(&alice),
+                "the chat is kept archived after Archive forever"
+            );
+            assert!(
+                !this.vm.chats().iter().any(|c| c.key == alice),
+                "a kept-archived chat leaves the active inbox list"
+            );
+            assert!(this.chat_menu.is_none(), "choosing an item closes the menu");
+            assert_eq!(
+                this.vm.archive_table().status(&alice, false).label(),
+                Some("Kept archived")
+            );
+            assert!(
+                this.vm
+                    .store()
+                    .load_archive_table()
+                    .unwrap()
+                    .is_kept(&alice),
+                "the keep flag reaches SQLite, not just memory"
+            );
+        });
+
+        // A later message arrives: the kept chat must NOT resurface.
+        cx.update(|cx| {
+            let this = shell.read(cx);
+            let mut table = this.vm.store().load_archive_table().unwrap();
+            table.set_baseline(&alice, "2025-01-15T12:00:00Z");
+            let resurfaces = table.apply_incoming_probe(
+                &alice,
+                "2025-01-16T09:00:00Z",
+                &[postbox_core::archive::IncomingProbeMessage {
+                    from_me: false,
+                    is_reaction: false,
+                    ts: "2025-01-16T09:00:00Z",
+                }],
+            );
+            assert!(!resurfaces, "a kept chat never resurfaces on new messages");
+            assert!(
+                table.is_archived(&alice, false),
+                "the kept chat is still archived after the probe"
+            );
+        });
+
+        // The same probe DOES resurface a plainly archived chat, so the two differ.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            shell.update(cx, |this, cx| {
+                let bob = ChatKey::new(Provider::Slack, "T1", "slack:T1:C-bob");
+                this.vm.toggle_chat_archive(&bob);
+                this.sync_after_vm_change(window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let this = shell.read(cx);
+            let bob = ChatKey::new(Provider::Slack, "T1", "slack:T1:C-bob");
+            let mut table = this.vm.store().load_archive_table().unwrap();
+            table.set_baseline(&bob, "2025-01-15T11:00:00Z");
+            assert!(
+                table.observe_local(&bob, "2025-01-16T09:00:00Z"),
+                "a plain archive comes back when newer messages land"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn chat_menu_archive_archives_normally_and_offers_unarchive_in_the_archived_view(
+        cx: &mut TestAppContext,
+    ) {
+        let (handle, shell) = open_shell(cx);
+        let alice = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
+        open_chat_menu(cx, handle, 0);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("chat-menu-archive", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let this = shell.read(cx);
+            assert!(
+                !this.vm.is_chat_kept_archived(&alice),
+                "plain Archive does not keep the chat archived"
+            );
+            assert!(
+                this.vm.archive_table().status(&alice, false).is_archived(),
+                "plain Archive still archives the chat"
+            );
+        });
+
+        // The archived view offers Unarchive for the same row.
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                this.vm.toggle_archived_only();
+                this.sync_after_vm_change(window, cx);
+            });
+            window.render_frame(cx);
+            window.right_click("chat-row-0", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                menu_label(window, "chat-menu-archive"),
+                "Unarchive",
+                "the archived view offers Unarchive"
+            );
+            assert_eq!(
+                menu_label(window, "chat-menu-archive-forever"),
+                "Archive forever",
+                "a plain archive can still be turned into a forever archive"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn chat_menu_pin_toggles_the_right_clicked_chat(cx: &mut TestAppContext) {
+        let (handle, shell) = open_shell(cx);
+        let alice = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
+        open_chat_menu(cx, handle, 0);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("chat-menu-pin", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let this = shell.read(cx);
+            assert!(this.vm.is_chat_pinned(&alice), "Pin chat to top pins it");
+            assert!(this.chat_menu.is_none());
+        });
+
+        open_chat_menu(cx, handle, 0);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                menu_label(window, "chat-menu-pin"),
+                "Unpin selected chat",
+                "a pinned chat offers Unpin selected chat"
+            );
+            window.click("chat-menu-pin", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            assert!(
+                !shell.read(cx).vm.is_chat_pinned(&alice),
+                "Unpin selected chat unpins it"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn escape_and_outside_clicks_dismiss_the_chat_menu(cx: &mut TestAppContext) {
+        let (handle, shell) = open_shell(cx);
+
+        // A click far from the menu dismisses it through the backdrop.
+        open_chat_menu(cx, handle, 0);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("chat-context-menu").is_some());
+            // Click a point far from the popover, inside the message column.
+            let away = Point::new(px(900.0), px(120.0));
+            window.pointer_down(away, MouseButton::Left, cx);
+            window.pointer_up(away, MouseButton::Left, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("chat-context-menu-backdrop").is_none(),
+                "an outside click dismisses the chat menu"
+            );
+        })
+        .unwrap();
+
+        // `Esc` reaches the workspace whenever a modal owns the focus, and closes the menu then.
+        open_chat_menu(cx, handle, 0);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("chat-context-menu").is_some());
+            shell.update(cx, |this, cx| {
+                this.vm.set_focus(FocusTarget::Composer);
+                this.sync_after_vm_change(window, cx);
+            });
+            window.render_frame(cx);
+            window.press("escape", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("chat-context-menu-backdrop").is_none(),
+                "Esc dismisses the chat menu"
+            );
+        })
+        .unwrap();
+
+        // Opening the command palette also drops the menu.
+        open_chat_menu(cx, handle, 0);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("chat-context-menu").is_some());
+            window.press("ctrl-k", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("chat-context-menu-backdrop").is_none(),
+                "opening the palette dismisses the chat menu"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_shift_e_archives_the_selected_chat_forever(cx: &mut TestAppContext) {
+        let (handle, shell) = open_shell(cx);
+        let alice = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            shell.update(cx, |this, cx| {
+                assert!(this.vm.select_chat_index(0));
+                this.vm.set_focus(FocusTarget::ChatList);
+                this.sync_after_vm_change(window, cx);
+            });
+            window.render_frame(cx);
+            window.press("ctrl-shift-e", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let this = shell.read(cx);
+            assert!(
+                this.vm.is_chat_kept_archived(&alice),
+                "Ctrl+Shift+E keeps the selected chat archived"
+            );
+            assert!(
+                !this.vm.chats().iter().any(|c| c.key == alice),
+                "Ctrl+Shift+E removes the chat from the active inbox list"
+            );
+        });
     }
 
     #[gpui_kit::test]

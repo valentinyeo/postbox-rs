@@ -2776,7 +2776,9 @@ mod tests {
             "personal:777@s.whatsapp.net",
         );
         let state = Arc::new(Mutex::new(MockState {
-            send_reply_template: Some(r#"{"client_id":"{cid}","msg_id":"3EB0ABC"}"#.into()),
+            send_reply_template: Some(
+                r#"{"client_id":"{cid}","status":"sent","msg_id":"3EB0ABC"}"#.into(),
+            ),
             ..Default::default()
         }));
         let (endpoint, server) = start_mock_server(state.clone()).await;

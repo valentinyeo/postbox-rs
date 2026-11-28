@@ -754,8 +754,20 @@ impl PostboxShell {
             id_prefix,
         } = style;
         let link_color = ShadcnPalette::for_choice(self.vm.theme()).link_color(bubble_bg);
+        let segments = split_text_and_links(body_text);
+        // No link in the body: a single text child wraps and clips exactly as before.
+        if !segments
+            .iter()
+            .any(|segment| matches!(segment, TextSegment::Link { .. }))
+        {
+            return div()
+                .text_size(px(body_px))
+                .text_color(rgb(bubble_fg))
+                .child(body_text.to_owned())
+                .into_any_element();
+        }
         let mut parts: Vec<AnyElement> = Vec::new();
-        for (segment_ix, segment) in split_text_and_links(body_text).into_iter().enumerate() {
+        for (segment_ix, segment) in segments.into_iter().enumerate() {
             match segment {
                 TextSegment::Text(text) => parts.push(div().child(text).into_any_element()),
                 TextSegment::Link { display, target } => parts.push(self.render_link_span(
@@ -920,9 +932,9 @@ impl PostboxShell {
         for (span_ix, span) in spans.iter().enumerate() {
             let base_id = format!("{id_prefix}-md-{ix}-{block_ix}-{line_ix}-{span_ix}");
             match span {
-                postbox_media::mrkdwn::MrkdwnSpan::Text(text) => parts.extend(
-                    self.render_slack_text_run(msg, text, style, emoji_ix, &base_id),
-                ),
+                postbox_media::mrkdwn::MrkdwnSpan::Text(text) => {
+                    parts.extend(self.render_slack_text_run(msg, text, style, emoji_ix, &base_id))
+                }
                 postbox_media::mrkdwn::MrkdwnSpan::Bold(text) => {
                     parts.push(
                         div()
@@ -984,9 +996,9 @@ impl PostboxShell {
         let mut parts: Vec<AnyElement> = Vec::new();
         for (link_ix, segment) in split_text_and_links(text).into_iter().enumerate() {
             match segment {
-                TextSegment::Text(chunk) => parts.extend(self.render_slack_emoji_text_run(
-                    msg, &chunk, style, emoji_ix, base_id,
-                )),
+                TextSegment::Text(chunk) => parts.extend(
+                    self.render_slack_emoji_text_run(msg, &chunk, style, emoji_ix),
+                ),
                 TextSegment::Link { display, target } => parts.push(self.render_link_span(
                     SharedString::from(format!("{base_id}-lnk{link_ix}")),
                     &display,
@@ -1000,16 +1012,20 @@ impl PostboxShell {
 
     /// Splits a text run on custom Slack emoji names so a texture replaces only the ones the
     /// workspace actually has, while standard shortcodes already arrived as Unicode.
+    ///
+    /// Emoji ids stay `{id_prefix}-slack-emoji-{row}-{n}` whatever mrkdwn span they land in, so
+    /// one id shape covers the whole body.
     fn render_slack_emoji_text_run(
         &self,
         msg: &Message,
         text: &str,
         style: BodyStyle,
         emoji_ix: &mut usize,
-        base_id: &str,
     ) -> Vec<AnyElement> {
         let BodyStyle {
-            body_px, bubble_fg, ..
+            body_px,
+            bubble_fg,
+            id_prefix,
         } = style;
         let team = msg.chat.account.as_str();
         let emoji_px = (body_px * 1.35).round().clamp(16.0, 28.0);
@@ -1039,7 +1055,9 @@ impl PostboxShell {
             }
             parts.push(
                 div()
-                    .id(SharedString::from(format!("{base_id}-emoji-{emoji_ix}")))
+                    .id(SharedString::from(format!(
+                        "{id_prefix}-slack-emoji-{ix}-{emoji_ix}"
+                    )))
                     .test_support()
                     .w(px(emoji_px))
                     .h(px(emoji_px))

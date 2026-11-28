@@ -1467,7 +1467,9 @@ impl PostboxShell {
             }
             // Every way of moving the palette highlight ends the same way: the view model
             // moves, then the list widget is told the new row so the render agrees.
-            PbAction::MoveViewUp | PbAction::MoveViewDown | PbAction::PaletteNext
+            PbAction::MoveViewUp
+            | PbAction::MoveViewDown
+            | PbAction::PaletteNext
             | PbAction::PalettePrev => {
                 let moved = match action {
                     PbAction::MoveViewUp | PbAction::PalettePrev => self.vm.palette_move_view_up(),

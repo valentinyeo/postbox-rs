@@ -219,21 +219,243 @@ pub fn build_timeline_items_with_options(
     items
 }
 
-/// Extracts `http://` / `https://` URLs and any media attachment filename from a message
-/// for `Ctrl+O` ("Open links and media in selected message").
-pub fn extract_links_and_media(message: &Message) -> Vec<String> {
-    let mut out = Vec::new();
-    for token in message.body.split_whitespace() {
-        let cleaned = token
-            .trim_start_matches(['(', '[', '<', '"', '\''])
-            .trim_end_matches(['.', '!', '?', ',', ';', ')', ']', '>', '"', '\'']);
-        if (cleaned.starts_with("https://") || cleaned.starts_with("http://"))
-            && cleaned.len() > 8
-            && !out.iter().any(|existing| existing == cleaned)
-        {
-            out.push(cleaned.to_owned());
+/// One run of a message body: either plain text or a link the user can click.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextSegment {
+    /// Text that is not a link, exactly as it appears in the body.
+    Text(String),
+    /// A link. `display` is what the bubble shows, `target` is what opens.
+    Link { display: String, target: String },
+}
+
+impl TextSegment {
+    /// The canonical openable target, for de-duplicating link lists.
+    pub fn target(&self) -> Option<&str> {
+        match self {
+            Self::Text(_) => None,
+            Self::Link { target, .. } => Some(target),
         }
     }
+}
+
+/// The schemes a link may carry. Anything else (`javascript:`, `file:`, `data:`, ...)
+/// is refused everywhere, so a message body can never steer the shell.
+const SAFE_URL_SCHEMES: [&str; 3] = ["http://", "https://", "mailto:"];
+
+/// `true` when `url` is a link this app is willing to hand to the browser or mail client.
+pub fn is_safe_link_target(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let Some(scheme) = SAFE_URL_SCHEMES
+        .iter()
+        .find(|scheme| lower.starts_with(*scheme))
+    else {
+        return false;
+    };
+    // `https://` on its own is not a link; a host or payload must follow the slashes.
+    trimmed[scheme.len()..].chars().any(|c| c != '/')
+}
+
+/// Trailing punctuation that ends a sentence rather than the URL itself.
+const TRAILING_PUNCTUATION: [char; 10] = ['.', ',', ';', '!', '?', ')', ']', '>', '"', '\''];
+
+/// Strips sentence punctuation from the end of `url`.
+///
+/// A closing `)` or `]` that balances an opening one inside the URL stays, so
+/// `https://en.wikipedia.org/wiki/Rust_(programming_language)` survives, and a query
+/// string such as `?knvt=MWdqcz...==` keeps its tail.
+fn trim_trailing_punctuation(url: &str) -> &str {
+    let mut end = url.len();
+    while end > 0 {
+        let last = url[..end].chars().next_back();
+        let Some(last) = last else { break };
+        if !TRAILING_PUNCTUATION.contains(&last) {
+            break;
+        }
+        if matches!(last, ')' | ']') {
+            let opened = if last == ')' { '(' } else { '[' };
+            let body = &url[..end];
+            // `Rust_(programming_language)` closes a bracket it opened, so keep it.
+            // A sentence-final `(see https://x)` does not, so drop it.
+            if body.matches(opened).count() >= body.matches(last).count() {
+                break;
+            }
+        }
+        end -= last.len_utf8();
+    }
+    &url[..end]
+}
+
+/// Canonical form of a detected link: `www.` grows an `https://` scheme, Slack mail
+/// links keep `mailto:`.
+fn canonical_target(raw: &str) -> Option<String> {
+    let candidate = if raw.to_ascii_lowercase().starts_with("www.") {
+        format!("https://{raw}")
+    } else {
+        raw.to_owned()
+    };
+    if is_safe_link_target(&candidate) {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+/// `true` when `candidate` starts the visible shape of a link.
+fn looks_like_link(candidate: &str) -> bool {
+    let lower = candidate.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("www.")
+}
+
+/// A link found in a body: where it starts, where it ends, what it shows, what it opens.
+struct FoundLink {
+    start: usize,
+    end: usize,
+    display: String,
+    target: String,
+}
+
+/// Finds the next link in `text` at or after `from`.
+fn find_link(text: &str, from: usize) -> Option<FoundLink> {
+    let bytes = text.as_bytes();
+    let mut search = from;
+    while search < text.len() {
+        if !text.is_char_boundary(search) {
+            search += 1;
+            continue;
+        }
+        // A Slack link wraps the target in angle brackets: `<https://x|label>` / `<mailto:a|b>`.
+        let slack_open = text.as_bytes()[search] == b'<';
+        let candidate_start = search + usize::from(slack_open);
+        if !starts_at_word_boundary(bytes, candidate_start) {
+            search += 1;
+            continue;
+        }
+        if slack_open {
+            if let Some(found) = find_slack_link(text, search, candidate_start) {
+                return Some(found);
+            }
+            search += 1;
+            continue;
+        }
+        let candidate = &text[candidate_start..];
+        if !looks_like_link(candidate) {
+            search += 1;
+            continue;
+        }
+        let raw = scan_link_body(candidate);
+        if raw.is_empty() {
+            search += 1;
+            continue;
+        }
+        let cleaned = trim_trailing_punctuation(raw);
+        if let Some(target) = canonical_target(cleaned) {
+            return Some(FoundLink {
+                start: search,
+                end: candidate_start + cleaned.len(),
+                display: cleaned.to_owned(),
+                target,
+            });
+        }
+        search = candidate_start + 1;
+    }
+    None
+}
+
+/// A Slack `<target|label>` / `<target>` link closing at the next `>`, if it is safe.
+fn find_slack_link(text: &str, start: usize, candidate_start: usize) -> Option<FoundLink> {
+    let inner_len = text[candidate_start..].find('>')?;
+    let inner = &text[candidate_start..candidate_start + inner_len];
+    let (raw, label) = match inner.split_once('|') {
+        Some((raw, label)) => (raw, Some(label.trim()).filter(|l| !l.is_empty())),
+        None => (inner, None),
+    };
+    if !looks_like_link(raw) {
+        return None;
+    }
+    let target = canonical_target(trim_trailing_punctuation(raw))?;
+    Some(FoundLink {
+        start,
+        end: candidate_start + inner_len + 1,
+        display: label.unwrap_or(raw).to_owned(),
+        target,
+    })
+}
+
+/// `true` when `ix` does not sit inside a word, so `xhttps://` is not a link.
+fn starts_at_word_boundary(bytes: &[u8], ix: usize) -> bool {
+    if ix == 0 {
+        return true;
+    }
+    let prev = bytes[ix - 1];
+    matches!(
+        prev,
+        b' ' | b'\n' | b'\t' | b'(' | b'[' | b'<' | b'"' | b'\'' | b',' | b';' | b':'
+    )
+}
+
+/// Characters that end a link. Whitespace and the Slack closing bracket stop it.
+fn is_link_terminator(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\u{201C}' | '\u{201D}' | '`')
+}
+
+/// The run of characters that can belong to a link, before punctuation trimming.
+fn scan_link_body(candidate: &str) -> &str {
+    let end = candidate
+        .char_indices()
+        .find(|(_, c)| is_link_terminator(*c))
+        .map(|(ix, _)| ix)
+        .unwrap_or(candidate.len());
+    &candidate[..end]
+}
+
+/// Splits a rendered message body into plain text and links.
+///
+/// Inline rendering and `Ctrl+O` both read this, so a URL looks the same in the bubble
+/// as it does in the `Open` palette.
+pub fn split_text_and_links(text: &str) -> Vec<TextSegment> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(found) = find_link(text, cursor) {
+        if found.start > cursor {
+            out.push(TextSegment::Text(text[cursor..found.start].to_owned()));
+        }
+        out.push(TextSegment::Link {
+            display: found.display,
+            target: found.target,
+        });
+        cursor = found.end;
+    }
+    if cursor < text.len() {
+        out.push(TextSegment::Text(text[cursor..].to_owned()));
+    }
+    out
+}
+
+/// Extracts every link target in `text`, in the order they appear, de-duplicated.
+pub fn extract_links(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for segment in split_text_and_links(text) {
+        if let Some(target) = segment.target()
+            && !out.iter().any(|existing| existing == target)
+        {
+            out.push(target.to_owned());
+        }
+    }
+    out
+}
+
+/// Extracts links and any media attachment filename from a message.
+///
+/// This feeds `Ctrl+O` (`"Open links and attachments in chat"`).
+pub fn extract_links_and_media(message: &Message) -> Vec<String> {
+    let mut out = extract_links(&message.body);
     if let Some(filename) = message.filename.as_deref().filter(|f| !f.is_empty())
         && !out.iter().any(|existing| existing == filename)
     {
@@ -417,5 +639,91 @@ mod tests {
             ]
         );
         assert_eq!(format_time_hm(&m.ts), "12:34");
+    }
+
+    #[test]
+    fn split_text_and_links_handles_plain_mail_www_and_slack_links() {
+        let segments = split_text_and_links(
+            "see https://www.instagram.com/reel/abc123/ and mailto:hi@example.com or www.hetzner.com/support",
+        );
+        let links: Vec<(&str, &str)> = segments
+            .iter()
+            .filter_map(|s| match s {
+                TextSegment::Link { display, target } => Some((display.as_str(), target.as_str())),
+                TextSegment::Text(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            links,
+            vec![
+                (
+                    "https://www.instagram.com/reel/abc123/",
+                    "https://www.instagram.com/reel/abc123/"
+                ),
+                ("mailto:hi@example.com", "mailto:hi@example.com"),
+                ("www.hetzner.com/support", "https://www.hetzner.com/support"),
+            ]
+        );
+    }
+
+    #[test]
+    fn split_text_and_links_wraps_slack_formatted_links() {
+        let body = "<https://example.com/a?b=1|Example A> and <https://example.com/plain> and <mailto:x@y.z|Mail>";
+        let segments = split_text_and_links(body);
+        let links: Vec<(&str, &str)> = segments
+            .iter()
+            .filter_map(|s| match s {
+                TextSegment::Link { display, target } => Some((display.as_str(), target.as_str())),
+                TextSegment::Text(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            links,
+            vec![
+                ("Example A", "https://example.com/a?b=1"),
+                ("https://example.com/plain", "https://example.com/plain"),
+                ("Mail", "mailto:x@y.z"),
+            ]
+        );
+    }
+
+    #[test]
+    fn split_text_and_links_trims_punctuation_without_eating_query_or_parens() {
+        assert_eq!(
+            extract_links("look https://x.dev/t?knvt=MWdqcz==."),
+            vec!["https://x.dev/t?knvt=MWdqcz=="]
+        );
+        assert_eq!(
+            extract_links("see https://en.wikipedia.org/wiki/Rust_(programming_language)"),
+            vec!["https://en.wikipedia.org/wiki/Rust_(programming_language)"]
+        );
+        assert_eq!(
+            extract_links("(see https://x.dev/page)"),
+            vec!["https://x.dev/page"]
+        );
+        assert_eq!(
+            extract_links("trailing https://x.dev/!"),
+            vec!["https://x.dev/"]
+        );
+    }
+
+    #[test]
+    fn unsafe_schemes_are_never_links() {
+        assert!(extract_links("javascript:alert(1)").is_empty());
+        assert!(extract_links("file:///etc/passwd").is_empty());
+        assert!(extract_links("data:text/html,<b>x</b>").is_empty());
+        assert!(extract_links("<javascript:alert(1)|click>").is_empty());
+        assert!(!is_safe_link_target("javascript:alert(1)"));
+        assert!(!is_safe_link_target("file:///etc/passwd"));
+        assert!(!is_safe_link_target("data:text/plain,hi"));
+        assert!(is_safe_link_target("mailto:hi@example.com"));
+        assert!(!is_safe_link_target("mailto:"));
+        assert!(is_safe_link_target("https://example.com"));
+        assert!(!is_safe_link_target("https://"));
+    }
+
+    #[test]
+    fn a_url_glued_to_a_word_is_not_a_link() {
+        assert!(extract_links("xhttps://nope.dev").is_empty());
     }
 }

@@ -28,6 +28,8 @@ pub struct ShadcnPalette {
     pub selection_fill: u32,
     pub selection_foreground: u32,
     pub draft_foreground: u32,
+    /// Inline link text, checked against every bubble surface for WCAG AA.
+    pub link: u32,
 }
 
 impl ShadcnPalette {
@@ -55,6 +57,7 @@ impl ShadcnPalette {
                 selection_fill: 0xFAFAFA,
                 selection_foreground: 0x18181B,
                 draft_foreground: 0xFAFAFA,
+                link: LINK_ON_DARK,
             },
             ThemeChoice::Amoled => Self {
                 background: 0x000000,
@@ -78,6 +81,7 @@ impl ShadcnPalette {
                 selection_fill: 0xFAFAFA,
                 selection_foreground: 0x000000,
                 draft_foreground: 0xFAFAFA,
+                link: LINK_ON_DARK,
             },
             ThemeChoice::Light => Self {
                 background: 0xFFFFFF,
@@ -101,6 +105,7 @@ impl ShadcnPalette {
                 selection_fill: 0x18181B,
                 selection_foreground: 0xFAFAFA,
                 draft_foreground: 0x18181B,
+                link: LINK_ON_LIGHT,
             },
         }
     }
@@ -114,7 +119,27 @@ impl ShadcnPalette {
             self.foreground
         }
     }
+
+    /// The link color a message body shows on `bg`.
+    ///
+    /// The token is already accessible blue. A surface that would drop it below WCAG AA
+    /// (Light's dark outgoing bubble, say) takes the accessible blue for that surface
+    /// instead, and only if both fail does it fall back to `foreground`.
+    pub fn link_color(&self, bg: u32) -> u32 {
+        for candidate in [self.link, LINK_ON_DARK, LINK_ON_LIGHT] {
+            if contrast_ratio(candidate, bg) >= 4.5 {
+                return candidate;
+            }
+        }
+        self.foreground
+    }
 }
+
+/// The schemes are shared with `timeline::is_safe_link_target`.
+/// Accessible blue for text on a dark surface (ZincDark, Amoled, or Light's dark bubbles).
+pub const LINK_ON_DARK: u32 = 0x93C5FD;
+/// Accessible blue for text on a light surface (the Light theme).
+pub const LINK_ON_LIGHT: u32 = 0x2563EB;
 
 fn linear_channel(channel: u8) -> f64 {
     let v = f64::from(channel) / 255.0;
@@ -224,7 +249,46 @@ mod tests {
             );
             assert!(contrast_ratio(p.draft_color(p.sidebar), p.sidebar) >= 4.5);
             assert!(contrast_ratio(p.draft_color(p.accent), p.accent) >= 4.5);
+            for bg in [
+                p.bubble_incoming,
+                p.bubble_outgoing,
+                p.card,
+                p.popover,
+                p.accent,
+                p.background,
+            ] {
+                let ratio = contrast_ratio(p.link_color(bg), bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{choice:?} link on {bg:#08X} failed AA: {ratio:.2}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn link_color_is_accessible_blue_in_every_theme() {
+        assert_eq!(
+            ShadcnPalette::for_choice(ThemeChoice::ZincDark).link,
+            LINK_ON_DARK
+        );
+        assert_eq!(
+            ShadcnPalette::for_choice(ThemeChoice::Amoled).link,
+            LINK_ON_DARK
+        );
+        assert_eq!(
+            ShadcnPalette::for_choice(ThemeChoice::Light).link,
+            LINK_ON_LIGHT
+        );
+
+        let dark = ShadcnPalette::for_choice(ThemeChoice::ZincDark);
+        assert!(contrast_ratio(dark.link, dark.bubble_incoming) >= 4.5);
+        assert!(contrast_ratio(dark.link, dark.bubble_outgoing) >= 4.5);
+        let light = ShadcnPalette::for_choice(ThemeChoice::Light);
+        assert!(contrast_ratio(light.link, light.bubble_incoming) >= 4.5);
+        assert_eq!(light.link_color(light.bubble_incoming), LINK_ON_LIGHT);
+        // Light's own outgoing bubble is dark, so it takes the blue for dark surfaces.
+        assert_eq!(light.link_color(light.bubble_outgoing), LINK_ON_DARK);
     }
 
     #[test]

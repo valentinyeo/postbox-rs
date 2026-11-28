@@ -55,12 +55,13 @@ pub use sync_bridge::{
     create_sync_bridge,
 };
 pub use theme::{
-    ARCHIVED_ROW_FOREGROUND_WEIGHT, ShadcnPalette, archived_row_color, archived_text_color,
-    contrast_ratio, relative_luminance,
+    ARCHIVED_ROW_FOREGROUND_WEIGHT, LINK_ON_DARK, LINK_ON_LIGHT, ShadcnPalette, archived_row_color,
+    archived_text_color, contrast_ratio, relative_luminance,
 };
 pub use timeline::{
-    OutboxBadge, ReadTickDisplay, TimelineItem, TimelineOptions, build_timeline_items,
-    build_timeline_items_with_options, extract_links_and_media, format_time_hm,
+    OutboxBadge, ReadTickDisplay, TextSegment, TimelineItem, TimelineOptions, build_timeline_items,
+    build_timeline_items_with_options, extract_links, extract_links_and_media, format_time_hm,
+    is_safe_link_target, split_text_and_links,
 };
 pub use viewmodel::{
     FocusTarget, PostboxLaunchContext, PostboxViewModel, SidebarChatRow, ThreadPanelState,

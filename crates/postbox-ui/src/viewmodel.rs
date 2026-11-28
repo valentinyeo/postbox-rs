@@ -10,6 +10,7 @@ use crate::palette::{
 use crate::sync_bridge::{HubConnectionStatus, SyncBridge, SyncCommand, SyncEvent};
 use crate::timeline::{
     TimelineItem, TimelineOptions, build_timeline_items_with_options, extract_links_and_media,
+    is_safe_link_target,
 };
 use postbox_core::archive::{
     ArchiveStatus, ArchiveTable, PendingArchiveIntent, archive_baseline, unix_seconds,
@@ -120,6 +121,15 @@ fn now_epoch_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// Appends every link target in `items` that is not already in `out`.
+fn push_unique(out: &mut Vec<String>, items: Vec<String>) {
+    for item in items {
+        if !out.iter().any(|existing| existing == &item) {
+            out.push(item);
+        }
+    }
 }
 
 fn now_epoch_millis() -> i64 {
@@ -2719,7 +2729,32 @@ impl PostboxViewModel {
     }
 
     pub fn open_links_palette(&mut self) {
+        // Pressing `Ctrl+O` again inside the `Open` palette keeps the query and highlight.
+        if self.palette.open && self.palette.mode == PaletteMode::Links {
+            return;
+        }
         self.open_palette_with_mode(PaletteMode::Links);
+    }
+
+    /// Every link and attachment in the open chat, for the `Ctrl+O` `Open` palette.
+    ///
+    /// The selected message comes first when it has links of its own, so `Ctrl+O` opens the
+    /// thing you were just reading; the rest of the chat follows newest-first, and the open
+    /// thread is included after that. Targets are de-duplicated across the whole list.
+    pub fn chat_links_and_attachments(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        if let Some(msg) = self.selected_message() {
+            push_unique(&mut out, extract_links_and_media(msg));
+        }
+        for msg in self.messages.iter().rev() {
+            push_unique(&mut out, extract_links_and_media(msg));
+        }
+        if let Some(panel) = self.thread_panel.as_ref() {
+            for msg in panel.messages.iter().rev() {
+                push_unique(&mut out, extract_links_and_media(msg));
+            }
+        }
+        out
     }
 
     fn open_palette_with_mode(&mut self, mode: PaletteMode) {
@@ -2897,9 +2932,7 @@ impl PostboxViewModel {
         };
 
         let links = if self.palette.mode == PaletteMode::Links {
-            self.selected_message()
-                .map(extract_links_and_media)
-                .unwrap_or_default()
+            self.chat_links_and_attachments()
         } else {
             Vec::new()
         };
@@ -2966,8 +2999,7 @@ impl PostboxViewModel {
                 self.palette.open = false;
                 self.palette.query.clear();
                 self.focus = FocusTarget::MessageList;
-                self.status_notice = Some(format!("Selected link: {target}"));
-                true
+                self.open_link_target(target)
             }
             PaletteEntryKind::Command(cmd) => {
                 self.execute_palette_command(cmd, archive_snapshot.as_ref())
@@ -2989,7 +3021,7 @@ impl PostboxViewModel {
                 self.open_sort_views_palette();
                 return true;
             }
-            PaletteCommand::OpenLinksInMessage => {
+            PaletteCommand::OpenLinksInChat => {
                 self.open_links_palette();
                 return true;
             }
@@ -3234,7 +3266,7 @@ impl PostboxViewModel {
             PaletteCommand::AttachFile => self.request_attachment_picker(),
             PaletteCommand::SearchChats
             | PaletteCommand::SortViews
-            | PaletteCommand::OpenLinksInMessage
+            | PaletteCommand::OpenLinksInChat
             | PaletteCommand::ShowShortcuts => unreachable!(),
         }
         true
@@ -3298,6 +3330,80 @@ impl PostboxViewModel {
         let path = self.media_path_for(chat, msg_id)?.clone();
         self.pending_external_video = None;
         Some(path)
+    }
+
+    /// Opens one entry from the `Ctrl+O` `Open` palette.
+    ///
+    /// A safe URL is queued on `pending_external_url`, which the desktop shell drains into
+    /// `cx.open_url`. Anything else is treated as an attachment in the open chat: a downloaded
+    /// image opens in the lightbox, and any other file downloads first and then opens.
+    pub fn open_link_target(&mut self, target: &str) -> bool {
+        if is_safe_link_target(target) {
+            if target.to_ascii_lowercase().starts_with("mailto:") {
+                self.status_notice = Some(format!("Opening {target}"));
+            } else {
+                self.status_notice = Some(format!("Opened {target}"));
+            }
+            self.pending_external_url = Some(target.to_owned());
+            return true;
+        }
+        let Some(msg) = self.attachment_for_target(target).cloned() else {
+            self.status_notice = Some(format!("Cannot open {target}"));
+            return false;
+        };
+        self.open_attachment_of_message(&msg)
+    }
+
+    /// The message in the open chat (or its open thread) whose attachment `target` names.
+    fn attachment_for_target(&self, target: &str) -> Option<&Message> {
+        let in_thread = self
+            .thread_panel
+            .as_ref()
+            .map(|panel| panel.messages.as_slice())
+            .unwrap_or_default();
+        self.messages.iter().chain(in_thread.iter()).find(|msg| {
+            msg.filename.as_deref() == Some(target)
+                || (!msg.msg_id.is_empty() && msg.msg_id == target)
+        })
+    }
+
+    /// Opens a message's attachment: images and GIFs in the lightbox, the rest via the shell.
+    fn open_attachment_of_message(&mut self, msg: &Message) -> bool {
+        let now = now_epoch_millis() as u64;
+        let label = self.attachment_display_label(msg);
+        let is_image_like = matches!(
+            msg.media_kind,
+            Some(
+                postbox_core::MediaKind::Image
+                    | postbox_core::MediaKind::Gif
+                    | postbox_core::MediaKind::Sticker
+            )
+        );
+        if is_image_like
+            && self
+                .media_path_for(&msg.chat, &msg.msg_id)
+                .is_some_and(|path| path.is_file())
+            && self.open_lightbox_for_message(&msg.msg_id, now)
+        {
+            self.status_notice = Some(format!("Opened {label}"));
+            return true;
+        }
+        if self
+            .media_path_for(&msg.chat, &msg.msg_id)
+            .is_some_and(|path| path.is_file())
+        {
+            self.pending_external_video = Some((msg.chat.clone(), msg.msg_id.clone()));
+            self.status_notice = Some(format!("Opening {label}"));
+            return true;
+        }
+        if !matches!(
+            self.media_status_for(&msg.chat, &msg.msg_id),
+            MediaItemStatus::Downloading
+        ) {
+            self.request_explicit_media_download(&msg.msg_id);
+        }
+        self.status_notice = Some(format!("Downloading {label}"));
+        true
     }
 
     pub fn take_pending_external_url(&mut self) -> Option<String> {
@@ -4364,6 +4470,158 @@ mod tests {
     }
 
     #[test]
+    fn open_palette_collects_links_across_the_whole_chat_newest_first() {
+        let mut store = seeded_store();
+        let chat = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
+        for (id, ts, body) in [
+            (
+                "m3",
+                "2025-01-16T09:00:00Z",
+                "older https://postbox.example/older",
+            ),
+            (
+                "m4",
+                "2025-01-16T10:00:00Z",
+                "newer <https://postbox.example/newest|Newest> and www.hetzner.com/support",
+            ),
+            (
+                "m5",
+                "2025-01-16T11:00:00Z",
+                "no links in this one, just words",
+            ),
+        ] {
+            store
+                .upsert_message(&Message {
+                    chat: chat.clone(),
+                    msg_id: id.into(),
+                    sender_id: "alice".into(),
+                    sender_name: "Alice".into(),
+                    from_me: false,
+                    ts: ts.into(),
+                    body: body.into(),
+                    reply_to_id: None,
+                    reply_broadcast: false,
+                    media_kind: None,
+                    mime_type: None,
+                    filename: None,
+                    file_size: None,
+                    reactions: vec![],
+                    read_status: ReadStatus::Read,
+                    deleted: false,
+                })
+                .unwrap();
+        }
+        let mut vm = PostboxViewModel::new(store, Keymap::postbox_defaults(), "0.1.0");
+        assert!(vm.select_chat_index(0));
+        // Selecting the oldest message with a link must still list the whole chat.
+        vm.select_message_index(0);
+        vm.open_links_palette();
+        assert_eq!(vm.palette_mode(), PaletteMode::Links);
+        let labels: Vec<&str> = vm
+            .palette_entries()
+            .iter()
+            .map(|e| e.label.as_str())
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                "https://postbox.example/release",
+                "https://postbox.example/newest",
+                "https://www.hetzner.com/support",
+                "https://postbox.example/older",
+            ]
+        );
+
+        // Typing filters, arrow keys move, Enter opens and closes.
+        vm.set_palette_query("hetzner");
+        assert_eq!(vm.palette_entries().len(), 1);
+        assert!(vm.execute_palette_selected());
+        assert!(!vm.palette_open());
+        assert_eq!(
+            vm.take_pending_external_url().as_deref(),
+            Some("https://www.hetzner.com/support")
+        );
+    }
+
+    #[test]
+    fn open_palette_puts_the_selected_messages_links_first() {
+        let mut store = seeded_store();
+        let chat = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
+        store
+            .upsert_message(&Message {
+                chat,
+                msg_id: "m9".into(),
+                sender_id: "alice".into(),
+                sender_name: "Alice".into(),
+                from_me: false,
+                ts: "2025-01-17T09:00:00Z".into(),
+                body: "pinned https://postbox.example/pinned".into(),
+                reply_to_id: None,
+                reply_broadcast: false,
+                media_kind: None,
+                mime_type: None,
+                filename: None,
+                file_size: None,
+                reactions: vec![],
+                read_status: ReadStatus::Read,
+                deleted: false,
+            })
+            .unwrap();
+        let mut vm = PostboxViewModel::new(store, Keymap::postbox_defaults(), "0.1.0");
+        assert!(vm.select_chat_index(0));
+        let pinned_ix = vm
+            .messages
+            .iter()
+            .position(|m| m.msg_id == "m9")
+            .expect("the pinned message is loaded");
+        vm.select_message_index(pinned_ix);
+        vm.open_links_palette();
+        assert_eq!(
+            vm.palette_entries()[0].label,
+            "https://postbox.example/pinned"
+        );
+        // The rest of the chat still follows, de-duplicated.
+        let labels: Vec<&str> = vm
+            .palette_entries()
+            .iter()
+            .map(|e| e.label.as_str())
+            .collect();
+        assert!(labels.contains(&"https://postbox.example/release"));
+        assert_eq!(
+            labels
+                .iter()
+                .filter(|l| **l == "https://postbox.example/pinned")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn ctrl_o_inside_the_open_palette_keeps_the_query() {
+        let mut vm = PostboxViewModel::new(seeded_store(), Keymap::postbox_defaults(), "0.1.0");
+        assert!(vm.select_chat_index(0));
+        vm.open_links_palette();
+        vm.set_palette_query("release");
+        vm.palette_next();
+        vm.open_links_palette();
+        assert_eq!(vm.palette_query(), "release");
+        assert_eq!(vm.palette_selected_index(), 0);
+        assert_eq!(vm.palette_entries().len(), 1);
+    }
+
+    #[test]
+    fn open_palette_refuses_unsafe_targets() {
+        let mut vm = PostboxViewModel::new(seeded_store(), Keymap::postbox_defaults(), "0.1.0");
+        assert!(!vm.open_link_target("javascript:alert(1)"));
+        assert!(vm.take_pending_external_url().is_none());
+        assert!(vm.open_link_target("mailto:hi@example.com"));
+        assert_eq!(
+            vm.take_pending_external_url().as_deref(),
+            Some("mailto:hi@example.com")
+        );
+    }
+
+    #[test]
     fn sort_views_palette_reorders_accounts_and_persists_view_order() {
         let mut vm = PostboxViewModel::new(seeded_store(), Keymap::postbox_defaults(), "0.1.0");
         assert_eq!(vm.accounts()[0].label, "WhatsApp");
@@ -4406,6 +4664,16 @@ mod tests {
         assert_eq!(
             vm.palette_entries()[0].label,
             "https://postbox.example/release"
+        );
+        assert!(vm.execute_palette_selected());
+        assert!(!vm.palette_open());
+        assert_eq!(
+            vm.take_pending_external_url().as_deref(),
+            Some("https://postbox.example/release")
+        );
+        assert_eq!(
+            vm.status_notice(),
+            Some("Opened https://postbox.example/release")
         );
         vm.handle_escape();
         assert!(!vm.palette_open());

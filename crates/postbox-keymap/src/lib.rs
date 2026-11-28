@@ -385,7 +385,45 @@ impl Keymap {
                 KeyContext::Workspace,
                 "ctrl-o",
                 Action::OpenLinksAndMedia,
-                "Open links and media in selected message",
+                "Open links and attachments in chat",
+            ),
+            // `Ctrl+O` has to reach the shell from every focusable pane, not just the
+            // workspace: a focused composer or message list swallows keys it does not bind.
+            b(
+                KeyContext::Composer,
+                "ctrl-o",
+                Action::OpenLinksAndMedia,
+                "Open links and attachments in chat",
+            ),
+            b(
+                KeyContext::ComposerEmpty,
+                "ctrl-o",
+                Action::OpenLinksAndMedia,
+                "Open links and attachments in chat",
+            ),
+            b(
+                KeyContext::MessageList,
+                "ctrl-o",
+                Action::OpenLinksAndMedia,
+                "Open links and attachments in chat",
+            ),
+            b(
+                KeyContext::ChatList,
+                "ctrl-o",
+                Action::OpenLinksAndMedia,
+                "Open links and attachments in chat",
+            ),
+            b(
+                KeyContext::ThreadPanel,
+                "ctrl-o",
+                Action::OpenLinksAndMedia,
+                "Open links and attachments in chat",
+            ),
+            b(
+                KeyContext::VoiceRecording,
+                "ctrl-o",
+                Action::OpenLinksAndMedia,
+                "Open links and attachments in chat",
             ),
             b(
                 KeyContext::ChatList,
@@ -509,18 +547,6 @@ impl Keymap {
             ),
             b(
                 KeyContext::Palette,
-                "j",
-                Action::PaletteNext,
-                "Move palette selection down in links mode",
-            ),
-            b(
-                KeyContext::Palette,
-                "k",
-                Action::PalettePrev,
-                "Move palette selection up in links mode",
-            ),
-            b(
-                KeyContext::Palette,
                 "enter",
                 Action::PaletteActivate,
                 "Run selected palette item",
@@ -530,6 +556,42 @@ impl Keymap {
                 "escape",
                 Action::ClosePalette,
                 "Close command palette",
+            ),
+            b(
+                KeyContext::Palette,
+                "j",
+                Action::PaletteNext,
+                "Move palette selection down",
+            ),
+            b(
+                KeyContext::Palette,
+                "k",
+                Action::PalettePrev,
+                "Move palette selection up",
+            ),
+            b(
+                KeyContext::Palette,
+                "ctrl-j",
+                Action::PaletteNext,
+                "Move palette selection down",
+            ),
+            b(
+                KeyContext::Palette,
+                "ctrl-n",
+                Action::PaletteNext,
+                "Move palette selection down",
+            ),
+            b(
+                KeyContext::Palette,
+                "ctrl-k",
+                Action::PalettePrev,
+                "Move palette selection up",
+            ),
+            b(
+                KeyContext::Palette,
+                "ctrl-p",
+                Action::PalettePrev,
+                "Move palette selection up",
             ),
             b(
                 KeyContext::Palette,
@@ -1215,7 +1277,7 @@ const MESSENGERS_SHORTCUTS: &[ShortcutEntry] = &[
 const OPEN_AND_VIEW_SHORTCUTS: &[ShortcutEntry] = &[
     ShortcutEntry {
         key: "Ctrl+O",
-        desc: "Open links and media in the selected message",
+        desc: "Open links and attachments in the chat",
     },
     ShortcutEntry {
         key: "Double-click a video",
@@ -1549,6 +1611,53 @@ mod tests {
         assert_eq!(
             map.resolve(KeyContext::VideoPlayer, "escape"),
             Some(Action::CloseVideoPlayer)
+        );
+    }
+
+    #[test]
+    fn ctrl_o_opens_links_from_every_pane() {
+        let map = Keymap::postbox_defaults();
+        for context in [
+            KeyContext::Workspace,
+            KeyContext::Composer,
+            KeyContext::ComposerEmpty,
+            KeyContext::MessageList,
+            KeyContext::ChatList,
+            KeyContext::ThreadPanel,
+            KeyContext::VoiceRecording,
+        ] {
+            assert_eq!(
+                map.resolve(context, "ctrl-o"),
+                Some(Action::OpenLinksAndMedia),
+                "Ctrl+O must open the Open palette from {context:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn links_palette_moves_on_arrows_vim_and_emacs_keys() {
+        let map = Keymap::postbox_defaults();
+        for stroke in ["down", "j", "ctrl-j", "ctrl-n"] {
+            assert_eq!(
+                map.resolve(KeyContext::Palette, stroke),
+                Some(Action::PaletteNext),
+                "{stroke} moves the Open palette selection down"
+            );
+        }
+        for stroke in ["up", "k", "ctrl-k", "ctrl-p"] {
+            assert_eq!(
+                map.resolve(KeyContext::Palette, stroke),
+                Some(Action::PalettePrev),
+                "{stroke} moves the Open palette selection up"
+            );
+        }
+        assert_eq!(
+            map.resolve(KeyContext::Palette, "enter"),
+            Some(Action::PaletteActivate)
+        );
+        assert_eq!(
+            map.resolve(KeyContext::Palette, "escape"),
+            Some(Action::ClosePalette)
         );
     }
 

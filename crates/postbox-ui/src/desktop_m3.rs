@@ -6,13 +6,14 @@ use crate::desktop::{
 };
 use crate::geometry::{TYPE_LABEL_PX, TYPE_TIME_PX};
 use crate::theme::ShadcnPalette;
+use crate::timeline::{TextSegment, is_safe_link_target, split_text_and_links};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement, MouseButton,
-    ObjectFit, ParentElement as _, RenderImage, SharedString, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, Window, div, hsla, img, px, rgb,
+    AnyElement, Context, Entity, FocusHandle, IntoElement, MouseButton, ObjectFit,
+    ParentElement as _, RenderImage, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, Window, div, hsla, img, px, rgb,
 };
 use postbox_core::{ChatKey, Message, Provider};
 use postbox_media::decode::{
@@ -31,9 +32,19 @@ use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Blue a Slack link and mention pill use, matching the wireframe's `#93c5fd`.
-pub(crate) const SLACK_LINK_COLOR: u32 = 0x93C5FD;
-/// Faint blue behind a mention pill.
+/// Type, color and id prefix for one rendered message body run.
+///
+/// Bundled so the body, link and emoji renderers keep a small argument list.
+#[derive(Clone, Copy)]
+struct BodyStyle<'a> {
+    body_px: f32,
+    bubble_fg: u32,
+    bubble_bg: u32,
+    id_prefix: &'a str,
+}
+
+/// Faint blue behind a mention pill. Link text uses the theme's accessible blue, checked
+/// against the surface it sits on.
 pub(crate) const SLACK_MENTION_BG: u32 = 0x1E293B;
 
 /// Texture key prefixes. M5.5 purges by prefix on chat switch and on minimize/idle, so these
@@ -701,20 +712,125 @@ impl PostboxShell {
         id_prefix: &str,
     ) -> AnyElement {
         let p = ShadcnPalette::for_choice(self.vm.theme());
-        if msg.chat.provider != Provider::Slack {
-            return div()
-                .text_size(px(body_px))
-                .text_color(rgb(bubble_fg))
-                .child(body_text)
-                .into_any_element();
+        let style = BodyStyle {
+            body_px,
+            bubble_fg,
+            bubble_bg: self.message_surface_color(msg, id_prefix, &p),
+            id_prefix,
+        };
+        if msg.chat.provider == Provider::Slack {
+            return self.render_slack_body(msg, &body_text, ix, style);
         }
-        let team = msg.chat.account.as_str();
-        let blocks = postbox_media::mrkdwn::parse_mrkdwn(&body_text);
+        self.render_plain_body_runs(msg, &body_text, style)
+    }
+
+    /// The background a message body sits on, so link color can be checked against it.
+    fn message_surface_color(&self, msg: &Message, id_prefix: &str, p: &ShadcnPalette) -> u32 {
+        let slack_style =
+            crate::desktop::is_slack_display_style(id_prefix, self.vm.chat_replies_fold());
+        if slack_style {
+            return p.card;
+        }
+        if msg.from_me {
+            p.bubble_outgoing
+        } else {
+            p.bubble_incoming
+        }
+    }
+
+    /// Renders a plain or WhatsApp body as wrapping runs, with every link its own blue,
+    /// clickable span. Reading `split_text_and_links` here is what makes `Ctrl+O` and the
+    /// bubble agree on which text is a link.
+    fn render_plain_body_runs(
+        &self,
+        msg: &Message,
+        body_text: &str,
+        style: BodyStyle,
+    ) -> AnyElement {
+        let BodyStyle {
+            body_px,
+            bubble_fg,
+            bubble_bg,
+            id_prefix,
+        } = style;
+        let link_color = ShadcnPalette::for_choice(self.vm.theme()).link_color(bubble_bg);
+        let mut parts: Vec<AnyElement> = Vec::new();
+        for (segment_ix, segment) in split_text_and_links(body_text).into_iter().enumerate() {
+            match segment {
+                TextSegment::Text(text) => parts.push(div().child(text).into_any_element()),
+                TextSegment::Link { display, target } => parts.push(self.render_link_span(
+                    SharedString::from(format!("{id_prefix}-link-{}-{segment_ix}", msg.msg_id)),
+                    &display,
+                    &target,
+                    link_color,
+                )),
+            }
+        }
+        div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .w_full()
+            .min_w(px(0.0))
+            .text_size(px(body_px))
+            .text_color(rgb(bubble_fg))
+            .children(parts)
+            .into_any_element()
+    }
+
+    /// One blue, underlined, clickable run of a message body.
+    ///
+    /// A click never selects the bubble or starts a drag, and a target outside http, https
+    /// and mailto is refused, so a message body can never steer the shell.
+    fn render_link_span(
+        &self,
+        id: SharedString,
+        display: &str,
+        target: &str,
+        link_color: u32,
+    ) -> AnyElement {
+        let url = target.to_owned();
+        div()
+            .id(id)
+            .test_support()
+            .aria_label(url.clone())
+            .text_color(rgb(link_color))
+            .underline()
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                if is_safe_link_target(&url) {
+                    cx.open_url(&url);
+                }
+                window.refresh();
+            })
+            .child(display.to_owned())
+            .into_any_element()
+    }
+
+    /// Renders a Slack body: mrkdwn blocks with quotes, bullets, emphasis and mention pills,
+    /// every link clickable, and custom emoji swapped for their texture.
+    fn render_slack_body(
+        &self,
+        msg: &Message,
+        body_text: &str,
+        ix: usize,
+        style: BodyStyle,
+    ) -> AnyElement {
+        let BodyStyle {
+            body_px, bubble_fg, ..
+        } = style;
+        let p = ShadcnPalette::for_choice(self.vm.theme());
+        let blocks = postbox_media::mrkdwn::parse_mrkdwn(body_text);
         if blocks.is_empty() {
             return div()
                 .text_size(px(body_px))
                 .text_color(rgb(bubble_fg))
-                .child(body_text)
+                .child(body_text.to_owned())
                 .into_any_element();
         }
         let mut rows: Vec<AnyElement> = Vec::new();
@@ -726,12 +842,10 @@ impl PostboxShell {
             let mut lines: Vec<AnyElement> = Vec::new();
             for (line_ix, spans) in block.lines.iter().enumerate() {
                 let line = self.render_mrkdwn_line_element(
+                    msg,
                     spans,
-                    body_px,
-                    bubble_fg,
-                    team,
+                    style,
                     ix,
-                    id_prefix,
                     block_ix,
                     line_ix,
                     &mut emoji_ix,
@@ -787,28 +901,28 @@ impl PostboxShell {
     #[allow(clippy::too_many_arguments)]
     fn render_mrkdwn_line_element(
         &self,
+        msg: &Message,
         spans: &[postbox_media::mrkdwn::MrkdwnSpan],
-        body_px: f32,
-        bubble_fg: u32,
-        team: &str,
+        style: BodyStyle,
         ix: usize,
-        id_prefix: &str,
         block_ix: usize,
         line_ix: usize,
         emoji_ix: &mut usize,
     ) -> AnyElement {
-        let link_color = SLACK_LINK_COLOR;
+        let BodyStyle {
+            body_px,
+            bubble_fg,
+            bubble_bg,
+            id_prefix,
+        } = style;
+        let link_color = ShadcnPalette::for_choice(self.vm.theme()).link_color(bubble_bg);
         let mut parts: Vec<AnyElement> = Vec::new();
         for (span_ix, span) in spans.iter().enumerate() {
-            let element_id = SharedString::from(format!(
-                "{id_prefix}-md-{ix}-{block_ix}-{line_ix}-{span_ix}"
-            ));
+            let base_id = format!("{id_prefix}-md-{ix}-{block_ix}-{line_ix}-{span_ix}");
             match span {
-                postbox_media::mrkdwn::MrkdwnSpan::Text(text) => {
-                    parts.extend(self.render_slack_emoji_text_run(
-                        text, body_px, bubble_fg, team, ix, id_prefix, emoji_ix,
-                    ));
-                }
+                postbox_media::mrkdwn::MrkdwnSpan::Text(text) => parts.extend(
+                    self.render_slack_text_run(msg, text, style, emoji_ix, &base_id),
+                ),
                 postbox_media::mrkdwn::MrkdwnSpan::Bold(text) => {
                     parts.push(
                         div()
@@ -823,7 +937,7 @@ impl PostboxShell {
                 postbox_media::mrkdwn::MrkdwnSpan::Mention(handle) => {
                     parts.push(
                         div()
-                            .id(element_id)
+                            .id(SharedString::from(base_id))
                             .test_support()
                             .px_1p5()
                             .rounded(px(4.0))
@@ -835,23 +949,12 @@ impl PostboxShell {
                     );
                 }
                 postbox_media::mrkdwn::MrkdwnSpan::Link { url, label } => {
-                    let open_url = url.clone();
-                    parts.push(
-                        div()
-                            .id(element_id)
-                            .test_support()
-                            .text_color(rgb(link_color))
-                            .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(move |_, _, cx| {
-                                cx.stop_propagation();
-                                cx.open_url(&open_url);
-                            })
-                            .child(label.clone())
-                            .into_any_element(),
-                    );
+                    parts.push(self.render_link_span(
+                        SharedString::from(base_id),
+                        label,
+                        url,
+                        link_color,
+                    ));
                 }
             }
         }
@@ -867,19 +970,48 @@ impl PostboxShell {
             .into_any_element()
     }
 
+    /// Splits one plain mrkdwn run into text and links, so a bare URL inside a Slack message
+    /// opens on click just like a `<https://…|label>` token does.
+    fn render_slack_text_run(
+        &self,
+        msg: &Message,
+        text: &str,
+        style: BodyStyle,
+        emoji_ix: &mut usize,
+        base_id: &str,
+    ) -> Vec<AnyElement> {
+        let link_color = ShadcnPalette::for_choice(self.vm.theme()).link_color(style.bubble_bg);
+        let mut parts: Vec<AnyElement> = Vec::new();
+        for (link_ix, segment) in split_text_and_links(text).into_iter().enumerate() {
+            match segment {
+                TextSegment::Text(chunk) => parts.extend(self.render_slack_emoji_text_run(
+                    msg, &chunk, style, emoji_ix, base_id,
+                )),
+                TextSegment::Link { display, target } => parts.push(self.render_link_span(
+                    SharedString::from(format!("{base_id}-lnk{link_ix}")),
+                    &display,
+                    &target,
+                    link_color,
+                )),
+            }
+        }
+        parts
+    }
+
     /// Splits a text run on custom Slack emoji names so a texture replaces only the ones the
     /// workspace actually has, while standard shortcodes already arrived as Unicode.
-    #[allow(clippy::too_many_arguments)]
     fn render_slack_emoji_text_run(
         &self,
+        msg: &Message,
         text: &str,
-        body_px: f32,
-        bubble_fg: u32,
-        team: &str,
-        ix: usize,
-        id_prefix: &str,
+        style: BodyStyle,
         emoji_ix: &mut usize,
+        base_id: &str,
     ) -> Vec<AnyElement> {
+        let BodyStyle {
+            body_px, bubble_fg, ..
+        } = style;
+        let team = msg.chat.account.as_str();
         let emoji_px = (body_px * 1.35).round().clamp(16.0, 28.0);
         let mut parts: Vec<AnyElement> = Vec::new();
         let mut cursor = 0usize;
@@ -907,10 +1039,7 @@ impl PostboxShell {
             }
             parts.push(
                 div()
-                    .id(SharedString::from(format!(
-                        "{id_prefix}-slack-emoji-{ix}-{}",
-                        *emoji_ix
-                    )))
+                    .id(SharedString::from(format!("{base_id}-emoji-{emoji_ix}")))
                     .test_support()
                     .w(px(emoji_px))
                     .h(px(emoji_px))

@@ -58,7 +58,10 @@ pub fn apply_embedded_window_icon() {
     let Some(icons) = ICONS.get_or_init(|| {
         // SAFETY: None selects the current executable without changing its reference count.
         let module = unsafe { GetModuleHandleW(None) }.ok()?;
-        let resource = PCWSTR(1usize as *const u16);
+        // MAKEINTRESOURCE(1): an integer resource id carried in the pointer slot, never
+        // dereferenced. `without_provenance` says exactly that; a cast from `1usize` would
+        // claim a provenance this pointer does not have.
+        let resource = PCWSTR(std::ptr::without_provenance(1));
         // SAFETY: resource is MAKEINTRESOURCE(1) in the current module; metrics have no
         // preconditions. The resulting handle is retained in ICONS for the process lifetime.
         let big = unsafe {

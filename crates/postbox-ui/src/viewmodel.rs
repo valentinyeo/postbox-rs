@@ -1456,6 +1456,7 @@ impl PostboxViewModel {
                 is_group: chat.is_group,
                 fold_replies: fold,
                 outbox_by_client_id: &outbox_map,
+                now_unix: now_epoch_secs(),
             },
         );
     }
@@ -2263,6 +2264,7 @@ impl PostboxViewModel {
                 is_group,
                 fold_replies: false,
                 outbox_by_client_id: &outbox_map,
+                now_unix: now_epoch_secs(),
             },
         );
         if let Some(panel) = &mut self.thread_panel {

@@ -2,6 +2,7 @@
 
 use crate::desktop::{
     PostboxShell, RADIUS_BUBBLE_PX, RADIUS_CHIP_PX, RADIUS_MODAL_PX, RADIUS_ROW_PX,
+    SLACK_AVATAR_GUTTER_PX,
 };
 use crate::geometry::{TYPE_LABEL_PX, TYPE_TIME_PX};
 use crate::theme::ShadcnPalette;
@@ -29,6 +30,11 @@ use smallvec::smallvec;
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// Blue a Slack link and mention pill use, matching the wireframe's `#93c5fd`.
+pub(crate) const SLACK_LINK_COLOR: u32 = 0x93C5FD;
+/// Faint blue behind a mention pill.
+pub(crate) const SLACK_MENTION_BG: u32 = 0x1E293B;
 
 /// Texture key prefixes. M5.5 purges by prefix on chat switch and on minimize/idle, so these
 /// must stay in sync with the `*_tex_key` builders below.
@@ -694,84 +700,241 @@ impl PostboxShell {
         ix: usize,
         id_prefix: &str,
     ) -> AnyElement {
-        if msg.chat.provider != Provider::Slack || !body_text.contains(':') {
+        let p = ShadcnPalette::for_choice(self.vm.theme());
+        if msg.chat.provider != Provider::Slack {
             return div()
                 .text_size(px(body_px))
                 .text_color(rgb(bubble_fg))
                 .child(body_text)
                 .into_any_element();
         }
-
         let team = msg.chat.account.as_str();
-        let emoji_px = (body_px * 1.35).round().clamp(16.0, 28.0);
-        let mut parts: Vec<AnyElement> = Vec::new();
-        let mut cursor = 0usize;
-        let mut matched_any = false;
+        let blocks = postbox_media::mrkdwn::parse_mrkdwn(&body_text);
+        if blocks.is_empty() {
+            return div()
+                .text_size(px(body_px))
+                .text_color(rgb(bubble_fg))
+                .child(body_text)
+                .into_any_element();
+        }
+        let mut rows: Vec<AnyElement> = Vec::new();
+        // One running counter per body, so every custom emoji texture gets a unique id.
         let mut emoji_ix = 0usize;
+        for (block_ix, block) in blocks.iter().enumerate() {
+            let quote = block.kind == postbox_media::mrkdwn::MrkdwnBlockKind::Quote;
+            let bullet = block.kind == postbox_media::mrkdwn::MrkdwnBlockKind::Bullet;
+            let mut lines: Vec<AnyElement> = Vec::new();
+            for (line_ix, spans) in block.lines.iter().enumerate() {
+                let line = self.render_mrkdwn_line_element(
+                    spans,
+                    body_px,
+                    bubble_fg,
+                    team,
+                    ix,
+                    id_prefix,
+                    block_ix,
+                    line_ix,
+                    &mut emoji_ix,
+                );
+                lines.push(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .min_w_0()
+                        .when(bullet, |el| {
+                            el.gap_1p5().child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(body_px))
+                                    .text_color(rgb(bubble_fg))
+                                    .child("\u{2022}"),
+                            )
+                        })
+                        .child(div().flex_1().min_w_0().child(line))
+                        .into_any_element(),
+                );
+            }
+            // A quote draws one 3px muted bar down its whole run of lines.
+            rows.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .when(quote, |el| {
+                        el.border_l_3()
+                            .border_color(rgb(p.muted_foreground))
+                            .pl_2p5()
+                            .my_0p5()
+                    })
+                    .children(lines)
+                    .into_any_element(),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .min_w_0()
+            .text_size(px(body_px))
+            .text_color(rgb(bubble_fg))
+            .children(rows)
+            .into_any_element()
+    }
 
-        let mut scan = 0usize;
-        while let Some(tok) = postbox_media::avatar::next_slack_emoji_token(&body_text, scan) {
-            scan = tok.end;
-            if let Some(path) = self.vm.slack_emoji_path_for(team, tok.name)
-                && let Some(entry) = self
-                    .gpu_textures
-                    .peek(&slack_emoji_tex_key(team, tok.name, path))
-                && let Some(frame) = entry.frame_at(self.gif_tick)
-            {
-                if tok.start > cursor {
+    /// Draws one mrkdwn line: text runs, bold and italic, mention pills, and blue links, with any
+    /// custom Slack emoji swapped for its texture.
+    #[allow(clippy::too_many_arguments)]
+    fn render_mrkdwn_line_element(
+        &self,
+        spans: &[postbox_media::mrkdwn::MrkdwnSpan],
+        body_px: f32,
+        bubble_fg: u32,
+        team: &str,
+        ix: usize,
+        id_prefix: &str,
+        block_ix: usize,
+        line_ix: usize,
+        emoji_ix: &mut usize,
+    ) -> AnyElement {
+        let link_color = SLACK_LINK_COLOR;
+        let mut parts: Vec<AnyElement> = Vec::new();
+        for (span_ix, span) in spans.iter().enumerate() {
+            let element_id = SharedString::from(format!(
+                "{id_prefix}-md-{ix}-{block_ix}-{line_ix}-{span_ix}"
+            ));
+            match span {
+                postbox_media::mrkdwn::MrkdwnSpan::Text(text) => {
+                    parts.extend(self.render_slack_emoji_text_run(
+                        text, body_px, bubble_fg, team, ix, id_prefix, emoji_ix,
+                    ));
+                }
+                postbox_media::mrkdwn::MrkdwnSpan::Bold(text) => {
                     parts.push(
                         div()
-                            .child(body_text[cursor..tok.start].to_owned())
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child(text.clone())
                             .into_any_element(),
                     );
                 }
-                parts.push(
-                    div()
-                        .id(SharedString::from(format!(
-                            "{id_prefix}-slack-emoji-{ix}-{emoji_ix}"
-                        )))
-                        .test_support()
-                        .w(px(emoji_px))
-                        .h(px(emoji_px))
-                        .flex_shrink_0()
-                        .child(
-                            img(frame)
-                                .w(px(emoji_px))
-                                .h(px(emoji_px))
-                                .object_fit(ObjectFit::Contain),
-                        )
-                        .into_any_element(),
-                );
-                emoji_ix += 1;
-                matched_any = true;
-                cursor = tok.end;
+                postbox_media::mrkdwn::MrkdwnSpan::Italic(text) => {
+                    parts.push(div().italic().child(text.clone()).into_any_element());
+                }
+                postbox_media::mrkdwn::MrkdwnSpan::Mention(handle) => {
+                    parts.push(
+                        div()
+                            .id(element_id)
+                            .test_support()
+                            .px_1p5()
+                            .rounded(px(4.0))
+                            .bg(rgb(SLACK_MENTION_BG))
+                            .text_color(rgb(link_color))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .child(handle.clone())
+                            .into_any_element(),
+                    );
+                }
+                postbox_media::mrkdwn::MrkdwnSpan::Link { url, label } => {
+                    let open_url = url.clone();
+                    parts.push(
+                        div()
+                            .id(element_id)
+                            .test_support()
+                            .text_color(rgb(link_color))
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                cx.open_url(&open_url);
+                            })
+                            .child(label.clone())
+                            .into_any_element(),
+                    );
+                }
             }
-        }
-
-        if !matched_any {
-            return div()
-                .text_size(px(body_px))
-                .text_color(rgb(bubble_fg))
-                .child(body_text)
-                .into_any_element();
-        }
-        if cursor < body_text.len() {
-            parts.push(
-                div()
-                    .child(body_text[cursor..].to_owned())
-                    .into_any_element(),
-            );
         }
         div()
             .flex()
             .flex_row()
             .flex_wrap()
             .items_center()
-            .gap_1()
+            .min_w_0()
             .text_size(px(body_px))
             .text_color(rgb(bubble_fg))
             .children(parts)
             .into_any_element()
+    }
+
+    /// Splits a text run on custom Slack emoji names so a texture replaces only the ones the
+    /// workspace actually has, while standard shortcodes already arrived as Unicode.
+    #[allow(clippy::too_many_arguments)]
+    fn render_slack_emoji_text_run(
+        &self,
+        text: &str,
+        body_px: f32,
+        bubble_fg: u32,
+        team: &str,
+        ix: usize,
+        id_prefix: &str,
+        emoji_ix: &mut usize,
+    ) -> Vec<AnyElement> {
+        let emoji_px = (body_px * 1.35).round().clamp(16.0, 28.0);
+        let mut parts: Vec<AnyElement> = Vec::new();
+        let mut cursor = 0usize;
+        let mut scan = 0usize;
+        while let Some(tok) = postbox_media::avatar::next_slack_emoji_token(text, scan) {
+            scan = tok.end;
+            let Some(path) = self.vm.slack_emoji_path_for(team, tok.name) else {
+                continue;
+            };
+            let Some(entry) = self
+                .gpu_textures
+                .peek(&slack_emoji_tex_key(team, tok.name, path))
+            else {
+                continue;
+            };
+            let Some(frame) = entry.frame_at(self.gif_tick) else {
+                continue;
+            };
+            if tok.start > cursor {
+                parts.push(
+                    div()
+                        .child(text[cursor..tok.start].to_owned())
+                        .into_any_element(),
+                );
+            }
+            parts.push(
+                div()
+                    .id(SharedString::from(format!(
+                        "{id_prefix}-slack-emoji-{ix}-{}",
+                        *emoji_ix
+                    )))
+                    .test_support()
+                    .w(px(emoji_px))
+                    .h(px(emoji_px))
+                    .flex_shrink_0()
+                    .child(
+                        img(frame)
+                            .w(px(emoji_px))
+                            .h(px(emoji_px))
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .into_any_element(),
+            );
+            *emoji_ix += 1;
+            cursor = tok.end;
+        }
+        if cursor < text.len() {
+            parts.push(
+                div()
+                    .child(text[cursor..].to_owned())
+                    .text_color(rgb(bubble_fg))
+                    .into_any_element(),
+            );
+        }
+        parts
     }
 
     pub(crate) fn render_inline_media_element(
@@ -892,18 +1055,22 @@ impl PostboxShell {
             return None;
         }
         let pending = self.vm.is_reaction_pending(&msg.chat, &msg.msg_id);
+        let slack_style = msg.chat.provider == Provider::Slack;
+        // Slack chips sit under the body on the text column; a WhatsApp chip tucks into the
+        // bubble corner. Either way no chip floats outside a card border.
         let mut row = div()
-            .mt(px(-8.0))
-            .mx_2p5()
+            .when(slack_style, |el| el.mt_1().pl(px(SLACK_AVATAR_GUTTER_PX)))
+            .when(!slack_style, |el| el.mt(px(-8.0)).mx_2p5())
             .flex()
             .flex_wrap()
             .items_center()
             .gap_1();
         for (seg_ix, r) in msg.reactions.iter().enumerate() {
+            let emoji = postbox_media::mrkdwn::reaction_display_emoji(&r.emoji);
             let label = if r.count > 1 {
-                format!("{} {}", r.emoji, r.count)
+                format!("{emoji} {}", r.count)
             } else {
-                r.emoji.clone()
+                emoji
             };
             let bg = if r.from_me { p.accent } else { p.card };
             let fg = if pending {

@@ -2,6 +2,7 @@ use postbox_core::outbox::{OutboxPhase, OutboxRecord};
 use postbox_core::read::ReceiptCapability;
 use postbox_core::threads::{channel_message_visible, thread_reply_count};
 use postbox_core::{Message, Provider, ReadStatus};
+use postbox_media::date_label::format_date_label;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +53,9 @@ pub struct TimelineOptions<'a> {
     pub is_group: bool,
     pub fold_replies: bool,
     pub outbox_by_client_id: &'a BTreeMap<String, &'a OutboxRecord>,
+    /// Unix seconds used to turn a raw ISO day into `Today · Nov 28`, `Yesterday · Nov 27` or
+    /// `Nov 26`. Tests pin it so a divider label never depends on the wall clock.
+    pub now_unix: i64,
 }
 
 /// Extracts the `YYYY-MM-DD` date prefix from an ISO-8601/RFC3339 timestamp string.
@@ -154,6 +158,7 @@ pub fn build_timeline_items(
             is_group: false,
             fold_replies: false,
             outbox_by_client_id: &empty_outbox,
+            now_unix: 0,
         },
     )
 }
@@ -178,7 +183,7 @@ pub fn build_timeline_items_with_options(
         let day = date_prefix(&msg.ts);
         if last_date != Some(day) {
             items.push(TimelineItem::DateDivider {
-                date_label: day.to_owned(),
+                date_label: format_date_label(day, opts.now_unix),
             });
             last_date = Some(day);
         }
@@ -276,12 +281,14 @@ mod tests {
 
         let items = build_timeline_items(&[m1, m2, m3, m4], Some(1), &marked);
         assert_eq!(items.len(), 6);
-        assert_eq!(
-            items[0],
-            TimelineItem::DateDivider {
-                date_label: "2026-11-25".into()
+        // An unset clock still never shows the raw ISO day.
+        match &items[0] {
+            TimelineItem::DateDivider { date_label } => {
+                assert!(!date_label.contains('-'), "{date_label} is still ISO");
+                assert!(date_label.starts_with("Nov 25"), "{date_label}");
             }
-        );
+            _ => panic!("expected a date divider"),
+        }
         match &items[1] {
             TimelineItem::MessageRow {
                 grouped_with_prev,
@@ -333,6 +340,7 @@ mod tests {
                 is_group: true,
                 fold_replies: true,
                 outbox_by_client_id: &empty,
+                now_unix: 0,
             },
         );
         // Divider + root + broadcast (r1 folded away!)
@@ -347,6 +355,43 @@ mod tests {
                 assert_eq!(*read_ticks, ReadTickDisplay::None);
             }
             _ => panic!("expected root row"),
+        }
+    }
+
+    #[test]
+    fn dividers_read_as_today_yesterday_and_calendar_days() {
+        // 2026-11-28T12:00:00Z
+        let now = 1_795_867_200;
+        let yesterday = msg("1", "u1", false, "2026-11-27T09:00:00Z", "Yesterday");
+        let today = msg("2", "u1", false, "2026-11-28T09:00:00Z", "Today");
+        let items = build_timeline_items_with_options(
+            &[yesterday, today],
+            None,
+            &BTreeSet::new(),
+            &TimelineOptions {
+                provider: Provider::Slack,
+                is_group: false,
+                fold_replies: false,
+                outbox_by_client_id: &BTreeMap::new(),
+                now_unix: now,
+            },
+        );
+        let labels: Vec<String> = items
+            .iter()
+            .filter_map(|item| match item {
+                TimelineItem::DateDivider { date_label } => Some(date_label.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Yesterday \u{00B7} Nov 27".to_owned(),
+                "Today \u{00B7} Nov 28".to_owned(),
+            ]
+        );
+        for label in &labels {
+            assert!(!label.contains('-'), "{label} still shows an ISO day");
         }
     }
 

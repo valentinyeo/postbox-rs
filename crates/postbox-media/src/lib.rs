@@ -1,11 +1,13 @@
 pub mod age;
 pub mod avatar;
+pub mod date_label;
 pub mod decode;
 pub mod drain;
 pub mod emoji;
 pub mod giphy;
 pub mod lightbox;
 pub mod mention;
+pub mod mrkdwn;
 pub mod paste;
 pub mod unfurl;
 pub mod video;

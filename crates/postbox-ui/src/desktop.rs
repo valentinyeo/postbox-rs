@@ -1,7 +1,7 @@
 use crate::desktop_m3::{GpuTextureLru, avatar_tex_key, workspace_icon_tex_key};
 use crate::geometry::{
-    CHAT_COLUMN_MAX_WIDTH_PX, SIDEBAR_WIDTH_PX, TYPE_CHAT_NAME_PX, TYPE_LABEL_PX, TYPE_TIME_PX,
-    VIEW_RAIL_WIDTH_PX,
+    CHAT_COLUMN_MAX_WIDTH_PX, SIDEBAR_WIDTH_PX, TYPE_CHAT_NAME_PX, TYPE_LABEL_PX, TYPE_PREVIEW_PX,
+    TYPE_TIME_PX, VIEW_RAIL_WIDTH_PX,
 };
 use crate::palette::PaletteMode;
 use crate::sync_bridge::{HubConnectionStatus, SyncBridge, SyncCommand, SyncEvent};
@@ -55,6 +55,22 @@ pub const SIDEBAR_AVATAR_PX: f32 = 30.0;
 pub const SIDEBAR_PROVIDER_BADGE_PX: f32 = 12.0;
 /// Circular header icon button (jump to latest, search, thread, close).
 pub const HEADER_ICON_BUTTON_PX: f32 = 28.0;
+/// Uniform horizontal padding for the timeline, matching the 48px chat header.
+pub const TIMELINE_PADDING_PX: f32 = 20.0;
+/// `MessageScroller` already wraps every row in a 12px inset, so a row asks for the rest.
+pub const MESSAGE_SCROLLER_ROW_INSET_PX: f32 = 12.0;
+/// What a timeline row adds on each side to land on the header's 20px gridline.
+pub const TIMELINE_ROW_INSET_PX: f32 = TIMELINE_PADDING_PX - MESSAGE_SCROLLER_ROW_INSET_PX;
+/// Circular sender avatar in a flat Slack message row.
+pub const SLACK_AVATAR_PX: f32 = 28.0;
+/// Gap between that avatar and the message column.
+pub const SLACK_AVATAR_GAP_PX: f32 = 10.0;
+/// Header line height, so the sender name, `APP` badge and timestamp share one baseline band.
+pub const SLACK_HEADER_LINE_PX: f32 = 28.0;
+/// Left inset of a Slack message row: padding plus the avatar and its gap.
+pub const SLACK_TEXT_INSET_PX: f32 = TIMELINE_PADDING_PX + SLACK_AVATAR_PX + SLACK_AVATAR_GAP_PX;
+/// Gap under a sender avatar that a grouped message leaves blank.
+pub const SLACK_AVATAR_GUTTER_PX: f32 = SLACK_AVATAR_PX + SLACK_AVATAR_GAP_PX;
 
 /// Two-letter provider tag for a rail tab, matching the wireframe rail glyphs.
 pub fn rail_provider_badge(provider: Provider) -> &'static str {
@@ -186,6 +202,19 @@ fn clamp_chat_menu_position(
 
 pub(crate) fn is_slack_display_style(id_prefix: &str, chat_replies_fold: bool) -> bool {
     id_prefix == "msg" && chat_replies_fold
+}
+
+/// True when a message came from a Slack app or bot, which a small `APP` badge marks.
+///
+/// A bot id (`B…`/`U…` with a `.bot` suffix) or a person-shaped name ending in `bot` is the only
+/// signal the Hub carries. The badge is decorative, so a false positive costs nothing.
+pub(crate) fn is_app_sender(message: &postbox_core::Message) -> bool {
+    let id = message.sender_id.trim();
+    if id.ends_with(".bot") || id.starts_with('B') {
+        return true;
+    }
+    let name = message.sender_name.trim().to_ascii_lowercase();
+    name.ends_with("bot") || name.ends_with("bot)") || name.contains(" bot ")
 }
 
 pub(crate) fn show_sender_profile_gutter(
@@ -2083,24 +2112,36 @@ impl PostboxShell {
         let slack_style = is_slack_display_style(id_prefix, self.vm.chat_replies_fold());
 
         match item {
-            TimelineItem::DateDivider { date_label } => div()
-                .w_full()
-                .flex()
-                .justify_center()
-                .py_2()
-                .child(
-                    div()
-                        .px_2p5()
-                        .py_0p5()
-                        .rounded(px(RADIUS_CHIP_PX))
-                        .bg(rgb(p.muted))
-                        .border_1()
-                        .border_color(rgb(p.border))
-                        .text_size(px(label_px))
-                        .text_color(rgb(p.muted_foreground))
-                        .child(date_label.clone()),
-                )
-                .into_any_element(),
+            TimelineItem::DateDivider { date_label } => {
+                // A hairline that runs to the trailing edge, never a floating pill.
+                let mut divider = div()
+                    .id(SharedString::from(format!("{id_prefix}-date-{ix}")))
+                    .test_support()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .pt(px(if slack_style { 8.0 } else { 6.0 }))
+                    .pb(px(4.0));
+                divider = if slack_style {
+                    divider
+                        .pl(px(SLACK_TEXT_INSET_PX))
+                        .pr(px(TIMELINE_ROW_INSET_PX))
+                } else {
+                    divider.px(px(TIMELINE_ROW_INSET_PX))
+                };
+                divider
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(label_px))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(rgb(p.muted_foreground))
+                            .child(date_label.clone()),
+                    )
+                    .child(div().flex_1().h(px(1.0)).bg(rgb(p.border)))
+                    .into_any_element()
+            }
 
             TimelineItem::MessageRow {
                 message,
@@ -2146,10 +2187,23 @@ impl PostboxShell {
                 let mut bubble = div()
                     .id(SharedString::from(format!("{id_prefix}-bubble-{ix}")))
                     .test_support()
-                    .px_3()
-                    .py_1p5()
+                    // A flat Slack row is text on the timeline: no card box, no outline. Only a
+                    // soft tint marks the hovered or selected row.
                     .when(slack_style, |el| {
-                        el.w_full().max_w_full().rounded(px(RADIUS_ROW_PX))
+                        el.w_full()
+                            .max_w_full()
+                            .py_1()
+                            .rounded(px(RADIUS_ROW_PX))
+                            .when(*selected || *marked, |el| {
+                                el.bg(rgb(if *selected { p.accent } else { p.secondary }))
+                            })
+                    })
+                    .when(!slack_style, |el| {
+                        el.px_3()
+                            .py_1p5()
+                            .bg(rgb(bubble_bg))
+                            .border_1()
+                            .border_color(rgb(border_col))
                     })
                     .when(!slack_style, |el| {
                         el.max_w(px(620.0))
@@ -2167,9 +2221,6 @@ impl PostboxShell {
                                 el.rounded_bl(px(RADIUS_GROUPED_INNER_PX))
                             })
                     })
-                    .bg(rgb(bubble_bg))
-                    .border_1()
-                    .border_color(rgb(border_col))
                     .flex()
                     .flex_col()
                     .gap_0p5()
@@ -2215,30 +2266,72 @@ impl PostboxShell {
                         },
                     );
 
-                let mut meta_row = div()
+                let sender_label = if message.from_me {
+                    "You".to_owned()
+                } else if !message.sender_name.is_empty() {
+                    message.sender_name.clone()
+                } else {
+                    message.sender_id.clone()
+                };
+                // Slack header line: bold sender, a subtle `APP` badge, then the time pinned to
+                // the trailing edge on the same 28px band.
+                let meta_row = div()
                     .flex()
                     .items_center()
-                    .when(slack_style, |el| el.justify_start())
+                    .when(slack_style, |el| {
+                        el.h(px(SLACK_HEADER_LINE_PX)).w_full().justify_between()
+                    })
                     .when(!slack_style, |el| el.justify_end())
                     .gap_2()
                     .text_size(px(time_px))
                     .text_color(rgb(bubble_meta))
-                    .when(slack_style && !grouped_with_prev, |el| {
+                    .when(slack_style, |el| {
                         el.child(
                             div()
-                                .font_weight(gpui_kit::FontWeight::BOLD)
-                                .text_size(px(label_px))
-                                .text_color(rgb(bubble_fg))
-                                .child(if message.from_me {
-                                    "You".to_owned()
-                                } else {
-                                    message.sender_name.clone()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .flex_shrink_1()
+                                        .truncate()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_size(px(TYPE_PREVIEW_PX))
+                                        .text_color(rgb(p.foreground))
+                                        .child(sender_label.clone()),
+                                )
+                                .when(is_app_sender(message), |el| {
+                                    el.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(px(RADIUS_CHIP_PX))
+                                            .bg(rgb(p.secondary))
+                                            .border_1()
+                                            .border_color(rgb(p.border))
+                                            .text_size(px(10.0))
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(rgb(p.muted_foreground))
+                                            .child("APP"),
+                                    )
                                 }),
                         )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(label_px))
+                                .text_color(rgb(p.muted_foreground))
+                                .child(format_time_hm(&message.ts)),
+                        )
                     })
-                    .when(*marked, |el| el.child("Marked"))
-                    .child(format_time_hm(&message.ts));
+                    .when(!slack_style, |el| {
+                        el.when(*marked, |el| el.child("Marked"))
+                            .child(format_time_hm(&message.ts))
+                    });
 
+                let mut meta_row = meta_row;
                 if *read_ticks != ReadTickDisplay::None {
                     let tick_color = if *read_ticks == ReadTickDisplay::DoubleRead {
                         p.ring
@@ -2285,6 +2378,11 @@ impl PostboxShell {
                             .bg(rgb(p.secondary))
                             .text_size(px(label_px))
                             .text_color(rgb(p.muted_foreground))
+                            // A grouped Slack line paints the avatar column itself, so the
+                            // reply strip hangs on the text column instead.
+                            .when(slack_style && *grouped_with_prev, |el| {
+                                el.ml(px(SLACK_AVATAR_GUTTER_PX))
+                            })
                             .child(quote_label)
                             .into_any_element(),
                     );
@@ -2393,7 +2491,11 @@ impl PostboxShell {
                             .mt_1()
                             .px_2()
                             .py_0p5()
-                            .when(slack_style, |el| el.w_full().border_t_1())
+                            .when(slack_style, |el| {
+                                el.w_full().border_t_1().when(*grouped_with_prev, |el| {
+                                    el.ml(px(SLACK_AVATAR_GUTTER_PX))
+                                })
+                            })
                             .when(!slack_style, |el| {
                                 el.rounded(px(RADIUS_CHIP_PX))
                                     .bg(rgb(p.secondary))
@@ -2434,13 +2536,14 @@ impl PostboxShell {
                         } else {
                             message.sender_id.as_str()
                         };
+                        let avatar_px = if slack_style { SLACK_AVATAR_PX } else { 30.0 };
                         let avatar = div()
                             .id(SharedString::from(format!(
                                 "{id_prefix}-sender-avatar-{ix}"
                             )))
                             .test_support()
-                            .w(px(30.0))
-                            .h(px(30.0))
+                            .w(px(avatar_px))
+                            .h(px(avatar_px))
                             .flex_shrink_0()
                             .rounded_full();
                         if message.chat.provider == Provider::Whatsapp
@@ -2455,8 +2558,8 @@ impl PostboxShell {
                                 .overflow_hidden()
                                 .child(
                                     img(frame)
-                                        .w(px(30.0))
-                                        .h(px(30.0))
+                                        .w(px(avatar_px))
+                                        .h(px(avatar_px))
                                         .object_fit(ObjectFit::Cover)
                                         .rounded_full(),
                                 )
@@ -2481,6 +2584,13 @@ impl PostboxShell {
                                 .child(initial)
                                 .into_any_element()
                         }
+                    } else if slack_style {
+                        // A grouped Slack line keeps the text on the same gridline as the group.
+                        div()
+                            .w(px(SLACK_AVATAR_GUTTER_PX))
+                            .h(px(1.0))
+                            .flex_shrink_0()
+                            .into_any_element()
                     } else {
                         div()
                             .w(px(30.0))
@@ -2494,7 +2604,8 @@ impl PostboxShell {
                             .flex()
                             .flex_row()
                             .items_start()
-                            .gap_2p5()
+                            .when(slack_style, |el| el.gap(px(SLACK_AVATAR_GAP_PX)))
+                            .when(!slack_style, |el| el.gap_2p5())
                             .child(avatar_gutter)
                             .child(content_col),
                     );
@@ -2517,32 +2628,27 @@ impl PostboxShell {
                     bubble_column = bubble_column.child(chips);
                 }
 
+                // A Slack group breathes once at its head and stays tight inside.
                 let (top_pt, bottom_pb) = if slack_style {
-                    (
-                        if *grouped_with_prev { 2.0 } else { 8.0 },
-                        if *grouped_with_next { 2.0 } else { 4.0 },
-                    )
+                    (if *grouped_with_prev { 2.0 } else { 10.0 }, 2.0)
                 } else {
                     message_group_spacing(*grouped_with_prev, *grouped_with_next)
                 };
-                let bottom_pb = bottom_pb
-                    + if message.reactions.is_empty() {
-                        0.0
-                    } else {
-                        4.0
-                    };
-                div()
+                let row = div()
                     .w_full()
-                    .max_w(px(CHAT_COLUMN_MAX_WIDTH_PX))
-                    .mx_auto()
-                    .px_4()
+                    // The Slack timeline fills the pane on one 20px gutter; chat bubbles keep
+                    // their centred column so a wide window never stretches them.
+                    .when(slack_style, |el| el.px(px(TIMELINE_ROW_INSET_PX)))
+                    .when(!slack_style, |el| {
+                        el.max_w(px(CHAT_COLUMN_MAX_WIDTH_PX)).mx_auto().px_4()
+                    })
                     .pt(px(top_pt))
                     .pb(px(bottom_pb))
                     .flex()
                     .when(!slack_style && message.from_me, |el| el.justify_end())
                     .when(slack_style || !message.from_me, |el| el.justify_start())
-                    .child(bubble_column)
-                    .into_any_element()
+                    .child(bubble_column);
+                row.into_any_element()
             }
         }
     }
@@ -4642,7 +4748,7 @@ mod desktop_tests {
     use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
     use gpui_kit::{Bounds, Point, WindowBounds};
     use gpui_kit::{TestAppContext, WindowHandle};
-    use postbox_core::{Account, Chat, ChatKey, Message, ReadStatus};
+    use postbox_core::{Account, Chat, ChatKey, Message, Reaction, ReadStatus};
     use postbox_store::Store;
 
     fn seeded_launch_ctx() -> PostboxLaunchContext {
@@ -8576,5 +8682,193 @@ mod desktop_tests {
 
         let _ = std::fs::remove_dir_all(&install_dir);
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    /// Seeded shell with one Slack channel plus the geometry a flat timeline is checked against.
+    fn slack_message_launch_ctx() -> (PostboxLaunchContext, ChatKey, ChatKey) {
+        let mut ctx = seeded_launch_ctx();
+        let channel = Chat {
+            key: ChatKey::new(Provider::Slack, "T1", "slack:T1:C-team"),
+            title: "# team-hearts".into(),
+            is_group: true,
+            archived_local: false,
+            archived_remote: false,
+            pinned: false,
+            unread_count: 0,
+            last_msg_ts: "2026-11-28T15:38:00Z".into(),
+            last_msg_preview: "Daily".into(),
+            avatar_hash: None,
+        };
+        let dm = Chat {
+            key: ChatKey::new(Provider::Slack, "T1", "slack:T1:C-zulal"),
+            title: "Zulal".into(),
+            is_group: false,
+            archived_local: false,
+            archived_remote: false,
+            pinned: false,
+            unread_count: 0,
+            last_msg_ts: "2026-11-25T16:05:00Z".into(),
+            last_msg_preview: "shorts".into(),
+            avatar_hash: None,
+        };
+        ctx.store.upsert_chat(&channel, 200).unwrap();
+        ctx.store.upsert_chat(&dm, 150).unwrap();
+        ctx.store
+            .upsert_message(&Message {
+                chat: channel.key.clone(),
+                msg_id: "2000.1".into(),
+                sender_id: "B9".into(),
+                sender_name: "inne Growth Bot".into(),
+                from_me: false,
+                ts: "2026-11-28T15:38:00Z".into(),
+                body: "*Key points: GATE Weekly* <!here> FYI :rocket:\n> TRAFFIC *1,287* sessions\n• 22 creators on TikTok\nsee <mailto:eirini@inne.io|eirini@inne.io>".into(),
+                reply_to_id: None,
+                reply_broadcast: false,
+                media_kind: None,
+                mime_type: None,
+                filename: None,
+                file_size: None,
+                reactions: vec![Reaction {
+                    emoji: ":rocket:".into(),
+                    count: 2,
+                    from_me: false,
+                }],
+                read_status: ReadStatus::None,
+                deleted: false,
+            })
+            .unwrap();
+        ctx.store
+            .upsert_message(&Message {
+                chat: dm.key.clone(),
+                msg_id: "2100.1".into(),
+                sender_id: "U2".into(),
+                sender_name: "Zulal".into(),
+                from_me: false,
+                ts: "2026-11-25T16:05:00Z".into(),
+                body: "I think there are no long horizontal videos yet".into(),
+                reply_to_id: None,
+                reply_broadcast: false,
+                media_kind: None,
+                mime_type: None,
+                filename: None,
+                file_size: None,
+                reactions: vec![],
+                read_status: ReadStatus::None,
+                deleted: false,
+            })
+            .unwrap();
+        let channel_key = channel.key.clone();
+        let dm_key = dm.key.clone();
+        (ctx, channel_key, dm_key)
+    }
+
+    /// Left edge, right edge and height of a rendered element, in window pixels.
+    fn edges(window: &mut gpui_kit::Window, id: impl Into<gpui_kit::ElementId>) -> (f32, f32, f32) {
+        let bounds = window.find(id).bounds();
+        let left: f32 = bounds.origin.x.into();
+        let right = left + f32::from(bounds.size.width);
+        (left, right, f32::from(bounds.size.height))
+    }
+
+    #[gpui_kit::test]
+    fn slack_rows_render_flat_on_one_gutter_with_a_readable_date(cx: &mut TestAppContext) {
+        let (ctx, channel, _dm) = slack_message_launch_ctx();
+        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                this.vm.select_chat_key(&channel);
+                this.sync_after_vm_change(window, cx);
+            });
+            window.render_frame(cx);
+
+            // The divider names a calendar day, never the raw ISO string.
+            let label = match &shell.read(cx).vm.timeline_items()[0] {
+                TimelineItem::DateDivider { date_label } => date_label.clone(),
+                other => panic!("expected a date divider, got {other:?}"),
+            };
+            assert!(!label.contains("20"), "{label} still looks like an ISO day");
+            assert!(label.contains("Nov 2"), "{label}");
+            assert!(window.try_find("msg-date-0").is_some());
+
+            // The row lands on the chat header's own 20px gridline and runs to the trailing one,
+            // with no black side gutters.
+            let (pane_left, pane_right, _) = edges(window, "chat-main-column");
+            let (header_left, _, _) = edges(window, "chat-header-title");
+            let (row_left, row_right, _) = edges(window, "msg-bubble-1");
+            assert!(
+                (row_left - header_left).abs() < 1.5,
+                "row starts at {row_left}px, the header text at {header_left}px"
+            );
+            assert!(
+                (row_left - (pane_left + TIMELINE_PADDING_PX)).abs() < 4.0,
+                "row starts at {row_left}px, near the {TIMELINE_PADDING_PX}px gutter"
+            );
+            assert!(
+                (pane_right - row_right - TIMELINE_PADDING_PX).abs() < 4.0,
+                "row ends at {row_right}px, which is not the 20px trailing gutter"
+            );
+            let (avatar_left, avatar_right, avatar_height) = edges(window, "msg-sender-avatar-1");
+            assert!(
+                (avatar_left - row_left).abs() < 1.0,
+                "avatar starts at {avatar_left}px, expected the row edge at {row_left}px"
+            );
+            assert!(
+                (avatar_right - avatar_left - SLACK_AVATAR_PX).abs() < 1.0,
+                "avatar is {}px wide, expected {SLACK_AVATAR_PX}px",
+                avatar_right - avatar_left
+            );
+            assert!(
+                (avatar_height - SLACK_AVATAR_PX).abs() < 1.0,
+                "avatar is {avatar_height}px tall, expected {SLACK_AVATAR_PX}px"
+            );
+            assert!(
+                row_right > avatar_right + 200.0,
+                "the message column should run wide, row ends at {row_right}px"
+            );
+            // The body sits on the text column beside the avatar, never under it.
+            let (mention_left, _, _) = edges(window, "msg-md-1-0-0-2");
+            assert!(
+                mention_left > avatar_right,
+                "body text starts at {mention_left}px, inside the avatar column"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn slack_mrkdwn_bodies_paint_styled_parts_and_leak_no_raw_tokens(cx: &mut TestAppContext) {
+        let (ctx, channel, _dm) = slack_message_launch_ctx();
+        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                this.vm.select_chat_key(&channel);
+                this.sync_after_vm_change(window, cx);
+            });
+            window.render_frame(cx);
+
+            // The here-mention is its own pill rather than a `< !here>` token.
+            assert!(
+                window.try_find("msg-md-1-0-0-2").is_some(),
+                "the here-mention should render as a styled pill"
+            );
+            // The mailto link keeps its label and drops the brackets.
+            assert!(
+                window.try_find("msg-md-1-3-0-1").is_some(),
+                "the mailto link should render as styled link text"
+            );
+            // The rocket reaction is a chip with its Unicode emoji.
+            assert!(
+                window.try_find("msg-react-1-0").is_some(),
+                "the rocket reaction should render as a chip"
+            );
+
+            // The chip carries the Unicode emoji, not the raw shortcode.
+            let chip = window.find("msg-react-1-0");
+            assert!(
+                chip.label().is_none_or(|label| !label.contains(":rocket:")),
+                "the reaction chip still shows the raw shortcode"
+            );
+        })
+        .unwrap();
     }
 }

@@ -726,8 +726,11 @@ impl PostboxShell {
 
     /// The background a message body sits on, so link color can be checked against it.
     fn message_surface_color(&self, msg: &Message, id_prefix: &str, p: &ShadcnPalette) -> u32 {
-        let slack_style =
-            crate::desktop::is_slack_display_style(id_prefix, self.vm.chat_replies_fold());
+        let slack_style = crate::desktop::uses_flat_slack_rows(
+            id_prefix,
+            self.vm.chat_replies_fold(),
+            msg.chat.provider,
+        );
         if slack_style {
             return p.card;
         }
@@ -803,10 +806,15 @@ impl PostboxShell {
         link_color: u32,
     ) -> AnyElement {
         let url = target.to_owned();
+        // A long URL gets a break opportunity after each separator, so it wraps instead of
+        // running past the right edge of a narrow thread column. The label and the target stay
+        // exactly as the message carried them.
+        let label = crate::desktop::wrappable_link_label(display);
         div()
             .id(id)
             .test_support()
             .aria_label(url.clone())
+            .min_w_0()
             .text_color(rgb(link_color))
             .underline()
             .cursor_pointer()
@@ -820,7 +828,7 @@ impl PostboxShell {
                 }
                 window.refresh();
             })
-            .child(display.to_owned())
+            .child(label)
             .into_any_element()
     }
 
@@ -974,6 +982,7 @@ impl PostboxShell {
             .flex_row()
             .flex_wrap()
             .items_center()
+            .w_full()
             .min_w_0()
             .text_size(px(body_px))
             .text_color(rgb(bubble_fg))
@@ -1114,10 +1123,22 @@ impl PostboxShell {
             {
                 let shell_click = shell.clone();
                 let open_id = msg_id.clone();
+                // A thread column is narrower than a preview can be, so the picture shrinks to
+                // the room the row actually has instead of overhanging the panel edge.
+                let max_w = crate::desktop::media_width_cap(id_prefix, entry.width as f32);
+                let media_w = (entry.width as f32).min(max_w);
+                let media_h = if entry.width > 0 {
+                    (entry.height as f32 * media_w / entry.width as f32).round()
+                } else {
+                    entry.height as f32
+                };
                 return Some(
                     div()
                         .id(SharedString::from(format!("{id_prefix}-media-{ix}")))
                         .test_support()
+                        .w(px(media_w))
+                        .max_w_full()
+                        .flex_shrink_0()
                         .cursor_pointer()
                         .rounded(px(RADIUS_BUBBLE_PX))
                         .overflow_hidden()
@@ -1134,8 +1155,8 @@ impl PostboxShell {
                         })
                         .child(
                             img(frame)
-                                .w(px(entry.width as f32))
-                                .h(px(entry.height as f32))
+                                .w(px(media_w))
+                                .h(px(media_h))
                                 .object_fit(ObjectFit::Contain)
                                 .rounded(px(RADIUS_BUBBLE_PX)),
                         )
@@ -1163,6 +1184,10 @@ impl PostboxShell {
                 .bg(rgb(p.secondary))
                 .border_1()
                 .border_color(rgb(p.border))
+                .when(id_prefix == "thread", |el| {
+                    el.max_w(px(crate::desktop::THREAD_MEDIA_MAX_WIDTH_PX))
+                        .min_w_0()
+                })
                 .text_size(px(TYPE_LABEL_PX))
                 .text_color(rgb(p.foreground))
                 .cursor_pointer()
@@ -1187,7 +1212,14 @@ impl PostboxShell {
                         this.sync_after_vm_change(window, cx);
                     });
                 })
-                .child(label)
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .child(label),
+                )
                 .into_any_element(),
         )
     }
@@ -1210,6 +1242,9 @@ impl PostboxShell {
         let mut row = div()
             .when(slack_style, |el| el.mt_1().pl(px(SLACK_AVATAR_GUTTER_PX)))
             .when(!slack_style, |el| el.mt(px(-8.0)).mx_2p5())
+            .when(id_prefix == "thread", |el| {
+                el.max_w_full().min_w_0().pl(px(SLACK_AVATAR_GUTTER_PX))
+            })
             .flex()
             .flex_wrap()
             .items_center()
@@ -1243,6 +1278,8 @@ impl PostboxShell {
                     .border_color(rgb(p.border))
                     .text_size(px(TYPE_LABEL_PX))
                     .text_color(rgb(fg))
+                    .max_w_full()
+                    .min_w_0()
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
@@ -1268,7 +1305,14 @@ impl PostboxShell {
         id_prefix: &str,
         shell: &Entity<Self>,
     ) -> AnyElement {
-        let (card_w, card_h, thumb_w) = card.card_geometry(320);
+        // A thread row is a narrow column, so its card is measured against the room the row has
+        // rather than a fixed 320px that would overhang the panel edge.
+        let available_w = if id_prefix == "thread" {
+            crate::desktop::THREAD_MEDIA_MAX_WIDTH_PX as u32
+        } else {
+            postbox_media::unfurl::UNFURL_CARD_WIDTH_PX
+        };
+        let (card_w, card_h, thumb_w) = card.card_geometry(available_w);
         let open_url = card.canonical.clone();
         let shell_click = shell.clone();
         let mut container = div()
@@ -1276,6 +1320,9 @@ impl PostboxShell {
             .test_support()
             .mt_1()
             .w(px(card_w as f32))
+            .max_w_full()
+            .min_w_0()
+            .flex_shrink_0()
             .min_h(px(card_h as f32))
             .rounded(px(RADIUS_BUBBLE_PX))
             .bg(rgb(p.card))

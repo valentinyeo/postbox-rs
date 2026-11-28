@@ -305,7 +305,10 @@ impl PostboxShell {
         let mut container = div()
             .id(SharedString::from(format!("{id_prefix}-voice-{ix}")))
             .test_support()
-            .w(px(320.0))
+            .w(px(crate::desktop::media_width_cap(id_prefix, 320.0)))
+            .max_w_full()
+            .min_w_0()
+            .flex_shrink_0()
             .px_2p5()
             .py_2()
             .rounded(px(RADIUS_BUBBLE_PX))
@@ -377,6 +380,7 @@ impl PostboxShell {
                             .id(SharedString::from(format!("{id_prefix}-voice-wave-{ix}")))
                             .test_support()
                             .flex_1()
+                            .min_w_0()
                             .h(px(26.0))
                             .flex()
                             .flex_row()
@@ -454,6 +458,8 @@ impl PostboxShell {
                                         "{id_prefix}-transcript-body-{ix}"
                                     )))
                                     .test_support()
+                                    .w_full()
+                                    .min_w_0()
                                     .text_size(px(body_px))
                                     .text_color(rgb(p.foreground))
                                     .child(shown_text),

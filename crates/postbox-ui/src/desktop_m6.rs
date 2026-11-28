@@ -588,11 +588,23 @@ impl PostboxShell {
                 match self.gpu_textures.peek(&key).and_then(|e| e.frame_at(0)) {
                     Some(frame) => {
                         let entry = self.gpu_textures.peek(&key);
-                        let (w, h) = entry
+                        let (natural_w, natural_h) = entry
                             .map(|e| (e.width as f32, e.height as f32))
                             .unwrap_or((PREVIEW_MAX_W as f32, PREVIEW_MAX_H as f32));
+                        // A thread column is narrower than a preview, so the frame shrinks to the
+                        // room the row has and keeps its aspect ratio.
+                        let w = crate::desktop::media_width_cap(id_prefix, natural_w);
+                        let shrink = if natural_w > 0.0 {
+                            w / natural_w
+                        } else {
+                            1.0
+                        };
+                        let h = (natural_h * shrink).round();
                         div()
                             .relative()
+                            .w(px(w))
+                            .max_w_full()
+                            .flex_shrink_0()
                             .rounded(px(RADIUS_BUBBLE_PX))
                             .overflow_hidden()
                             .child(
@@ -712,6 +724,8 @@ impl PostboxShell {
             .id("video-thumb-fallback")
             .test_support()
             .w(px(260.0))
+            .max_w_full()
+            .flex_shrink_0()
             .h(px(146.0))
             .rounded(px(RADIUS_BUBBLE_PX))
             .bg(rgb(p.secondary))

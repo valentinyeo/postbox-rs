@@ -69,8 +69,40 @@ pub fn date_prefix(ts: &str) -> &str {
     }
 }
 
+/// Whole seconds of a Slack epoch timestamp (`1700000000.123456`).
+///
+/// Slack sends `ts` as seconds-since-epoch plus a microsecond suffix, so a thread reply can
+/// carry `1700000000.123456` while WhatsApp carries an ISO day. Ten digits is 2001 onward,
+/// which keeps a short numeric id from being read as a clock.
+fn slack_epoch_seconds(ts: &str) -> Option<i64> {
+    let (whole, fraction) = match ts.split_once('.') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (ts, None),
+    };
+    if !(10..=19).contains(&whole.len()) || !whole.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if let Some(fraction) = fraction
+        && (fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    whole.parse::<i64>().ok()
+}
+
 /// Extracts `HH:MM` from an RFC3339 timestamp (`YYYY-MM-DDTHH:MM:...`), falling back cleanly.
+///
+/// A raw Slack epoch is turned into its UTC clock first, so a visible timestamp is never a
+/// run of digits.
 pub fn format_time_hm(ts: &str) -> String {
+    if let Some(secs) = slack_epoch_seconds(ts) {
+        let utc = postbox_media::age::format_utc_rfc3339(secs);
+        if let Some(time_part) = utc.split_once('T').map(|(_, time)| time)
+            && time_part.len() >= 5
+        {
+            return time_part[..5].to_owned();
+        }
+    }
     if let Some((_, time_part)) = ts.split_once('T')
         && time_part.len() >= 5
         && time_part.is_char_boundary(5)
@@ -83,12 +115,26 @@ pub fn format_time_hm(ts: &str) -> String {
     ts.to_owned()
 }
 
+/// The `YYYY-MM-DD` day one message belongs to, with a Slack epoch resolved to its UTC day.
+///
+/// Grouping and date dividers both read this, so an epoch `ts` never paints ten digits where a
+/// calendar label belongs.
+fn message_day(ts: &str) -> String {
+    if let Some(secs) = slack_epoch_seconds(ts) {
+        let utc = postbox_media::age::format_utc_rfc3339(secs);
+        if let Some(day) = utc.get(..10) {
+            return day.to_owned();
+        }
+    }
+    date_prefix(ts).to_owned()
+}
+
 fn can_group(a: &Message, b: &Message) -> bool {
     !a.deleted
         && !b.deleted
         && a.from_me == b.from_me
         && a.sender_id == b.sender_id
-        && date_prefix(&a.ts) == date_prefix(&b.ts)
+        && message_day(&a.ts) == message_day(&b.ts)
         && a.reply_to_id.is_none()
         && b.reply_to_id.is_none()
 }
@@ -177,13 +223,13 @@ pub fn build_timeline_items_with_options(
         .collect();
 
     let mut items = Vec::with_capacity(visible.len() + 4);
-    let mut last_date: Option<&str> = None;
+    let mut last_date: Option<String> = None;
 
     for (vis_pos, &(orig_idx, msg)) in visible.iter().enumerate() {
-        let day = date_prefix(&msg.ts);
-        if last_date != Some(day) {
+        let day = message_day(&msg.ts);
+        if last_date.as_deref() != Some(day.as_str()) {
             items.push(TimelineItem::DateDivider {
-                date_label: format_date_label(day, opts.now_unix),
+                date_label: format_date_label(&day, opts.now_unix),
             });
             last_date = Some(day);
         }
@@ -639,6 +685,44 @@ mod tests {
             ]
         );
         assert_eq!(format_time_hm(&m.ts), "12:34");
+    }
+
+    #[test]
+    fn a_slack_epoch_timestamp_becomes_a_clock_and_a_day() {
+        // 2023-11-14T22:13:20Z, the shape a Slack `ts` arrives in.
+        assert_eq!(format_time_hm("1700000000.123456"), "22:13");
+        assert_eq!(format_time_hm("1700000000"), "22:13");
+        assert_eq!(message_day("1700000000.123456"), "2023-11-14");
+        // Two replies in the same second share a day and therefore a group.
+        assert_eq!(message_day("1700000000.111111"), message_day("1700000000.222222"));
+        // A plain short id is not a clock reading.
+        assert_eq!(format_time_hm("1700"), "1700");
+    }
+
+    #[test]
+    fn a_raw_slack_epoch_never_reaches_a_date_divider() {
+        let root = msg("1700000000.123456", "u1", false, "1700000000.123456", "Root");
+        let reply = msg("1700000060.123456", "u2", false, "1700000060.123456", "Reply");
+        let items = build_timeline_items_with_options(
+            &[root, reply],
+            None,
+            &BTreeSet::new(),
+            &TimelineOptions {
+                provider: Provider::Slack,
+                is_group: false,
+                fold_replies: false,
+                outbox_by_client_id: &BTreeMap::new(),
+                now_unix: 1_795_867_200,
+            },
+        );
+        let labels: Vec<String> = items
+            .iter()
+            .filter_map(|item| match item {
+                TimelineItem::DateDivider { date_label } => Some(date_label.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(labels, vec!["Tue, Nov 14, 2023".to_owned()]);
     }
 
     #[test]

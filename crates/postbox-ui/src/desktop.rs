@@ -8262,9 +8262,9 @@ mod desktop_tests {
             }
             let reason = self.failure.lock().ok().and_then(|failure| failure.clone());
             match reason {
-                Some(reason) => Err(postbox_platform::PlatformError::Io(
-                    std::io::Error::other(reason),
-                )),
+                Some(reason) => Err(postbox_platform::PlatformError::Io(std::io::Error::other(
+                    reason,
+                ))),
                 None => Ok(()),
             }
         }

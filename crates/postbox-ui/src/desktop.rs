@@ -324,6 +324,10 @@ gpui_kit::actions!(
         CancelDictation,
         CopyMessageText,
         SmartCopy,
+        PaletteNext,
+        PalettePrev,
+        PaletteActivate,
+        ClosePalette,
         MoveViewUp,
         MoveViewDown,
         ToggleVideoFullscreen,
@@ -413,6 +417,10 @@ fn gpui_action_for(action: PbAction) -> Option<Box<dyn GpuiAction>> {
         PbAction::CancelDictation => Some(Box::new(CancelDictation)),
         PbAction::CopyMessageText => Some(Box::new(CopyMessageText)),
         PbAction::SmartCopy => Some(Box::new(SmartCopy)),
+        PbAction::PaletteNext => Some(Box::new(PaletteNext)),
+        PbAction::PalettePrev => Some(Box::new(PalettePrev)),
+        PbAction::PaletteActivate => Some(Box::new(PaletteActivate)),
+        PbAction::ClosePalette => Some(Box::new(ClosePalette)),
         PbAction::MoveViewUp => Some(Box::new(MoveViewUp)),
         PbAction::MoveViewDown => Some(Box::new(MoveViewDown)),
         PbAction::ToggleVideoFullscreen => Some(Box::new(ToggleVideoFullscreen)),
@@ -474,6 +482,16 @@ pub fn bind_postbox_keys(cx: &mut App, keymap: &Keymap) {
             postbox_keymap::KeyContext::ComposerEmpty => Some("PostboxComposerEmpty > Input"),
             postbox_keymap::KeyContext::Composer if entry.action == PbAction::PasteImage => {
                 Some("PostboxComposer > Input")
+            }
+            // `Ctrl+O` must open the `Open` palette even while the user is typing, so it
+            // binds below the composer's own `Input` too, which would otherwise eat it.
+            postbox_keymap::KeyContext::Composer if entry.action == PbAction::OpenLinksAndMedia => {
+                Some("PostboxComposer > Input")
+            }
+            postbox_keymap::KeyContext::ThreadPanel
+                if entry.action == PbAction::OpenLinksAndMedia =>
+            {
+                Some("PostboxThreadPanel > Input")
             }
             postbox_keymap::KeyContext::ShortcodePopup => Some("PostboxShortcodePopup > Input"),
             postbox_keymap::KeyContext::EmojiPicker => Some("PostboxEmojiPicker > Input"),
@@ -1427,6 +1445,21 @@ impl PostboxShell {
         self.sync_after_vm_change(window, cx);
     }
 
+    /// Points the palette list widget at the view model's selected row, so a `j`/`k` move
+    /// repaints the same row the view model will act on.
+    fn sync_palette_widget_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.vm.palette_open() || self.palette_state.read(cx).matched_count() == 0 {
+            return;
+        }
+        let Some((section, row)) = self.vm.palette_selected_section_row() else {
+            return;
+        };
+        let target = IndexPath::new(row).section(section);
+        self.palette_state.update(cx, |state, cx| {
+            state.set_selected_index(Some(target), window, cx);
+        });
+    }
+
     fn dispatch_vm_action(
         &mut self,
         action: PbAction,
@@ -1453,15 +1486,21 @@ impl PostboxShell {
                 } else {
                     self.vm.palette_move_view_down()
                 };
-                if moved
-                    && self.palette_state.read(cx).matched_count() > 0
-                    && let Some((section, row)) = self.vm.palette_selected_section_row()
-                {
-                    let target = IndexPath::new(row).section(section);
-                    self.palette_state.update(cx, |state, cx| {
-                        state.set_selected_index(Some(target), window, cx);
-                    });
+                if moved {
+                    self.sync_palette_widget_selection(window, cx);
                 }
+                self.sync_after_vm_change(window, cx);
+            }
+            // `j`/`k`/`Ctrl+N`/`Ctrl+P` walk the open list whatever its mode, so they use the
+            // list's own cursor rather than the sort-views account reorder.
+            PbAction::PaletteNext => {
+                self.vm.palette_next();
+                self.sync_palette_widget_selection(window, cx);
+                self.sync_after_vm_change(window, cx);
+            }
+            PbAction::PalettePrev => {
+                self.vm.palette_prev();
+                self.sync_palette_widget_selection(window, cx);
                 self.sync_after_vm_change(window, cx);
             }
             // Recording and dictation capture the microphone, so every action path (tests,
@@ -3406,12 +3445,13 @@ impl PostboxShell {
         let shell_query = cx.entity();
         let shell_select = cx.entity();
         let shell_confirm = cx.entity();
+        let links_mode = self.vm.palette_mode() == PaletteMode::Links;
 
         let mut cmd = Command::new(&self.palette_state)
             .bordered(false)
             .filterable(false)
             .placeholder(self.vm.palette_placeholder())
-            .max_h(px(380.0))
+            .max_h(self.palette_list_max_height())
             .on_query(move |query, _window, cx| {
                 shell_query.update(cx, |this, cx| {
                     this.vm.set_palette_query(query);
@@ -3433,6 +3473,10 @@ impl PostboxShell {
         for section in self.vm.palette_sections() {
             let mut group = CommandGroup::new().label(section.heading);
             for entry in section.items {
+                if links_mode {
+                    group = group.item(self.render_open_palette_item(&entry, p));
+                    continue;
+                }
                 let label = if let Some(shortcut) = &entry.shortcut {
                     format!("{}  [{}]", entry.label, shortcut)
                 } else {
@@ -3441,6 +3485,61 @@ impl PostboxShell {
                 group = group.item(CommandItem::new().label(label));
             }
             cmd = cmd.group(group);
+        }
+
+        if links_mode {
+            let fg = p.foreground;
+            let muted = p.muted_foreground;
+            let border = p.border;
+            cmd = cmd
+                .empty(move |_state, _window, _cx| {
+                    div()
+                        .id("open-palette-empty")
+                        .test_support()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .p_4()
+                        .child(
+                            div()
+                                .text_size(px(TYPE_CHAT_NAME_PX))
+                                .text_color(rgb(fg))
+                                .child("No links in this chat"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(TYPE_LABEL_PX))
+                                .text_color(rgb(muted))
+                                .child("Message URLs and link previews show up here."),
+                        )
+                        .into_any_element()
+                })
+                .header(move |_state, _window, _cx| {
+                    div()
+                        .id("open-palette-header")
+                        .test_support()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(rgb(border))
+                        .child(
+                            div()
+                                .text_size(px(TYPE_CHAT_NAME_PX))
+                                .text_color(rgb(fg))
+                                .child("Open"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(TYPE_LABEL_PX))
+                                .text_color(rgb(muted))
+                                .child("Enter opens \u{00B7} Esc closes"),
+                        )
+                        .into_any_element()
+                });
         }
 
         div()
@@ -3464,7 +3563,7 @@ impl PostboxShell {
                 div()
                     .id("command-palette-overlay")
                     .test_support()
-                    .w(px(580.0))
+                    .w(px(if links_mode { 620.0 } else { 580.0 }))
                     .rounded(px(RADIUS_MODAL_PX))
                     .overflow_hidden()
                     .bg(rgb(p.popover))
@@ -3476,6 +3575,64 @@ impl PostboxShell {
                     .child(cmd),
             )
             .into_any_element()
+    }
+
+    /// The `Open` palette grows with the link list, but never past the window.
+    fn palette_list_max_height(&self) -> Pixels {
+        if self.vm.palette_mode() == PaletteMode::Links {
+            px(460.0)
+        } else {
+            px(380.0)
+        }
+    }
+
+    /// One row of the Superhuman-style `Open` dialog: blue link text, or a paperclip.
+    fn render_open_palette_item(
+        &self,
+        entry: &crate::palette::PaletteEntry,
+        p: &ShadcnPalette,
+    ) -> CommandItem {
+        let is_link = crate::timeline::is_safe_link_target(&entry.label);
+        let fg = if is_link {
+            p.link_color(p.popover)
+        } else {
+            p.foreground
+        };
+        let muted = p.muted_foreground;
+        let label = entry.label.clone();
+        CommandItem::new().child(move |_window, _cx| {
+            // Built per render: `IconName` is not `Copy`, so the closure cannot hold one.
+            let glyph = if is_link {
+                gpui_kit::component::IconName::ExternalLink
+            } else {
+                gpui_kit::component::IconName::FileText
+            };
+            div()
+                .id(SharedString::from(format!("open-item-{label}")))
+                .test_support()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap_2()
+                .flex_1()
+                .child(
+                    div().flex_shrink_0().mt(px(2.0)).child(
+                        gpui_kit::component::Icon::new(glyph)
+                            .size_4()
+                            .text_color(rgb(muted)),
+                    ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(TYPE_CHAT_NAME_PX))
+                        .text_color(rgb(fg))
+                        .line_clamp(2)
+                        .child(label.clone()),
+                )
+                .into_any_element()
+        })
     }
 
     fn render_shortcuts_overlay(&self, p: &ShadcnPalette, cx: &mut Context<Self>) -> AnyElement {
@@ -4384,6 +4541,18 @@ impl Render for PostboxShell {
             .on_action(cx.listener(|this, _: &SmartCopy, window, cx| {
                 this.dispatch_vm_action(PbAction::SmartCopy, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &PaletteNext, window, cx| {
+                this.dispatch_vm_action(PbAction::PaletteNext, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PalettePrev, window, cx| {
+                this.dispatch_vm_action(PbAction::PalettePrev, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PaletteActivate, window, cx| {
+                this.dispatch_vm_action(PbAction::PaletteActivate, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ClosePalette, window, cx| {
+                this.dispatch_vm_action(PbAction::ClosePalette, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &MoveViewUp, window, cx| {
                 this.dispatch_vm_action(PbAction::MoveViewUp, window, cx);
             }))
@@ -4922,6 +5091,46 @@ mod desktop_tests {
             .expect("open Postbox test window");
             (window.downcast::<Root>().expect("Base Root"), shell)
         })
+    }
+
+    /// A copy of the seeded workspace where Alice's chat carries real links.
+    fn seeded_launch_ctx_with_links() -> PostboxLaunchContext {
+        let mut ctx = seeded_launch_ctx();
+        let chat = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
+        for (id, ts, body) in [
+            (
+                "link-1",
+                "2025-01-16T09:00:00Z",
+                "watch :fire: https://www.instagram.com/reel/Cxyz123/ later",
+            ),
+            (
+                "link-2",
+                "2025-01-16T10:00:00Z",
+                "docs at <https://postbox.example/docs?knvt=MWdqcz==|here> and www.hetzner.com/support",
+            ),
+        ] {
+            ctx.store
+                .upsert_message(&Message {
+                    chat: chat.clone(),
+                    msg_id: id.into(),
+                    sender_id: "alice".into(),
+                    sender_name: "Alice".into(),
+                    from_me: false,
+                    ts: ts.into(),
+                    body: body.into(),
+                    reply_to_id: None,
+                    reply_broadcast: false,
+                    media_kind: None,
+                    mime_type: None,
+                    filename: None,
+                    file_size: None,
+                    reactions: vec![],
+                    read_status: ReadStatus::Read,
+                    deleted: false,
+                })
+                .unwrap();
+        }
+        ctx
     }
 
     fn open_shell(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<PostboxShell>) {
@@ -8690,6 +8899,159 @@ mod desktop_tests {
 
         let _ = std::fs::remove_dir_all(&install_dir);
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[gpui_kit::test]
+    fn message_links_render_as_blue_clickable_spans(cx: &mut TestAppContext) {
+        let (handle, shell) = open_shell_with_ctx(cx, seeded_launch_ctx_with_links());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("msg-link-link-1-1").is_some(),
+                "a message body URL still renders as its own clickable span"
+            );
+            window.click("msg-link-link-1-1", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://www.instagram.com/reel/Cxyz123/"),
+            "clicking an inline link opens it in the browser"
+        );
+        // The link color is the approved accessible blue, checked against the bubble.
+        cx.update(|cx| {
+            let vm = shell.read(cx).view_model();
+            let p = crate::theme::ShadcnPalette::for_choice(vm.theme());
+            assert_eq!(p.link, crate::theme::LINK_ON_DARK);
+            assert!(
+                crate::theme::contrast_ratio(p.link_color(p.bubble_incoming), p.bubble_incoming)
+                    >= 4.5
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_o_from_the_composer_opens_the_open_palette_and_enter_opens_the_link(
+        cx: &mut TestAppContext,
+    ) {
+        let (handle, shell) = open_shell_with_ctx(cx, seeded_launch_ctx_with_links());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            shell.update(cx, |this, cx| {
+                this.vm.set_focus(FocusTarget::Composer);
+                this.sync_after_vm_change(window, cx);
+            });
+            window.render_frame(cx);
+            window.press("ctrl-o", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let vm = shell.read(cx).view_model();
+            assert!(
+                vm.palette_open(),
+                "Ctrl+O opens the palette from the composer"
+            );
+            assert_eq!(vm.palette_mode(), PaletteMode::Links);
+            assert_eq!(vm.palette_placeholder(), "Filter links & attachments...");
+            let labels: Vec<&str> = vm
+                .palette_entries()
+                .iter()
+                .map(|e| e.label.as_str())
+                .collect();
+            assert!(
+                labels.contains(&"https://www.instagram.com/reel/Cxyz123/"),
+                "links from every message are listed, got {labels:?}"
+            );
+            assert!(labels.contains(&"https://postbox.example/docs?knvt=MWdqcz=="));
+            assert!(labels.contains(&"https://www.hetzner.com/support"));
+        });
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("open-palette-header").is_some());
+            window.input("hetzner", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let vm = shell.read(cx).view_model();
+            assert_eq!(vm.palette_entries().len(), 1);
+            assert_eq!(
+                vm.palette_entries()[0].label,
+                "https://www.hetzner.com/support"
+            );
+        });
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let vm = shell.read(cx).view_model();
+            assert!(!vm.palette_open(), "Enter closes the Open palette");
+            assert_eq!(
+                vm.status_notice(),
+                Some("Opened https://www.hetzner.com/support")
+            );
+        });
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://www.hetzner.com/support"),
+            "Enter hands the URL to the browser"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_o_escape_closes_without_opening_anything(cx: &mut TestAppContext) {
+        let (handle, shell) = open_shell_with_ctx(cx, seeded_launch_ctx_with_links());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("ctrl-o", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("open-palette-header").is_some());
+            window.press("j", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let vm = shell.read(cx).view_model();
+            assert_eq!(vm.palette_selected_index(), 1);
+            assert!(vm.palette_open());
+        });
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("k", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(shell.read(cx).view_model().palette_selected_index(), 0);
+        });
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("escape", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let vm = shell.read(cx).view_model();
+            assert!(!vm.palette_open());
+            assert!(vm.status_notice().is_none());
+        });
     }
 
     /// Seeded shell with one Slack channel plus the geometry a flat timeline is checked against.

@@ -58,7 +58,7 @@ pub enum PaletteCommand {
     SelectNextMessage,
     SelectPrevMessage,
     JumpToLatest,
-    OpenLinksInMessage,
+    OpenLinksInChat,
     NextChat,
     PrevChat,
     InsertEmoji,
@@ -113,7 +113,7 @@ impl PaletteGroupKind {
             Self::Messages => "Messages",
             Self::Commands => "Commands",
             Self::Views => "Account views (Ctrl+Up / Ctrl+Down to reorder)",
-            Self::Links => "Links & media",
+            Self::Links => "Links & attachments",
         }
     }
 }
@@ -185,7 +185,7 @@ impl PaletteState {
             PaletteMode::Normal => "Type a command or search chats and messages...",
             PaletteMode::SearchChats => "Search chats and messages...",
             PaletteMode::SortViews => "Reorder account views (Ctrl+Up / Ctrl+Down)...",
-            PaletteMode::Links => "Filter links & media (J/K to navigate)...",
+            PaletteMode::Links => "Filter links & attachments...",
         }
     }
 
@@ -729,9 +729,9 @@ pub fn build_palette_items(ctx: &PaletteCatalogContext<'_>) -> Vec<PaletteEntry>
         PaletteCommand::JumpToLatest,
     ));
     items.push(cmd_entry(
-        "Open links in message",
+        "Open links and attachments in chat",
         Some("Ctrl+O"),
-        PaletteCommand::OpenLinksInMessage,
+        PaletteCommand::OpenLinksInChat,
     ));
     items.push(cmd_entry(
         "Next chat",
@@ -1198,6 +1198,51 @@ mod tests {
             update_label: "Check for updates now",
             restart_label: None,
         }
+    }
+
+    #[test]
+    fn links_mode_lists_and_filters_every_target() {
+        let links = vec![
+            "https://postbox.example/release".to_owned(),
+            "https://www.hetzner.com/support".to_owned(),
+            "spec.pdf".to_owned(),
+        ];
+        let all = filter_palette(PaletteFilterInput {
+            mode: PaletteMode::Links,
+            query: "",
+            commands: &[],
+            visible_chats: &[],
+            archived_chats: &[],
+            fts_hits: &[],
+            accounts: &[],
+            links: &links,
+        });
+        assert_eq!(all.len(), 3);
+        assert!(all.iter().all(|e| e.group == PaletteGroupKind::Links));
+        assert!(matches!(all[0].kind, PaletteEntryKind::Link { .. }));
+
+        let filtered = filter_palette(PaletteFilterInput {
+            mode: PaletteMode::Links,
+            query: "HETZNER",
+            commands: &[],
+            visible_chats: &[],
+            archived_chats: &[],
+            fts_hits: &[],
+            accounts: &[],
+            links: &links,
+        });
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].label, "https://www.hetzner.com/support");
+    }
+
+    #[test]
+    fn links_mode_has_an_open_placeholder() {
+        let state = PaletteState {
+            mode: PaletteMode::Links,
+            ..Default::default()
+        };
+        assert_eq!(state.placeholder(), "Filter links & attachments...");
+        assert_eq!(PaletteGroupKind::Links.heading(), "Links & attachments");
     }
 
     #[test]

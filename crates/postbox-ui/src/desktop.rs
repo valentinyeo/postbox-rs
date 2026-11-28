@@ -71,6 +71,14 @@ pub const SLACK_HEADER_LINE_PX: f32 = 28.0;
 pub const SLACK_TEXT_INSET_PX: f32 = TIMELINE_PADDING_PX + SLACK_AVATAR_PX + SLACK_AVATAR_GAP_PX;
 /// Gap under a sender avatar that a grouped message leaves blank.
 pub const SLACK_AVATAR_GUTTER_PX: f32 = SLACK_AVATAR_PX + SLACK_AVATAR_GAP_PX;
+/// Width of the right-hand thread panel at its default size.
+pub const THREAD_PANEL_WIDTH_PX: f32 = 420.0;
+/// Width a thread row leaves for an image, a video, an unfurl card or an attachment label.
+///
+/// The row sits 20px in from each panel edge and the 28px avatar plus its 10px gap take another
+/// 38px, so anything wider than this would overhang the panel's right edge.
+pub const THREAD_MEDIA_MAX_WIDTH_PX: f32 =
+    THREAD_PANEL_WIDTH_PX - TIMELINE_PADDING_PX * 2.0 - SLACK_AVATAR_GUTTER_PX - 1.0;
 
 /// Two-letter provider tag for a rail tab, matching the wireframe rail glyphs.
 pub fn rail_provider_badge(provider: Provider) -> &'static str {
@@ -202,6 +210,50 @@ fn clamp_chat_menu_position(
 
 pub(crate) fn is_slack_display_style(id_prefix: &str, chat_replies_fold: bool) -> bool {
     id_prefix == "msg" && chat_replies_fold
+}
+
+/// True when a row draws the flat Slack shape: no bubble card, a 28px avatar on the text column.
+///
+/// The main timeline follows the chat's folded-thread toggle, while a Slack thread panel is always
+/// flat so a thread never falls back to WhatsApp bubble styling.
+pub(crate) fn uses_flat_slack_rows(
+    id_prefix: &str,
+    chat_replies_fold: bool,
+    provider: Provider,
+) -> bool {
+    is_slack_display_style(id_prefix, chat_replies_fold)
+        || (id_prefix == "thread" && provider == Provider::Slack)
+}
+
+/// The widest an image, a video, an unfurl card or an attachment label may draw in a row.
+///
+/// A thread row lives in a `420px` column inside a 28px avatar and its 10px gap, so anything wider
+/// than [`THREAD_MEDIA_MAX_WIDTH_PX`] would hang off the panel's right edge.
+pub(crate) fn media_width_cap(id_prefix: &str, natural_px: f32) -> f32 {
+    if id_prefix == "thread" {
+        natural_px.min(THREAD_MEDIA_MAX_WIDTH_PX)
+    } else {
+        natural_px
+    }
+}
+
+/// A link label with a break opportunity after every `/`, `?`, `&` and `-`.
+///
+/// GPUI wraps on ICU line breaks only, and a URL is one unbreakable word, so a long one would run
+/// past the right edge of a narrow thread column. A zero-width space after each separator lets the
+/// label wrap there while the visible text and the click target stay the same.
+pub(crate) fn wrappable_link_label(label: &str) -> String {
+    if label.chars().count() < 32 {
+        return label.to_owned();
+    }
+    let mut out = String::with_capacity(label.len() + 8);
+    for ch in label.chars() {
+        out.push(ch);
+        if matches!(ch, '/' | '?' | '&' | '=' | '-' | '_' | '.') {
+            out.push('\u{200B}');
+        }
+    }
+    out
 }
 
 /// True when a message came from a Slack app or bot, which a small `APP` badge marks.
@@ -2148,7 +2200,18 @@ impl PostboxShell {
         let body_px = scaled_px(BASE_FONT_PX, scale);
         let time_px = scaled_px(TYPE_TIME_PX, scale);
         let label_px = scaled_px(TYPE_LABEL_PX, scale);
-        let slack_style = is_slack_display_style(id_prefix, self.vm.chat_replies_fold());
+        // A Slack thread panel stays flat and never borrows the WhatsApp bubble, whatever the
+        // main timeline's fold toggle says.
+        let slack_style = uses_flat_slack_rows(
+            id_prefix,
+            self.vm.chat_replies_fold(),
+            match item {
+                TimelineItem::MessageRow { message, .. } => message.chat.provider,
+                TimelineItem::DateDivider { .. } => Provider::Slack,
+            },
+        );
+        // A thread row is a narrow column: its media, cards and quote strips must stay inside it.
+        let narrow = id_prefix == "thread";
 
         match item {
             TimelineItem::DateDivider { date_label } => {
@@ -2234,6 +2297,7 @@ impl PostboxShell {
                     .when(slack_style, |el| {
                         el.w_full()
                             .max_w_full()
+                            .min_w_0()
                             .py_1()
                             .rounded(px(RADIUS_ROW_PX))
                             .when(*selected || *marked, |el| {
@@ -2321,7 +2385,10 @@ impl PostboxShell {
                     .flex()
                     .items_center()
                     .when(slack_style, |el| {
-                        el.h(px(SLACK_HEADER_LINE_PX)).w_full().justify_between()
+                        el.h(px(SLACK_HEADER_LINE_PX))
+                            .w_full()
+                            .min_w_0()
+                            .justify_between()
                     })
                     .when(!slack_style, |el| el.justify_end())
                     .gap_2()
@@ -2420,6 +2487,7 @@ impl PostboxShell {
                             .py_0p5()
                             .rounded(px(RADIUS_BUBBLE_PX))
                             .bg(rgb(p.secondary))
+                            .when(narrow, |el| el.w_full().max_w_full().min_w_0())
                             .text_size(px(label_px))
                             .text_color(rgb(p.muted_foreground))
                             // The strip already sits inside the text column, so it must not
@@ -2453,6 +2521,7 @@ impl PostboxShell {
                             .id(SharedString::from(format!("{id_prefix}-body-{ix}")))
                             .test_support()
                             .w_full()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .child(self.render_message_body_element(
@@ -2570,6 +2639,7 @@ impl PostboxShell {
                     let content_col = div()
                         .flex_1()
                         .min_w_0()
+                        .max_w_full()
                         .flex()
                         .flex_col()
                         .gap_0p5()
@@ -2648,6 +2718,7 @@ impl PostboxShell {
                     bubble = bubble.child(
                         div()
                             .w_full()
+                            .min_w_0()
                             .flex()
                             .flex_row()
                             .items_start()
@@ -2663,9 +2734,11 @@ impl PostboxShell {
                 let mut bubble_column = div()
                     .flex()
                     .flex_col()
+                    .min_w_0()
                     .when(slack_style, |el| el.w_full().max_w_full().items_start())
                     .when(!slack_style, |el| {
                         el.max_w(px(620.0))
+                            .when(narrow, |el| el.w_full())
                             .when(message.from_me, |el| el.items_end())
                             .when(!message.from_me, |el| el.items_start())
                     })
@@ -2683,6 +2756,7 @@ impl PostboxShell {
                 };
                 let row = div()
                     .w_full()
+                    .min_w_0()
                     // The Slack timeline fills the pane on one 20px gutter; chat bubbles keep
                     // their centred column so a wide window never stretches them.
                     .when(slack_style, |el| el.px(px(TIMELINE_ROW_INSET_PX)))
@@ -2715,7 +2789,82 @@ impl PostboxShell {
         else {
             return div().into_any_element();
         };
-        self.render_timeline_item(item, "thread", ix, shell)
+        // The row above the first thread reply answers `N replies` on the text column, then hands
+        // the rest of the width to a hairline, the wireframe's `.reply-sep`.
+        let is_slack = self
+            .vm
+            .thread_panel()
+            .is_some_and(|p| p.chat.provider == Provider::Slack);
+        let sep_label = if is_slack {
+            match item {
+                TimelineItem::MessageRow { message, .. }
+                    if self
+                        .vm
+                        .thread_panel()
+                        .is_some_and(|p| p.root_msg_id == message.msg_id) =>
+                {
+                    self.vm.thread_panel().and_then(|p| {
+                        let replies = p
+                            .messages
+                            .iter()
+                            .filter(|m| m.reply_to_id.is_some())
+                            .count();
+                        (replies > 0).then(|| replies_line(replies))
+                    })
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let row = self.render_timeline_item(item, "thread", ix, shell);
+        match sep_label {
+            Some(label) => {
+                let p = ShadcnPalette::for_choice(self.vm.theme());
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .min_w_0()
+                    .child(row)
+                    .child(self.render_thread_reply_separator(&p, ix, label))
+                    .into_any_element()
+            }
+            None => row,
+        }
+    }
+
+    /// `N replies` plus a trailing hairline, indented onto the thread's text column.
+    fn render_thread_reply_separator(
+        &self,
+        p: &ShadcnPalette,
+        ix: usize,
+        label: String,
+    ) -> AnyElement {
+        let scale = self.vm.font_scale().percent();
+        let label_px = scaled_px(TYPE_LABEL_PX, scale);
+        div()
+            .id(SharedString::from(format!("thread-reply-sep-{ix}")))
+            .test_support()
+            .w_full()
+            .min_w_0()
+            .pt(px(2.0))
+            .pb(px(8.0))
+            .pl(px(SLACK_TEXT_INSET_PX - MESSAGE_SCROLLER_ROW_INSET_PX))
+            .pr(px(TIMELINE_ROW_INSET_PX))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2p5()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(label_px))
+                    .text_color(rgb(p.muted_foreground))
+                    .child(label),
+            )
+            .child(div().flex_1().min_w_0().h(px(1.0)).bg(rgb(p.border)))
+            .into_any_element()
     }
 
     fn render_hub_status_card(&self, p: &ShadcnPalette, cx: &mut Context<Self>) -> AnyElement {
@@ -3141,80 +3290,136 @@ impl PostboxShell {
         .w_full()
         .with_bottom_fade(rgb(p.background));
 
+        // The dock mirrors the main composer dock shape for shape: the same 12px outer
+        // padding, the same inner card, the same action bar. Two docks built the same way land
+        // their top borders on one seam.
         let mut footer = div()
+            .id("thread-dock")
+            .test_support()
             .w_full()
-            .p_3()
+            .flex_shrink_0()
+            .px_4()
+            .py_3()
             .border_t_1()
             .border_color(rgb(p.border))
             .bg(rgb(p.card))
             .flex()
             .flex_col()
-            .gap_2();
-
-        if is_slack {
-            footer = footer.child(
-                div()
-                    .id("thread-broadcast-wrap")
-                    .test_support()
-                    .key_context("PostboxThreadBroadcast")
-                    .track_focus(&self.thread_broadcast_focus)
-                    .child(
-                        Checkbox::new("thread-broadcast-checkbox")
-                            .label(format!("Also send to {chat_title}"))
-                            .checked(broadcast_checked)
-                            .on_change(cx.listener(|this, checked: &bool, window, cx| {
-                                this.vm.set_thread_broadcast(*checked);
-                                this.sync_after_vm_change(window, cx);
-                            })),
-                    ),
-            );
-        }
+            .gap_1p5();
 
         if let Some(pill) = self.render_dictation_mic_pill(true, p, cx) {
             footer = footer.child(pill);
         }
 
-        footer = footer
-            .child(
-                Textarea::new(&self.thread_composer)
-                    .aria_label("Thread reply composer")
-                    .bordered(true)
-                    .rounded(px(RADIUS_BUBBLE_PX)),
-            )
-            .child(
-                div().flex().flex_row().items_center().child(
+        footer = footer.child(
+            div()
+                .id("thread-composer-card")
+                .test_support()
+                .w_full()
+                .min_w_0()
+                .rounded(px(RADIUS_BUBBLE_PX))
+                .bg(rgb(p.secondary))
+                .border_1()
+                .border_color(rgb(p.border))
+                .p_2()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    Textarea::new(&self.thread_composer)
+                        .aria_label("Thread reply composer")
+                        .bordered(false)
+                        .rounded(px(RADIUS_BUBBLE_PX)),
+                )
+                .child(
                     div()
-                        .id("thread-dictate-btn")
+                        .id("thread-action-bar")
                         .test_support()
-                        .px_2p5()
-                        .py_1()
-                        .rounded(px(RADIUS_CHIP_PX))
-                        .bg(rgb(p.muted))
-                        .border_1()
-                        .border_color(rgb(p.border))
-                        .text_size(px(TYPE_LABEL_PX))
-                        .text_color(rgb(p.foreground))
-                        .when(self.vm.is_dictation_active(), |button| {
-                            button
-                                .bg(rgb(p.destructive))
-                                .border_color(rgb(p.destructive))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_1()
+                        .child(
+                            div().flex().flex_row().items_center().gap_1p5().child(
+                                div()
+                                    .id("thread-dictate-btn")
+                                    .test_support()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded(px(RADIUS_CHIP_PX))
+                                    .bg(rgb(p.muted))
+                                    .border_1()
+                                    .border_color(rgb(p.border))
+                                    .text_size(px(TYPE_LABEL_PX))
+                                    .text_color(rgb(p.foreground))
+                                    .when(self.vm.is_dictation_active(), |button| {
+                                        button
+                                            .bg(rgb(p.destructive))
+                                            .border_color(rgb(p.destructive))
+                                            .text_color(rgb(p.primary_foreground))
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.refresh_deepgram_key_availability();
+                                        this.vm.set_focus(FocusTarget::ThreadComposer);
+                                        this.sync_selections_to_vm(cx);
+                                        this.vm.toggle_dictation(true);
+                                        this.sync_after_vm_change(window, cx);
+                                    }))
+                                    .child(if self.vm.is_dictation_active() {
+                                        "Stop dictation"
+                                    } else {
+                                        "Dictate"
+                                    }),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .id("thread-send-btn")
+                                .test_support()
+                                .px_3()
+                                .py_1()
+                                .rounded(px(RADIUS_CHIP_PX))
+                                .bg(rgb(p.primary))
                                 .text_color(rgb(p.primary_foreground))
-                        })
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.refresh_deepgram_key_availability();
-                            this.vm.set_focus(FocusTarget::ThreadComposer);
-                            this.sync_selections_to_vm(cx);
-                            this.vm.toggle_dictation(true);
-                            this.sync_after_vm_change(window, cx);
-                        }))
-                        .child(if self.vm.is_dictation_active() {
-                            "Stop dictation"
-                        } else {
-                            "Dictate"
-                        }),
+                                .text_size(px(TYPE_LABEL_PX))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.sync_selections_to_vm(cx);
+                                    this.vm.submit_thread_reply();
+                                    this.sync_after_vm_change(window, cx);
+                                }))
+                                .child("Reply"),
+                        ),
                 ),
-            );
+        );
+
+        // The broadcast row lives in the body column, above the dock's top border, so the thread
+        // dock and the main composer dock break on one seam instead of two.
+        let broadcast_row = is_slack.then(|| {
+            div()
+                .id("thread-broadcast-wrap")
+                .test_support()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .px_4()
+                .pb_2p5()
+                .key_context("PostboxThreadBroadcast")
+                .track_focus(&self.thread_broadcast_focus)
+                .child(
+                    Checkbox::new("thread-broadcast-checkbox")
+                        .label(format!("Also send to {chat_title}"))
+                        .checked(broadcast_checked)
+                        .on_change(cx.listener(|this, checked: &bool, window, cx| {
+                            this.vm.set_thread_broadcast(*checked);
+                            this.sync_after_vm_change(window, cx);
+                        })),
+                )
+                .into_any_element()
+        });
 
         let thread_key_ctx = if self
             .vm
@@ -3231,7 +3436,7 @@ impl PostboxShell {
                 .id("thread-panel")
                 .test_support()
                 .key_context(thread_key_ctx)
-                .w(px(420.0))
+                .w(px(THREAD_PANEL_WIDTH_PX))
                 .max_w(px(620.0))
                 .h_full()
                 .bg(rgb(p.background))
@@ -3241,6 +3446,7 @@ impl PostboxShell {
                 .flex_col()
                 .child(header)
                 .child(body)
+                .children(broadcast_row)
                 .child(footer)
                 .into_any_element(),
         )
@@ -4197,7 +4403,10 @@ impl Render for PostboxShell {
         }
         let main_column = main_column.child(timeline_pane).child(
             div()
+                .id("composer-dock")
+                .test_support()
                 .w_full()
+                .flex_shrink_0()
                 .border_t_1()
                 .border_color(rgb(p.border))
                 .bg(rgb(p.card))
@@ -4860,6 +5069,48 @@ mod message_group_tests {
     }
 
     #[test]
+    fn a_slack_thread_is_always_flat_whatever_the_fold_toggle_says() {
+        for (id_prefix, fold, provider, expected) in [
+            ("msg", true, Provider::Slack, true),
+            ("msg", false, Provider::Slack, false),
+            ("thread", true, Provider::Slack, true),
+            ("thread", false, Provider::Slack, true),
+            // A WhatsApp thread keeps its own bubbles.
+            ("thread", true, Provider::Whatsapp, false),
+            ("thread", false, Provider::Whatsapp, false),
+        ] {
+            assert_eq!(
+                uses_flat_slack_rows(id_prefix, fold, provider),
+                expected,
+                "{id_prefix}, fold={fold}, provider={provider:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_thread_row_caps_media_at_the_panel_width() {
+        assert!((media_width_cap("thread", 420.0) - THREAD_MEDIA_MAX_WIDTH_PX).abs() < 0.01);
+        assert!((media_width_cap("thread", 120.0) - 120.0).abs() < 0.01);
+        assert!((media_width_cap("msg", 420.0) - 420.0).abs() < 0.01);
+    }
+    #[test]
+    fn a_long_link_label_gains_break_opportunities_without_changing_its_text() {
+        let url = "https://example.com/very/long/path/with/many/segments/and/a/file";
+        let wrapped = wrappable_link_label(url);
+        assert!(
+            wrapped.contains('\u{200B}'),
+            "no break opportunity was added"
+        );
+        assert_eq!(
+            wrapped.replace('\u{200B}', ""),
+            url,
+            "the visible label changed"
+        );
+        // A short label is left exactly as it was.
+        assert_eq!(wrappable_link_label("short"), "short");
+    }
+
+    #[test]
     fn spacing_distinguishes_single_and_burst_positions() {
         for (position, grouped_with_prev, grouped_with_next, expected) in [
             ("single", false, false, (10.0, 2.0)),
@@ -4922,7 +5173,7 @@ mod desktop_tests {
     use super::*;
     use crate::sync_bridge::create_sync_bridge;
     use gpui_kit::base::Root;
-    use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+    use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
     use gpui_kit::{Bounds, Point, WindowBounds};
     use gpui_kit::{TestAppContext, WindowHandle};
     use postbox_core::{Account, Chat, ChatKey, Message, Reaction, ReadStatus};
@@ -9398,6 +9649,192 @@ mod desktop_tests {
             // The date label sits on the message text column, not 12px further in.
             let (date_left, _, _) = edges(window, "msg-date-label-0");
             on_column(date_left, "the date label");
+        })
+        .unwrap();
+    }
+
+    /// A Slack channel whose thread root carries a long unbroken URL and a wide reply body.
+    fn slack_thread_launch_ctx() -> (PostboxLaunchContext, ChatKey) {
+        let mut ctx = seeded_launch_ctx();
+        let channel = Chat {
+            key: ChatKey::new(Provider::Slack, "T1", "slack:T1:C-thread"),
+            title: "# team-hearts".into(),
+            is_group: true,
+            archived_local: false,
+            archived_remote: false,
+            pinned: false,
+            unread_count: 0,
+            last_msg_ts: "2026-11-28T16:10:00Z".into(),
+            last_msg_preview: "Thread root".into(),
+            avatar_hash: None,
+        };
+        ctx.store.upsert_chat(&channel, 300).unwrap();
+        let long_url = "https://example.com/very/long/path/with/many/segments/and/a/trailing/file-name-that-keeps/going/for/a/while";
+        for (id, sender, name, ts, body, reply_to) in [
+            ("1700.1", "U1", "Zulal", "1700000000.123456", long_url, None),
+            (
+                "1700.2",
+                "U2",
+                "Gianluca",
+                "1700000060.123456",
+                "Du bist richtig @Zulal and this reply is long enough to need wrapping inside the narrow thread panel column",
+                Some("1700.1"),
+            ),
+            (
+                "1700.3",
+                "U3",
+                "Jacky",
+                "1700000120.123456",
+                "short",
+                Some("1700.1"),
+            ),
+        ] {
+            ctx.store
+                .upsert_message(&Message {
+                    chat: channel.key.clone(),
+                    msg_id: id.into(),
+                    sender_id: sender.into(),
+                    sender_name: name.into(),
+                    from_me: false,
+                    ts: ts.into(),
+                    body: body.into(),
+                    reply_to_id: reply_to.map(str::to_owned),
+                    reply_broadcast: false,
+                    media_kind: None,
+                    mime_type: None,
+                    filename: None,
+                    file_size: None,
+                    reactions: vec![],
+                    read_status: ReadStatus::None,
+                    deleted: false,
+                })
+                .unwrap();
+        }
+        (ctx, channel.key)
+    }
+
+    #[gpui_kit::test]
+    fn thread_broadcast_row_sits_above_the_dock_seam_that_matches_the_composer(
+        cx: &mut TestAppContext,
+    ) {
+        let (ctx, channel) = slack_thread_launch_ctx();
+        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                this.vm.select_chat_key(&channel);
+                assert!(this.vm.open_thread("1700.1"));
+                this.sync_after_vm_change(window, cx);
+            });
+            window.render_frame(cx);
+
+            let dock = window.find("thread-dock").bounds();
+            let composer = window.find("composer-dock").bounds();
+            let dock_top: f32 = dock.top().into();
+            let composer_top: f32 = composer.top().into();
+            assert!(
+                (dock_top - composer_top).abs() <= 1.0,
+                "the thread dock top is {dock_top}px and the composer dock top is {composer_top}px"
+            );
+
+            // The broadcast row rides above that seam, never inside the dock.
+            let broadcast = window.find("thread-broadcast-wrap").bounds();
+            let broadcast_bottom: f32 = broadcast.bottom().into();
+            assert!(
+                broadcast_bottom <= dock_top + 0.5,
+                "the broadcast row ends at {broadcast_bottom}px, below the {dock_top}px seam"
+            );
+            assert!(
+                window.try_find("thread-broadcast-checkbox").is_some(),
+                "the broadcast checkbox keeps its own id"
+            );
+            assert!(window.try_find("thread-composer-card").is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_long_url_and_a_wide_reply_stay_inside_the_thread_panel(cx: &mut TestAppContext) {
+        let (ctx, channel) = slack_thread_launch_ctx();
+        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                this.vm.select_chat_key(&channel);
+                assert!(this.vm.open_thread("1700.1"));
+                this.sync_after_vm_change(window, cx);
+            });
+            window.render_frame(cx);
+
+            let (panel_left, panel_right, _) = edges(window, "thread-panel");
+            assert!(
+                (panel_right - panel_left - THREAD_PANEL_WIDTH_PX).abs() < 1.0,
+                "the thread panel is {}px wide, expected {THREAD_PANEL_WIDTH_PX}px",
+                panel_right - panel_left
+            );
+
+            // The unbroken URL is still its own clickable run inside the thread.
+            assert!(
+                window.try_find("thread-md-1-0-0-0-lnk0").is_some(),
+                "the thread root URL should render as its own link span"
+            );
+
+            // Every element the thread panel registers stops at its trailing edge.
+            let mut widest = panel_left;
+            for el in window.within("thread-panel").elements() {
+                let right: f32 = el.bounds().right().into();
+                if right > widest {
+                    widest = right;
+                }
+            }
+            assert!(
+                widest <= panel_right + 0.5,
+                "a thread element reaches {widest}px, past the {panel_right}px panel edge"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn slack_thread_rows_stay_flat_and_never_show_a_raw_epoch(cx: &mut TestAppContext) {
+        let (ctx, channel) = slack_thread_launch_ctx();
+        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                this.vm.select_chat_key(&channel);
+                assert!(this.vm.open_thread("1700.1"));
+                this.sync_after_vm_change(window, cx);
+            });
+            window.render_frame(cx);
+
+            // A Slack thread keeps its 28px circular avatar.
+            let (_, _, avatar_h) = edges(window, "thread-sender-avatar-1");
+            assert!(
+                (avatar_h - SLACK_AVATAR_PX).abs() < 1.0,
+                "the thread avatar is {avatar_h}px, expected {SLACK_AVATAR_PX}px"
+            );
+            // A separator answers the reply count on the root row's text column.
+            let panel = shell.read(cx).vm.thread_panel().unwrap();
+            let root_ix = panel
+                .timeline_items
+                .iter()
+                .position(|it| {
+                    matches!(it, TimelineItem::MessageRow { message, .. } if message.msg_id == "1700.1")
+                })
+                .expect("the thread should hold its root row");
+            assert!(
+                window
+                    .try_find(format!("thread-reply-sep-{root_ix}"))
+                    .is_some(),
+                "the root row should carry an `N replies` separator"
+            );
+
+            // No visible text is a run of epoch digits.
+            for text in gpui_kit::base::test_support::texts(window) {
+                let shown = text.text();
+                assert!(
+                    !shown.starts_with("1700"),
+                    "a raw epoch timestamp leaked: {shown}"
+                );
+            }
         })
         .unwrap();
     }

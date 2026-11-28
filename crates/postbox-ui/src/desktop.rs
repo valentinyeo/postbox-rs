@@ -9426,11 +9426,14 @@ mod desktop_tests {
                 .try_find("status-card-update-error")
                 .expect("a failed manual check cards on screen");
             assert_eq!(card.label(), Some("Update failed"));
+            let note = window
+                .find("status-card-note-update-error")
+                .label()
+                .unwrap_or_default()
+                .to_owned();
             assert!(
-                gpui_kit::base::test_support::texts(window)
-                    .iter()
-                    .any(|text| text.text().contains("dns lookup failed")),
-                "the card shows the real reason"
+                note.contains("dns lookup failed"),
+                "the card shows the real reason, got {note:?}"
             );
         })
         .unwrap();
@@ -9474,6 +9477,15 @@ mod desktop_tests {
                 .try_find("status-card-update-status")
                 .expect("an up-to-date manual check says so");
             assert_eq!(card.label(), Some("Postbox is up to date"));
+            let note = window
+                .find("status-card-note-update-status")
+                .label()
+                .unwrap_or_default()
+                .to_owned();
+            assert!(
+                note.contains("newest version"),
+                "the card says the build is current, got {note:?}"
+            );
         })
         .unwrap();
         cx.update(|cx| {
@@ -9527,11 +9539,14 @@ mod desktop_tests {
                 .try_find("status-card-update-error")
                 .expect("a failed relaunch is not just a status line");
             assert_eq!(card.label(), Some("Update failed"));
+            let note = window
+                .find("status-card-note-update-error")
+                .label()
+                .unwrap_or_default()
+                .to_owned();
             assert!(
-                gpui_kit::base::test_support::texts(window)
-                    .iter()
-                    .any(|text| text.text().contains("process creation was denied")),
-                "the card reports the real relaunch error"
+                note.contains("process creation was denied"),
+                "the card reports the real relaunch error, got {note:?}"
             );
         })
         .unwrap();

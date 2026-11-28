@@ -753,6 +753,12 @@ impl PostboxShell {
                         )
                         .child(
                             div()
+                                .id(SharedString::from(format!(
+                                    "status-card-note-{}",
+                                    card.id
+                                )))
+                                .test_support()
+                                .aria_label(card.note.clone())
                                 .font_family(FONT_SANS)
                                 .text_size(px(TYPE_TIME_PX))
                                 .text_color(rgb(p.muted_foreground))

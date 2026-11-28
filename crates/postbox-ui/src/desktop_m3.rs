@@ -996,9 +996,9 @@ impl PostboxShell {
         let mut parts: Vec<AnyElement> = Vec::new();
         for (link_ix, segment) in split_text_and_links(text).into_iter().enumerate() {
             match segment {
-                TextSegment::Text(chunk) => parts.extend(
-                    self.render_slack_emoji_text_run(msg, &chunk, style, emoji_ix),
-                ),
+                TextSegment::Text(chunk) => {
+                    parts.extend(self.render_slack_emoji_text_run(msg, &chunk, style, emoji_ix))
+                }
                 TextSegment::Link { display, target } => parts.push(self.render_link_span(
                     SharedString::from(format!("{base_id}-lnk{link_ix}")),
                     &display,

@@ -346,27 +346,32 @@ impl PostboxShell {
 
     /// Runs one update cycle: check, download, verify and stage, all off the UI thread.
     ///
-    /// A manual `Ctrl+K` check on an already staged release surfaces the card again without
-    /// touching the network. A shell without a source stays offline and says so.
+    /// Every cycle asks GitHub for the manifest, so a manual `Ctrl+K` check always sees a
+    /// release published after the last one. A release already staged on disk is not
+    /// downloaded again: the cycle reports it as staged and the shell surfaces the card.
     pub fn start_update_cycle(&mut self, cx: &mut Context<Self>, manual: bool) {
         if self.vm.m7().busy() {
             return;
         }
-        if manual && self.vm.m7().staged_tag().is_some() {
-            self.vm.m7_mut().reshow_update_prompt();
-            if let Some(note) = self.vm.m7().update_note.clone() {
-                self.vm.set_status_notice(note);
-            }
-            cx.notify();
-            return;
-        }
         let Some(source) = self.release_source.clone() else {
             if manual {
-                self.vm
-                    .set_status_notice("Update checks are unavailable in this build");
+                self.report_update_problem(
+                    "Update checks are unavailable in this build",
+                    StatusCard::update_error(
+                        "Update checks are unavailable in this build.",
+                        now_millis(),
+                    ),
+                );
             }
             return;
         };
+        // Only bytes that are really on disk count as staged; a card whose pending executable
+        // vanished must download again rather than promise an install that cannot happen.
+        let staged_tag = self
+            .staged_update
+            .as_ref()
+            .filter(|staged| staged.pending_exe.exists())
+            .map(|staged| staged.tag.clone());
         if !self.vm.m7_mut().begin_check(manual) {
             return;
         }
@@ -384,6 +389,7 @@ impl PostboxShell {
                         &install_dir,
                         postbox_platform::updater::EXE_ASSET_NAME,
                         current,
+                        staged_tag.as_deref(),
                     )
                 })
                 .await;
@@ -397,29 +403,60 @@ impl PostboxShell {
 
     /// Folds one cycle into shell state. Background failures stay silent.
     pub fn apply_update_cycle(&mut self, outcome: UpdateCycleOutcome, manual: bool) {
-        let now_ms = crate::viewmodel::now_epoch_millis_public() as u64;
+        let now_ms = now_millis();
         match outcome {
             UpdateCycleOutcome::UpToDate { current } => {
                 self.vm.m7_mut().mark_up_to_date(&current, manual);
+                if manual {
+                    self.vm.m7_mut().card = Some(StatusCard::update_status(
+                        format!("Postbox {current} is the newest version."),
+                        now_ms,
+                    ));
+                }
+            }
+            UpdateCycleOutcome::AlreadyStaged { tag, notes } => {
+                // The staged bytes are kept as they are; only the card and the note change.
+                self.vm
+                    .m7_mut()
+                    .mark_already_staged(&tag, &notes, manual, now_ms);
             }
             UpdateCycleOutcome::Staged { staged, notes } => {
                 let tag = staged.tag.clone();
+                let staged = *staged;
                 // A newer release replaces the older staged files instead of leaving them
-                // beside the install directory for ever.
-                if let Some(previous) = self.staged_update.replace(*staged)
-                    && previous.tag != tag
-                {
-                    postbox_platform::discard(&previous);
+                // beside the install directory for ever. Both releases usually sit at the same
+                // names, and the newer one has already overwritten them, so only the paths it
+                // does not own are removed.
+                if let Some(previous) = self.staged_update.replace(staged) {
+                    let current = self.staged_update.as_ref().expect("just replaced");
+                    if previous.tag != current.tag {
+                        postbox_platform::discard_replaced(&previous, current);
+                    }
                 }
                 self.vm.m7_mut().mark_staged(&tag, &notes, now_ms);
             }
             UpdateCycleOutcome::Failed { reason } => {
                 self.vm.m7_mut().mark_failed(&reason, manual);
+                if manual {
+                    self.report_update_problem(
+                        format!("Update failed: {reason}"),
+                        StatusCard::update_error(
+                            format!("{reason} Your installed version is untouched."),
+                            now_ms,
+                        ),
+                    );
+                }
             }
         }
         if let Some(note) = self.vm.m7().update_note.clone() {
             self.vm.set_status_notice(note);
         }
+    }
+
+    /// Raises a dismissible card beside the status line, so a failure is not invisible.
+    fn report_update_problem(&mut self, notice: impl Into<String>, card: StatusCard) {
+        self.vm.set_status_notice(notice);
+        self.vm.m7_mut().card = Some(card);
     }
 
     /// The restart click: swap the staged binary in atomically, then relaunch.
@@ -432,8 +469,14 @@ impl PostboxShell {
             return;
         }
         let Some(staged) = self.staged_update.take() else {
-            self.vm
-                .set_status_notice("There is no downloaded update to install");
+            self.report_update_problem(
+                "There is no downloaded update to install",
+                StatusCard::update_error(
+                    "There is no downloaded update to install. Check for updates first.",
+                    now_millis(),
+                ),
+            );
+            cx.notify();
             return;
         };
         self.vm.m7_mut().mark_installing();
@@ -458,9 +501,13 @@ impl PostboxShell {
                         }
                     }
                     Err(err) => {
-                        self.vm.set_status_notice(format!(
+                        let message = format!(
                             "Update installed, but Postbox could not restart itself: {err}. Close and reopen Postbox to finish."
-                        ));
+                        );
+                        self.report_update_problem(
+                            message.clone(),
+                            StatusCard::update_error(message, now_millis()),
+                        );
                     }
                 }
             }
@@ -471,6 +518,10 @@ impl PostboxShell {
                 if let Some(note) = self.vm.m7().update_note.clone() {
                     self.vm.set_status_notice(note);
                 }
+                self.vm.m7_mut().card = Some(StatusCard::update_error(
+                    format!("{err}. Your installed version is untouched."),
+                    now_millis(),
+                ));
             }
         }
         cx.notify();
@@ -478,7 +529,7 @@ impl PostboxShell {
 
     /// Applies a startup `postbox://` URL, from the command line or a second launch.
     pub fn apply_startup_link(&mut self, line: &str) -> LinkOutcome {
-        let now_ms = crate::viewmodel::now_epoch_millis_public() as u64;
+        let now_ms = now_millis();
         apply_startup_link(self, line, now_ms)
     }
 
@@ -491,7 +542,7 @@ impl PostboxShell {
         if jobs.is_empty() {
             return;
         }
-        let now_ms = crate::viewmodel::now_epoch_millis_public() as u64;
+        let now_ms = now_millis();
         let mut changed = false;
         for job in jobs {
             match job.command {
@@ -577,6 +628,7 @@ impl PostboxShell {
             div()
                 .id("update-ready-card")
                 .test_support()
+                .aria_label(prompt.headline())
                 .w(px(UPDATE_CARD_WIDTH_PX))
                 .max_w_full()
                 .mx_auto()
@@ -663,12 +715,16 @@ impl PostboxShell {
         cx: &mut Context<Self>,
     ) -> Option<gpui_kit::AnyElement> {
         let card = self.vm.status_card()?.clone();
-        let is_missing = card.is_missing_chat();
-        let accent = if is_missing { p.destructive } else { p.border };
+        let accent = if card.is_error() {
+            p.destructive
+        } else {
+            p.border
+        };
         Some(
             div()
                 .id(SharedString::from(format!("status-card-{}", card.id)))
                 .test_support()
+                .aria_label(card.title.clone())
                 .max_w(px(540.0))
                 .w_full()
                 .mx_auto()
@@ -697,6 +753,9 @@ impl PostboxShell {
                         )
                         .child(
                             div()
+                                .id(SharedString::from(format!("status-card-note-{}", card.id)))
+                                .test_support()
+                                .aria_label(card.note.clone())
                                 .font_family(FONT_SANS)
                                 .text_size(px(TYPE_TIME_PX))
                                 .text_color(rgb(p.muted_foreground))
@@ -749,11 +808,16 @@ impl M7State {
 ///
 /// The live executable is untouched until [`PostboxShell::request_update_restart`], so a
 /// cycle that fails anywhere leaves the running build exactly as it was.
+///
+/// The manifest is always fetched, so a release published after `staged_tag` was staged is
+/// still found. When the manifest advertises that same tag, the bytes already on disk are
+/// reused instead of downloading the archive again.
 pub fn run_update_cycle(
     source: &dyn postbox_platform::ReleaseSource,
     install_dir: &std::path::Path,
     exe_name: &str,
     current: postbox_core::update::Version,
+    staged_tag: Option<&str>,
 ) -> UpdateCycleOutcome {
     let manifest = match source.fetch_manifest() {
         Ok(manifest) => manifest,
@@ -769,6 +833,12 @@ pub fn run_update_cycle(
         }
         postbox_core::update::CheckOutcome::Available { asset } => {
             let notes = asset.notes.clone();
+            if staged_tag == Some(asset.tag.as_str()) {
+                return UpdateCycleOutcome::AlreadyStaged {
+                    tag: asset.tag.clone(),
+                    notes,
+                };
+            }
             let bytes = match source.download(&asset) {
                 Ok(bytes) => bytes,
                 Err(err) => {
@@ -790,11 +860,21 @@ pub fn run_update_cycle(
     }
 }
 
+/// Wall clock in milliseconds, for card timestamps.
+fn now_millis() -> u64 {
+    crate::viewmodel::now_epoch_millis_public() as u64
+}
+
 /// What one cycle produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateCycleOutcome {
     UpToDate {
         current: String,
+    },
+    /// The manifest still advertises the release already staged, so nothing was downloaded.
+    AlreadyStaged {
+        tag: String,
+        notes: String,
     },
     Staged {
         staged: Box<postbox_platform::StagedUpdate>,

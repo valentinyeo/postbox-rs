@@ -4397,6 +4397,7 @@ impl Render for PostboxShell {
                     .pt_2()
                     .flex()
                     .flex_col()
+                    .flex_shrink_0()
                     .children(update_card)
                     .children(status_card),
             );
@@ -8219,9 +8220,19 @@ mod desktop_tests {
     // -----------------------------------------------------------------------
 
     /// Records the relaunch instead of spawning, so no test starts a real Postbox.
-    #[derive(Debug, Default)]
     struct RecordingRelauncher {
         calls: std::sync::Mutex<Vec<(std::path::PathBuf, Vec<String>)>>,
+        /// When set, `relaunch` fails with this reason instead of succeeding.
+        failure: std::sync::Mutex<Option<String>>,
+    }
+
+    impl Default for RecordingRelauncher {
+        fn default() -> Self {
+            Self {
+                calls: std::sync::Mutex::new(Vec::new()),
+                failure: std::sync::Mutex::new(None),
+            }
+        }
     }
 
     impl RecordingRelauncher {
@@ -8230,6 +8241,13 @@ mod desktop_tests {
                 .lock()
                 .map(|calls| calls.clone())
                 .unwrap_or_default()
+        }
+
+        /// Makes the next launches fail, so a test can check the shell says so on screen.
+        fn fail_with(&self, reason: &str) {
+            if let Ok(mut failure) = self.failure.lock() {
+                *failure = Some(reason.to_owned());
+            }
         }
     }
 
@@ -8242,7 +8260,13 @@ mod desktop_tests {
             if let Ok(mut calls) = self.calls.lock() {
                 calls.push((exe.to_path_buf(), args.to_vec()));
             }
-            Ok(())
+            let reason = self.failure.lock().ok().and_then(|failure| failure.clone());
+            match reason {
+                Some(reason) => Err(postbox_platform::PlatformError::Io(std::io::Error::other(
+                    reason,
+                ))),
+                None => Ok(()),
+            }
         }
     }
 
@@ -8251,12 +8275,15 @@ mod desktop_tests {
         manifest: postbox_core::update::UpdateManifest,
         archive: Vec<u8>,
         downloads: std::sync::atomic::AtomicUsize,
+        checks: std::sync::atomic::AtomicUsize,
     }
 
     impl postbox_platform::ReleaseSource for FixedRelease {
         fn fetch_manifest(
             &self,
         ) -> Result<postbox_core::update::UpdateManifest, postbox_platform::UpdateError> {
+            self.checks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(self.manifest.clone())
         }
 
@@ -8268,6 +8295,56 @@ mod desktop_tests {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             postbox_platform::verify_download(&self.archive, asset)?;
             Ok(self.archive.clone())
+        }
+    }
+
+    /// A source whose published release changes, like GitHub after a new tag ships.
+    struct MovingRelease {
+        manifest: std::sync::Mutex<postbox_core::update::UpdateManifest>,
+        archive: std::sync::Mutex<Vec<u8>>,
+        downloads: std::sync::atomic::AtomicUsize,
+        checks: std::sync::atomic::AtomicUsize,
+    }
+
+    impl MovingRelease {
+        fn new(tag: &str, archive: &[u8]) -> Self {
+            Self {
+                manifest: std::sync::Mutex::new(release_manifest(tag, archive)),
+                archive: std::sync::Mutex::new(archive.to_vec()),
+                downloads: std::sync::atomic::AtomicUsize::new(0),
+                checks: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        /// Publishes a newer release, exactly as a new CI tag would.
+        fn publish(&self, tag: &str, archive: &[u8]) {
+            *self.manifest.lock().unwrap() = release_manifest(tag, archive);
+            *self.archive.lock().unwrap() = archive.to_vec();
+        }
+
+        fn downloads(&self) -> usize {
+            self.downloads.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    impl postbox_platform::ReleaseSource for MovingRelease {
+        fn fetch_manifest(
+            &self,
+        ) -> Result<postbox_core::update::UpdateManifest, postbox_platform::UpdateError> {
+            self.checks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(self.manifest.lock().unwrap().clone())
+        }
+
+        fn download(
+            &self,
+            asset: &postbox_core::update::UpdateAsset,
+        ) -> Result<Vec<u8>, postbox_platform::UpdateError> {
+            self.downloads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let archive = self.archive.lock().unwrap().clone();
+            postbox_platform::verify_download(&archive, asset)?;
+            Ok(archive)
         }
     }
 
@@ -8327,6 +8404,25 @@ mod desktop_tests {
         Entity<PostboxShell>,
         std::sync::Arc<RecordingRelauncher>,
     ) {
+        open_update_shell_with_relauncher(
+            cx,
+            launch_ctx,
+            install_dir,
+            std::sync::Arc::new(RecordingRelauncher::default()),
+        )
+    }
+
+    /// The same shell with a relauncher the test chose, so a failure can be injected.
+    fn open_update_shell_with_relauncher(
+        cx: &mut TestAppContext,
+        launch_ctx: PostboxLaunchContext,
+        install_dir: std::path::PathBuf,
+        relauncher: std::sync::Arc<RecordingRelauncher>,
+    ) -> (
+        WindowHandle<Root>,
+        Entity<PostboxShell>,
+        std::sync::Arc<RecordingRelauncher>,
+    ) {
         let keymap = launch_ctx.keymap.clone();
         cx.update(|cx| {
             gpui_kit::init(cx);
@@ -8339,7 +8435,6 @@ mod desktop_tests {
                 origin: Point::default(),
                 size: size(px(1200.0), px(800.0)),
             };
-            let relauncher = std::sync::Arc::new(RecordingRelauncher::default());
             let recorder = relauncher.clone();
             let (window, shell) = gpui_kit::open_window(
                 WindowOptions {
@@ -8406,6 +8501,7 @@ mod desktop_tests {
             manifest: release_manifest("v0.2.0", &archive),
             archive: archive.clone(),
             downloads: std::sync::atomic::AtomicUsize::new(0),
+            checks: std::sync::atomic::AtomicUsize::new(0),
         });
         let launch_ctx = update_launch_ctx(&data_dir, source.clone());
         let (handle, shell, _recorder) = open_update_shell(cx, launch_ctx, install_dir.clone());
@@ -8484,6 +8580,7 @@ mod desktop_tests {
             manifest: release_manifest("v0.2.0", &archive),
             archive: archive.clone(),
             downloads: std::sync::atomic::AtomicUsize::new(0),
+            checks: std::sync::atomic::AtomicUsize::new(0),
         });
         let launch_ctx = update_launch_ctx(&data_dir, source);
         let (handle, shell, _recorder) = open_update_shell(cx, launch_ctx, install_dir.clone());
@@ -8557,6 +8654,7 @@ mod desktop_tests {
             manifest: release_manifest("v0.2.0", &archive),
             archive: archive.clone(),
             downloads: std::sync::atomic::AtomicUsize::new(0),
+            checks: std::sync::atomic::AtomicUsize::new(0),
         });
         let launch_ctx = update_launch_ctx(&data_dir, source);
         let (handle, shell, recorder) = open_update_shell(cx, launch_ctx, install_dir.clone());
@@ -8626,6 +8724,7 @@ mod desktop_tests {
             manifest,
             archive: b"tampered release byte".to_vec(),
             downloads: std::sync::atomic::AtomicUsize::new(0),
+            checks: std::sync::atomic::AtomicUsize::new(0),
         });
         let launch_ctx = update_launch_ctx(&data_dir, source);
         let (handle, shell, _recorder) = open_update_shell(cx, launch_ctx, install_dir.clone());
@@ -9111,6 +9210,7 @@ mod desktop_tests {
             manifest: release_manifest("v0.2.0", &archive),
             archive: archive.clone(),
             downloads: std::sync::atomic::AtomicUsize::new(0),
+            checks: std::sync::atomic::AtomicUsize::new(0),
         });
         let launch_ctx = update_launch_ctx(&data_dir, source.clone());
         let (handle, shell, _recorder) = open_update_shell(cx, launch_ctx, install_dir.clone());
@@ -9147,6 +9247,318 @@ mod desktop_tests {
             1,
             "the staged bytes are reused instead of downloaded twice"
         );
+
+        let _ = std::fs::remove_dir_all(&install_dir);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[gpui_kit::test]
+    fn a_newer_release_after_a_dismissed_one_is_fetched_and_shown(cx: &mut TestAppContext) {
+        let (install_dir, live) = install_fixture("update_newer_tag");
+        let data_dir = unique_desktop_test_dir("update_newer_tag_data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let older = b"release archive 109".to_vec();
+        let newer = b"release archive 111".to_vec();
+        let source = std::sync::Arc::new(MovingRelease::new("v0.1.109", &older));
+        let launch_ctx = update_launch_ctx(&data_dir, source.clone());
+        let (handle, shell, _recorder) = open_update_shell(cx, launch_ctx, install_dir.clone());
+        cx.run_until_parked();
+
+        // 109 is staged, then dismissed with Later.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            shell.update(cx, |this, cx| this.start_update_cycle(cx, false));
+        })
+        .unwrap();
+        settle_update_cycle(cx, &shell);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("update-ready-later", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            source.downloads(),
+            1,
+            "the first release was downloaded once"
+        );
+
+        // 111 ships. A manual check must reach GitHub instead of trusting the staged 109.
+        source.publish("v0.1.111", &newer);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            shell.update(cx, |this, cx| this.start_update_cycle(cx, true));
+        })
+        .unwrap();
+        settle_update_cycle(cx, &shell);
+
+        cx.update(|cx| {
+            let this = shell.read(cx);
+            assert_eq!(
+                this.vm.m7().staged_tag(),
+                Some("v0.1.111"),
+                "the newer release replaced the staged one"
+            );
+            assert_eq!(this.vm.m7().update_phase, crate::m7::UpdatePhase::Ready);
+            assert_eq!(
+                this.vm.update_prompt().map(|p| p.headline()),
+                Some("Postbox v0.1.111 is ready".to_owned()),
+                "the card offers the newer tag"
+            );
+            assert_eq!(
+                this.staged_update.as_ref().map(|s| s.tag.as_str()),
+                Some("v0.1.111"),
+                "the shell holds the newer staged release, not the dismissed one"
+            );
+        });
+        assert_eq!(source.downloads(), 2, "the newer archive was downloaded");
+        assert_eq!(
+            std::fs::read(install_dir.join("postbox-windows-x64.zip.staged")).unwrap(),
+            newer,
+            "the staged archive holds the newer release, not the dismissed one"
+        );
+        assert_eq!(
+            std::fs::read(install_dir.join("postbox.exe.staged.exe")).unwrap(),
+            newer,
+            "and so does the pending executable"
+        );
+        assert_eq!(
+            std::fs::read(&live).unwrap(),
+            b"installed build",
+            "the running binary is untouched"
+        );
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("update-ready-card").is_some(),
+                "the newer release brings the card back"
+            );
+        })
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(&install_dir);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[gpui_kit::test]
+    fn a_background_check_never_downloads_the_same_staged_tag_again(cx: &mut TestAppContext) {
+        let (install_dir, _live) = install_fixture("update_no_redownload");
+        let data_dir = unique_desktop_test_dir("update_no_redownload_data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let archive = b"the only release".to_vec();
+        let source = std::sync::Arc::new(MovingRelease::new("v0.2.0", &archive));
+        let launch_ctx = update_launch_ctx(&data_dir, source.clone());
+        let (handle, shell, _recorder) = open_update_shell(cx, launch_ctx, install_dir.clone());
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            shell.update(cx, |this, cx| this.start_update_cycle(cx, false));
+        })
+        .unwrap();
+        settle_update_cycle(cx, &shell);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("update-ready-later", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(source.downloads(), 1);
+
+        // The next 15 minute tick sees the same tag: it must not move 12.8 MB again, and a
+        // dismissed card stays dismissed.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            shell.update(cx, |this, cx| this.start_update_cycle(cx, false));
+        })
+        .unwrap();
+        settle_update_cycle(cx, &shell);
+
+        assert_eq!(
+            source.downloads(),
+            1,
+            "the same tag is never downloaded twice"
+        );
+        cx.update(|cx| {
+            let this = shell.read(cx);
+            assert_eq!(this.vm.m7().update_phase, crate::m7::UpdatePhase::Ready);
+            assert!(
+                this.vm.update_prompt().is_none(),
+                "a background tick does not un-dismiss the card"
+            );
+            assert!(this.vm.m7().update_note.is_none(), "and never nags");
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("update-ready-card").is_none(),
+                "the dismissed card stays hidden"
+            );
+        })
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(&install_dir);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_manual_check_shows_a_visible_error_card(cx: &mut TestAppContext) {
+        let (install_dir, _live) = install_fixture("update_error_card");
+        let data_dir = unique_desktop_test_dir("update_error_card_data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let source = std::sync::Arc::new(OfflineRelease {
+            attempts: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let launch_ctx = update_launch_ctx(&data_dir, source);
+        let (handle, shell, _recorder) = open_update_shell(cx, launch_ctx, install_dir.clone());
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            shell.update(cx, |this, cx| this.start_update_cycle(cx, true));
+        })
+        .unwrap();
+        settle_update_cycle(cx, &shell);
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let card = window
+                .try_find("status-card-update-error")
+                .expect("a failed manual check cards on screen");
+            assert_eq!(card.label(), Some("Update failed"));
+            let note = window
+                .find("status-card-note-update-error")
+                .label()
+                .unwrap_or_default()
+                .to_owned();
+            assert!(
+                note.contains("dns lookup failed"),
+                "the card shows the real reason, got {note:?}"
+            );
+        })
+        .unwrap();
+        cx.update(|cx| {
+            let card = shell
+                .read(cx)
+                .vm
+                .status_card()
+                .cloned()
+                .expect("the card is state, not just paint");
+            assert_eq!(card.id, "update-error");
+            assert!(card.is_error(), "it draws in the destructive colour");
+            assert!(card.note.contains("dns lookup failed"), "{}", card.note);
+        });
+
+        let _ = std::fs::remove_dir_all(&install_dir);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[gpui_kit::test]
+    fn a_manual_check_with_nothing_newer_says_so_on_screen(cx: &mut TestAppContext) {
+        let (install_dir, _live) = install_fixture("update_uptodate_card");
+        let data_dir = unique_desktop_test_dir("update_uptodate_card_data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let archive = b"already installed".to_vec();
+        let source = std::sync::Arc::new(MovingRelease::new("v0.0.1", &archive));
+        let launch_ctx = update_launch_ctx(&data_dir, source);
+        let (handle, shell, _recorder) = open_update_shell(cx, launch_ctx, install_dir.clone());
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            shell.update(cx, |this, cx| this.start_update_cycle(cx, true));
+        })
+        .unwrap();
+        settle_update_cycle(cx, &shell);
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let card = window
+                .try_find("status-card-update-status")
+                .expect("an up-to-date manual check says so");
+            assert_eq!(card.label(), Some("Postbox is up to date"));
+            let note = window
+                .find("status-card-note-update-status")
+                .label()
+                .unwrap_or_default()
+                .to_owned();
+            assert!(
+                note.contains("newest version"),
+                "the card says the build is current, got {note:?}"
+            );
+        })
+        .unwrap();
+        cx.update(|cx| {
+            let card = shell.read(cx).vm.status_card().cloned().unwrap();
+            assert!(!card.is_error(), "nothing failed, so no destructive border");
+            assert!(card.note.contains("newest version"), "{}", card.note);
+        });
+
+        let _ = std::fs::remove_dir_all(&install_dir);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[gpui_kit::test]
+    fn a_relaunch_that_fails_shows_a_visible_error_card(cx: &mut TestAppContext) {
+        let (install_dir, live) = install_fixture("update_relaunch_error");
+        let data_dir = unique_desktop_test_dir("update_relaunch_error_data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let archive = b"a build that will not start".to_vec();
+        let source = std::sync::Arc::new(FixedRelease {
+            manifest: release_manifest("v0.2.0", &archive),
+            archive: archive.clone(),
+            downloads: std::sync::atomic::AtomicUsize::new(0),
+            checks: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let launch_ctx = update_launch_ctx(&data_dir, source);
+        let relauncher = std::sync::Arc::new(RecordingRelauncher::default());
+        relauncher.fail_with("process creation was denied");
+        let (handle, shell, _recorder) =
+            open_update_shell_with_relauncher(cx, launch_ctx, install_dir.clone(), relauncher);
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            shell.update(cx, |this, cx| this.start_update_cycle(cx, false));
+        })
+        .unwrap();
+        settle_update_cycle(cx, &shell);
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("update-ready-restart", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // The install itself succeeded; only the relaunch failed, and the user must see it.
+        assert_eq!(std::fs::read(&live).unwrap(), archive);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let card = window
+                .try_find("status-card-update-error")
+                .expect("a failed relaunch is not just a status line");
+            assert_eq!(card.label(), Some("Update failed"));
+            let note = window
+                .find("status-card-note-update-error")
+                .label()
+                .unwrap_or_default()
+                .to_owned();
+            assert!(
+                note.contains("process creation was denied"),
+                "the card reports the real relaunch error, got {note:?}"
+            );
+        })
+        .unwrap();
+        cx.update(|cx| {
+            let card = shell.read(cx).vm.status_card().cloned().unwrap();
+            assert_eq!(card.id, "update-error");
+            assert!(
+                card.note.contains("process creation was denied"),
+                "{}",
+                card.note
+            );
+        });
 
         let _ = std::fs::remove_dir_all(&install_dir);
         let _ = std::fs::remove_dir_all(&data_dir);

@@ -12,7 +12,10 @@ use postbox_platform::os_integration::{LinkOutcome, route_line};
 /// How long a status card stays up before the shell may hide it.
 pub const CARD_DISMISS_AFTER_MS: u64 = 12_000;
 /// Longest note shown in the card, in characters.
-pub const MAX_CARD_NOTE_CHARS: usize = 160;
+///
+/// Big enough for a real Win32 or downloader message, short enough that the card keeps the
+/// same height band instead of pushing the timeline around.
+pub const MAX_CARD_NOTE_CHARS: usize = 240;
 
 /// A dismissible, non-blocking card in the top of the chat pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +55,22 @@ impl StatusCard {
     /// `true` when the card is the deep-link "Chat not found" one.
     pub fn is_missing_chat(&self) -> bool {
         self.id == "chat-not-found"
+    }
+
+    /// `true` when the card reports a failure, so the shell draws it in the destructive
+    /// colour instead of the neutral border.
+    pub fn is_error(&self) -> bool {
+        matches!(self.id.as_str(), "chat-not-found" | "update-error")
+    }
+
+    /// A failed update check or restart. The note carries the real reason.
+    pub fn update_error(note: impl Into<String>, now_ms: u64) -> Self {
+        Self::new("update-error", "Update failed", note, now_ms)
+    }
+
+    /// A manual check that found nothing newer.
+    pub fn update_status(note: impl Into<String>, now_ms: u64) -> Self {
+        Self::new("update-status", "Postbox is up to date", note, now_ms)
     }
 
     pub fn expired(&self, now_ms: u64) -> bool {
@@ -290,6 +309,28 @@ impl M7State {
         self.update_phase = UpdatePhase::Ready;
         self.update_prompt = Some(UpdatePrompt::new(tag, notes, now_ms));
         self.update_note = Some(format!("Postbox {tag} is ready. Restart to update."));
+        // A newer tag is a new offer, so a dismissal of the older one no longer applies.
+        if self.dismissed_update_tag.as_deref() != Some(tag) {
+            self.dismissed_update_tag = None;
+        }
+    }
+
+    /// The manifest still advertises the release already staged, so nothing was downloaded.
+    ///
+    /// A manual check surfaces the card again and says why; a background tick stays quiet and
+    /// leaves a dismissed card dismissed, so the same release never nags every 15 minutes.
+    pub fn mark_already_staged(&mut self, tag: &str, notes: &str, manual: bool, now_ms: u64) {
+        if self.staged_tag() != Some(tag) {
+            self.mark_staged(tag, notes, now_ms);
+            return;
+        }
+        self.update_phase = UpdatePhase::Ready;
+        if manual {
+            self.dismissed_update_tag = None;
+            self.update_note = Some(format!("Postbox {tag} is ready. Restart to update."));
+        } else {
+            self.update_note = None;
+        }
     }
 
     pub fn mark_installing(&mut self) {
@@ -681,5 +722,54 @@ mod tests {
     fn card_notes_are_clipped_so_the_layout_stays_stable() {
         let card = StatusCard::new("x", "t", "y".repeat(1_000), 0);
         assert_eq!(card.note.chars().count(), MAX_CARD_NOTE_CHARS);
+        // A card keeps enough of a real error message to diagnose it.
+        const { assert!(MAX_CARD_NOTE_CHARS >= 200) };
+    }
+
+    #[test]
+    fn only_failure_cards_use_the_destructive_colour() {
+        assert!(StatusCard::update_error("dns lookup failed", 0).is_error());
+        assert!(StatusCard::missing_chat(Provider::Whatsapp, 0).is_error());
+        assert!(!StatusCard::update_status("nothing newer", 0).is_error());
+        assert!(!StatusCard::new("link-rejected", "t", "n", 0).is_error());
+    }
+
+    #[test]
+    fn an_already_staged_release_surfaces_for_a_manual_check_and_stays_quiet_otherwise() {
+        let mut state = M7State::new();
+        state.mark_staged("v0.2.0", "- Notes", 1_000);
+        assert!(state.dismiss_update_prompt());
+
+        assert!(state.begin_check(false));
+        state.mark_already_staged("v0.2.0", "- Notes", false, 2_000);
+        assert_eq!(state.update_phase, UpdatePhase::Ready);
+        assert!(
+            !state.prompt_visible(),
+            "a background tick never un-dismisses the card"
+        );
+        assert!(state.update_note.is_none(), "and never nags");
+
+        assert!(state.begin_check(true));
+        state.mark_already_staged("v0.2.0", "- Notes", true, 3_000);
+        assert!(state.prompt_visible(), "the manual check brings it back");
+        assert_eq!(
+            state.update_note.as_deref(),
+            Some("Postbox v0.2.0 is ready. Restart to update.")
+        );
+    }
+
+    #[test]
+    fn a_newer_staged_tag_replaces_the_older_prompt_and_clears_its_dismissal() {
+        let mut state = M7State::new();
+        state.mark_staged("v0.2.0", "", 1_000);
+        assert!(state.dismiss_update_prompt());
+
+        state.mark_staged("v0.3.0", "- Newer notes", 2_000);
+        assert_eq!(state.staged_tag(), Some("v0.3.0"));
+        assert!(state.prompt_visible(), "a new tag re-prompts on its own");
+        assert_eq!(
+            state.visible_update_prompt().unwrap().headline(),
+            "Postbox v0.3.0 is ready"
+        );
     }
 }

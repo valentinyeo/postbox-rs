@@ -9,7 +9,7 @@ use crate::theme::{ShadcnPalette, archived_row_color, archived_text_color};
 use crate::timeline::{OutboxBadge, ReadTickDisplay, TimelineItem, format_time_hm};
 use crate::viewmodel::{FocusTarget, PostboxLaunchContext, PostboxViewModel, SidebarChatRow};
 use crate::{BASE_FONT_PX, FONT_MONO, FONT_SANS, scaled_px};
-use gpui_kit::assets::Assets;
+use gpui_kit::assets::AllAssets;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::base::actions::Cancel;
 use gpui_kit::component::checkbox::Checkbox;
@@ -4902,7 +4902,7 @@ pub fn run_desktop(launch_ctx: PostboxLaunchContext) {
         };
 
     gpui_kit::application()
-        .with_assets(Assets)
+        .with_assets(AllAssets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
             register_bundled_fonts(cx);

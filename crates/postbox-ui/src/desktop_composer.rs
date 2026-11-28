@@ -5,7 +5,8 @@
 
 use crate::desktop::{COMPOSER_ACTION_BUTTON_PX, COMPOSER_MENU_WIDTH_PX, PostboxShell};
 use crate::theme::ShadcnPalette;
-use gpui_kit::component::{Icon, IconName};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
@@ -238,6 +239,7 @@ impl PostboxShell {
                     this.vm.open_giphy_picker();
                     this.sync_after_vm_change(window, cx);
                 },
+                cx,
             ))
             .child(self.composer_menu_item(
                 p,
@@ -252,6 +254,7 @@ impl PostboxShell {
                     this.vm.request_attachment_picker();
                     this.sync_after_vm_change(window, cx);
                 },
+                cx,
             ))
             .child(self.composer_menu_item(
                 p,
@@ -266,6 +269,7 @@ impl PostboxShell {
                     this.vm.open_insert_emoji_picker();
                     this.sync_after_vm_change(window, cx);
                 },
+                cx,
             ))
             .child(div().h(px(1.0)).mx_2().my_1().bg(rgb(p.border)))
             .child(self.composer_menu_item(
@@ -282,6 +286,7 @@ impl PostboxShell {
                     this.vm.set_chat_replies_fold(!current);
                     this.sync_after_vm_change(window, cx);
                 },
+                cx,
             ))
             .into_any_element()
     }

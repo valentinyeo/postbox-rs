@@ -2125,7 +2125,8 @@ impl PostboxShell {
                     .pb(px(4.0));
                 divider = if slack_style {
                     divider
-                        .pl(px(SLACK_TEXT_INSET_PX))
+                        // The scroller row already insets every child by 12px.
+                        .pl(px(SLACK_TEXT_INSET_PX - MESSAGE_SCROLLER_ROW_INSET_PX))
                         .pr(px(TIMELINE_ROW_INSET_PX))
                 } else {
                     divider.px(px(TIMELINE_ROW_INSET_PX))
@@ -2133,6 +2134,8 @@ impl PostboxShell {
                 divider
                     .child(
                         div()
+                            .id(SharedString::from(format!("{id_prefix}-date-label-{ix}")))
+                            .test_support()
                             .flex_shrink_0()
                             .text_size(px(label_px))
                             .font_weight(gpui_kit::FontWeight::MEDIUM)
@@ -2372,17 +2375,16 @@ impl PostboxShell {
                     };
                     content_children.push(
                         div()
+                            .id(SharedString::from(format!("{id_prefix}-quote-{ix}")))
+                            .test_support()
                             .px_2()
                             .py_0p5()
                             .rounded(px(RADIUS_BUBBLE_PX))
                             .bg(rgb(p.secondary))
                             .text_size(px(label_px))
                             .text_color(rgb(p.muted_foreground))
-                            // A grouped Slack line paints the avatar column itself, so the
-                            // reply strip hangs on the text column instead.
-                            .when(slack_style && *grouped_with_prev, |el| {
-                                el.ml(px(SLACK_AVATAR_GUTTER_PX))
-                            })
+                            // The strip already sits inside the text column, so it must not
+                            // indent again.
                             .child(quote_label)
                             .into_any_element(),
                     );
@@ -2407,9 +2409,18 @@ impl PostboxShell {
                 }
 
                 if !body_text.is_empty() {
-                    content_children.push(self.render_message_body_element(
-                        message, body_text, body_px, bubble_fg, ix, id_prefix,
-                    ));
+                    content_children.push(
+                        div()
+                            .id(SharedString::from(format!("{id_prefix}-body-{ix}")))
+                            .test_support()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .child(self.render_message_body_element(
+                                message, body_text, body_px, bubble_fg, ix, id_prefix,
+                            ))
+                            .into_any_element(),
+                    );
                 }
                 if let Some((card, _)) = unfurl_match {
                     content_children.push(self.render_unfurl_card(card, &p, ix, id_prefix, &shell));
@@ -2491,11 +2502,7 @@ impl PostboxShell {
                             .mt_1()
                             .px_2()
                             .py_0p5()
-                            .when(slack_style, |el| {
-                                el.w_full().border_t_1().when(*grouped_with_prev, |el| {
-                                    el.ml(px(SLACK_AVATAR_GUTTER_PX))
-                                })
-                            })
+                            .when(slack_style, |el| el.w_full().border_t_1())
                             .when(!slack_style, |el| {
                                 el.rounded(px(RADIUS_CHIP_PX))
                                     .bg(rgb(p.secondary))
@@ -2585,9 +2592,10 @@ impl PostboxShell {
                                 .into_any_element()
                         }
                     } else if slack_style {
-                        // A grouped Slack line keeps the text on the same gridline as the group.
+                        // The flex row also adds the 10px avatar gap, so the spacer is only the
+                        // avatar width. 28 + 10 puts a grouped line on the group's own column.
                         div()
-                            .w(px(SLACK_AVATAR_GUTTER_PX))
+                            .w(px(SLACK_AVATAR_PX))
                             .h(px(1.0))
                             .flex_shrink_0()
                             .into_any_element()
@@ -8868,6 +8876,166 @@ mod desktop_tests {
                 chip.label().is_none_or(|label| !label.contains(":rocket:")),
                 "the reaction chip still shows the raw shortcode"
             );
+        })
+        .unwrap();
+    }
+
+    /// One Slack message in the geometry fixture below.
+    #[allow(clippy::too_many_arguments)]
+    fn slack_grid_message(
+        chat: &ChatKey,
+        msg_id: &str,
+        sender_id: &str,
+        sender_name: &str,
+        ts: &str,
+        body: &str,
+        reply_to_id: Option<&str>,
+        reply_broadcast: bool,
+        reactions: Vec<Reaction>,
+    ) -> Message {
+        Message {
+            chat: chat.clone(),
+            msg_id: msg_id.into(),
+            sender_id: sender_id.into(),
+            sender_name: sender_name.into(),
+            from_me: false,
+            ts: ts.into(),
+            body: body.into(),
+            reply_to_id: reply_to_id.map(str::to_owned),
+            reply_broadcast,
+            media_kind: None,
+            mime_type: None,
+            filename: None,
+            file_size: None,
+            reactions,
+            read_status: ReadStatus::None,
+            deleted: false,
+        }
+    }
+
+    /// One Slack channel with an ungrouped head, a grouped line that owns a thread, and a
+    /// broadcast reply, so every strip hangs off the same text column.
+    fn slack_grouped_launch_ctx() -> (PostboxLaunchContext, ChatKey) {
+        let mut ctx = seeded_launch_ctx();
+        let channel = Chat {
+            key: ChatKey::new(Provider::Slack, "T1", "slack:T1:C-grid"),
+            title: "#gridlines".into(),
+            is_group: true,
+            archived_local: false,
+            archived_remote: false,
+            pinned: false,
+            unread_count: 0,
+            last_msg_ts: "2026-11-28T10:03:00Z".into(),
+            last_msg_preview: "Broadcast note".into(),
+            avatar_hash: None,
+        };
+        ctx.store.upsert_chat(&channel, 300).unwrap();
+        ctx.store
+            .upsert_message(&slack_grid_message(
+                &channel.key,
+                "4000.1",
+                "U1",
+                "Zulal",
+                "2026-11-28T10:00:00Z",
+                "First line of the group",
+                None,
+                false,
+                vec![Reaction {
+                    emoji: ":rocket:".into(),
+                    count: 2,
+                    from_me: false,
+                }],
+            ))
+            .unwrap();
+        ctx.store
+            .upsert_message(&slack_grid_message(
+                &channel.key,
+                "4000.2",
+                "U1",
+                "Zulal",
+                "2026-11-28T10:01:00Z",
+                "Grouped body text",
+                None,
+                false,
+                vec![],
+            ))
+            .unwrap();
+        ctx.store
+            .upsert_message(&slack_grid_message(
+                &channel.key,
+                "4000.3",
+                "U2",
+                "Eirini",
+                "2026-11-28T10:02:00Z",
+                "Folded reply text",
+                Some("4000.2"),
+                false,
+                vec![],
+            ))
+            .unwrap();
+        ctx.store
+            .upsert_message(&slack_grid_message(
+                &channel.key,
+                "4000.4",
+                "U3",
+                "Inne Bot",
+                "2026-11-28T10:03:00Z",
+                "Broadcast note",
+                Some("4000.1"),
+                true,
+                vec![],
+            ))
+            .unwrap();
+        let key = channel.key;
+        (ctx, key)
+    }
+
+    #[gpui_kit::test]
+    fn slack_grouped_and_strip_rows_share_the_text_column(cx: &mut TestAppContext) {
+        let (ctx, channel) = slack_grouped_launch_ctx();
+        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                this.vm.select_chat_key(&channel);
+                this.sync_after_vm_change(window, cx);
+            });
+            window.render_frame(cx);
+
+            let (pane_left, _, _) = edges(window, "chat-main-column");
+            // Every Slack line hangs off one text column, 58px in from the pane edge.
+            let column = pane_left + SLACK_TEXT_INSET_PX;
+            let on_column = |left: f32, what: &str| {
+                assert!(
+                    (left - column).abs() < 1.5,
+                    "{what} starts at {left}px, the text column at {column}px"
+                );
+            };
+            // Timeline row 0 is the date divider; row 1 heads the group, row 2 is grouped under
+            // it, and row 3 is the broadcast reply.
+            let (head_left, _, _) = edges(window, "msg-body-1");
+            let (grouped_left, _, _) = edges(window, "msg-body-2");
+            let (chip_left, _, _) = edges(window, "msg-react-1-0");
+            on_column(head_left, "the head body");
+            assert!(
+                (grouped_left - head_left).abs() < 1.5,
+                "the grouped body starts at {grouped_left}px, the head body at {head_left}px"
+            );
+            on_column(grouped_left, "the grouped body");
+            assert!(
+                (chip_left - grouped_left).abs() < 1.5,
+                "the reaction chip sits at {chip_left}px, the grouped body at {grouped_left}px"
+            );
+
+            // A thread hairline and a quoted-reply strip hand on the same column instead of
+            // indenting a second time.
+            let (thread_left, _, _) = edges(window, "msg-thread-pill-2");
+            on_column(thread_left, "the grouped thread strip");
+            let (quote_left, _, _) = edges(window, "msg-quote-3");
+            on_column(quote_left, "the quoted-reply strip");
+
+            // The date label sits on the message text column, not 12px further in.
+            let (date_left, _, _) = edges(window, "msg-date-label-0");
+            on_column(date_left, "the date label");
         })
         .unwrap();
     }

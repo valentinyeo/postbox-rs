@@ -1895,6 +1895,7 @@ impl PostboxShell {
             div()
                 .id("emoji-picker-overlay")
                 .test_support()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .track_focus(focus)
                 .key_context("PostboxEmojiPicker")
                 .absolute()
@@ -2052,6 +2053,7 @@ impl PostboxShell {
             div()
                 .id("giphy-picker-overlay")
                 .test_support()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .track_focus(focus)
                 .key_context("PostboxGiphyPicker")
                 .absolute()
@@ -2120,6 +2122,12 @@ impl PostboxShell {
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             cx.stop_propagation();
+                                            let q = this
+                                                .giphy_search_input
+                                                .read(cx)
+                                                .value()
+                                                .to_string();
+                                            this.vm.set_giphy_query(q);
                                             this.refresh_giphy_key_availability();
                                             this.vm.submit_giphy_search();
                                             this.sync_after_vm_change(window, cx);

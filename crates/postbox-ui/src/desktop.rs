@@ -696,7 +696,7 @@ pub struct PostboxShell {
     composer: Entity<TextareaState>,
     thread_composer: Entity<TextareaState>,
     pub(crate) emoji_search_input: Entity<InputState>,
-    giphy_search_input: Entity<InputState>,
+    pub(crate) giphy_search_input: Entity<InputState>,
     palette_state: Entity<CommandState>,
     last_window_title: String,
     last_applied_theme: ThemeChoice,
@@ -889,6 +889,8 @@ impl PostboxShell {
                         cx.notify();
                     }
                     InputEvent::PressEnter { .. } => {
+                        let q = state.read(cx).value().to_string();
+                        this.vm.set_giphy_query(q);
                         this.vm.activate_giphy_enter();
                         this.sync_after_vm_change(window, cx);
                     }
@@ -2746,6 +2748,7 @@ impl PostboxShell {
                 let mut reaction_bar = div()
                     .id(SharedString::from(format!("{id_prefix}-react-bar-{ix}")))
                     .test_support()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .flex()
                     .flex_wrap()
                     .items_center()
@@ -4322,7 +4325,6 @@ impl Render for PostboxShell {
                             .test_support()
                             .flex()
                             .flex_row()
-                            .flex_wrap()
                             .items_center()
                             .justify_between()
                             .gap_2()
@@ -4331,16 +4333,15 @@ impl Render for PostboxShell {
                                 div()
                                     .flex()
                                     .flex_row()
-                                    .flex_wrap()
                                     .flex_1()
                                     .min_w_0()
                                     .items_center()
-                                    .gap_1p5()
+                                    .gap_1()
                                     .child(
                                         div()
                                             .id("composer-attach-btn")
                                             .test_support()
-                                            .px_2p5()
+                                            .px_2()
                                             .py_1()
                                             .rounded(px(RADIUS_CHIP_PX))
                                             .bg(rgb(p.muted))
@@ -4359,7 +4360,7 @@ impl Render for PostboxShell {
                                         div()
                                             .id("composer-emoji-btn")
                                             .test_support()
-                                            .px_2p5()
+                                            .px_2()
                                             .py_1()
                                             .rounded(px(RADIUS_CHIP_PX))
                                             .bg(rgb(p.muted))
@@ -4380,7 +4381,7 @@ impl Render for PostboxShell {
                                         div()
                                             .id("composer-gif-btn")
                                             .test_support()
-                                            .px_2p5()
+                                            .px_2()
                                             .py_1()
                                             .rounded(px(RADIUS_CHIP_PX))
                                             .bg(rgb(p.muted))
@@ -4401,7 +4402,7 @@ impl Render for PostboxShell {
                                         div()
                                             .id("composer-dictate-btn")
                                             .test_support()
-                                            .px_2p5()
+                                            .px_2()
                                             .py_1()
                                             .rounded(px(RADIUS_CHIP_PX))
                                             .bg(rgb(p.muted))
@@ -4432,7 +4433,7 @@ impl Render for PostboxShell {
                                         div()
                                             .id("composer-voice-btn")
                                             .test_support()
-                                            .px_2p5()
+                                            .px_2()
                                             .py_1()
                                             .rounded(px(RADIUS_CHIP_PX))
                                             .bg(rgb(p.muted))
@@ -4464,7 +4465,7 @@ impl Render for PostboxShell {
                                         div()
                                             .id("composer-style-btn")
                                             .test_support()
-                                            .px_2p5()
+                                            .px_2()
                                             .py_1()
                                             .rounded(px(RADIUS_CHIP_PX))
                                             .bg(rgb(p.muted))
@@ -4489,7 +4490,7 @@ impl Render for PostboxShell {
                                 div()
                                     .id("composer-send-btn")
                                     .test_support()
-                                    .px_3()
+                                    .px_2p5()
                                     .py_1()
                                     .rounded(px(RADIUS_CHIP_PX))
                                     .bg(rgb(p.primary))

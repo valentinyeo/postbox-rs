@@ -2409,6 +2409,7 @@ enum StreamExit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestDir;
     use postbox_core::archive::ArchiveTable;
     use postbox_core::outbox::{OutboxRecord, format_client_id, sha256_bytes};
     use postbox_core::read::{PendingReadQueue, ReadWatermark};
@@ -2784,8 +2785,8 @@ mod tests {
             "personal:888@s.whatsapp.net",
         );
         let cid = format_client_id([0x6B; 16]);
-        let path = unique_sync_test_dir("poru25").join("{CDAA5B2F}.png");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let dir = TestDir::new("poru25");
+        let path = dir.join("{CDAA5B2F}.png");
         let bytes = b"PNG-bytes-for-the-dedup-test";
         std::fs::write(&path, bytes).unwrap();
 
@@ -2841,7 +2842,6 @@ mod tests {
         assert_eq!(stored[0].msg_id, "3EB0F11E");
         assert_eq!(stored[0].file_size, Some(115_000));
 
-        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
         server.abort();
     }
 
@@ -3508,20 +3508,13 @@ mod tests {
         server.abort();
     }
 
-    fn unique_sync_test_dir(tag: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        std::env::temp_dir().join(format!("postbox_sync_{tag}_{}_{nanos}", std::process::id()))
-    }
-
     #[tokio::test]
     async fn avatar_fetches_do_not_block_commands_and_deduplicate_in_flight() {
         let state = Arc::new(Mutex::new(MockState::default()));
         let (endpoint, server) = start_mock_server(state.clone()).await;
         let client = HubClient::new(endpoint, "test-token").unwrap();
-        let data_dir = unique_sync_test_dir("avatars");
+        let dir = TestDir::new("sync-avatars");
+        let data_dir = dir.path().to_owned();
         let (bridge, worker) = create_sync_bridge();
         let mut engine = SyncEngine::with_m3(
             client,
@@ -3575,14 +3568,14 @@ mod tests {
         assert!(engine.avatar_in_flight.is_empty());
         assert_eq!(engine.avatar_sem.available_permits(), 4);
         server.abort();
-        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[tokio::test]
     async fn pending_avatar_result_does_not_emit_missing_or_change_cache() {
         let endpoint = Endpoint::parse("http://127.0.0.1:9", true).unwrap();
         let client = HubClient::new(endpoint, "test-token").unwrap();
-        let data_dir = unique_sync_test_dir("avatar-pending");
+        let dir = TestDir::new("sync-avatar-pending");
+        let data_dir = dir.path().to_owned();
         let (bridge, worker) = create_sync_bridge();
         let mut engine = SyncEngine::with_m3(
             client,
@@ -3626,7 +3619,6 @@ mod tests {
         }
         assert_eq!(engine.store.get_fetch_marker(marker_key).unwrap(), before);
         assert_eq!(std::fs::read(path).unwrap(), b"CACHED-AVATAR");
-        std::fs::remove_dir_all(data_dir).unwrap();
     }
 
     #[tokio::test]
@@ -3699,7 +3691,8 @@ mod tests {
             }
         });
 
-        let data_dir = unique_sync_test_dir("concurrent3");
+        let dir = TestDir::new("sync-concurrent3");
+        let data_dir = dir.path().to_owned();
         let endpoint = Endpoint::parse(&format!("http://127.0.0.1:{port}"), true).unwrap();
         let client = HubClient::new(endpoint, "test-token").unwrap();
         let store = Store::open_in_memory().unwrap();
@@ -3794,7 +3787,6 @@ mod tests {
             .await;
 
         server.abort();
-        let _ = std::fs::remove_dir_all(&data_dir);
     }
 
     #[tokio::test]
@@ -3844,7 +3836,8 @@ mod tests {
             }
         });
 
-        let data_dir = unique_sync_test_dir("backoff");
+        let dir = TestDir::new("sync-backoff");
+        let data_dir = dir.path().to_owned();
         let endpoint = Endpoint::parse(&format!("http://127.0.0.1:{port}"), true).unwrap();
         let client = HubClient::new(endpoint, "test-token").unwrap();
         let store = Store::open_in_memory().unwrap();
@@ -3937,7 +3930,6 @@ mod tests {
         assert!(saw_unavailable);
 
         server.abort();
-        let _ = std::fs::remove_dir_all(&data_dir);
     }
 
     #[tokio::test]
@@ -3965,7 +3957,8 @@ mod tests {
             }
         });
 
-        let data_dir = unique_sync_test_dir("gone410");
+        let dir = TestDir::new("sync-gone410");
+        let data_dir = dir.path().to_owned();
         let endpoint = Endpoint::parse(&format!("http://127.0.0.1:{port}"), true).unwrap();
         let client = HubClient::new(endpoint, "test-token").unwrap();
         let store = Store::open_in_memory().unwrap();
@@ -4035,7 +4028,6 @@ mod tests {
         assert_eq!(engine.drain_tracker.next_gone_flush_due_ms(), None);
 
         server.abort();
-        let _ = std::fs::remove_dir_all(&data_dir);
     }
 
     #[tokio::test]
@@ -4092,7 +4084,8 @@ mod tests {
             }
         });
 
-        let data_dir = unique_sync_test_dir("bgdrain");
+        let dir = TestDir::new("sync-bgdrain");
+        let data_dir = dir.path().to_owned();
         let endpoint = Endpoint::parse(&format!("http://127.0.0.1:{port}"), true).unwrap();
         let client = HubClient::new(endpoint, "test-token").unwrap();
         let store = Store::open_in_memory().unwrap();
@@ -4145,6 +4138,5 @@ mod tests {
         assert!(engine.background_swept_chats.contains_key(&bg_chat));
 
         server.abort();
-        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

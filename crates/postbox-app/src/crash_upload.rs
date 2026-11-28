@@ -65,22 +65,18 @@ pub fn install_panic_upload_hook(data_dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestDir;
     use postbox_platform::exit_records::{PENDING_CRASH_FILE, clear_pending_crash};
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     const REPORT: &str = r#"{"kind":"panic","version":"0.1.0","os":"windows-x86_64","uptime_ms":12,"message":"render failed","location":"desktop.rs:3:1","backtrace":"frame one\nframe two","timestamp_ms":123}"#;
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-    fn pending_dir() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "postbox-crash-upload-{}-{}",
-            std::process::id(),
-            SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+    /// A pending report in its own directory. The guard removes only this directory, so a
+    /// sibling test can never take the file away mid-upload.
+    fn pending_dir() -> TestDir {
+        let dir = TestDir::new("crash-upload");
         std::fs::write(dir.join(PENDING_CRASH_FILE), REPORT).unwrap();
         dir
     }
@@ -152,7 +148,6 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(REPORT).unwrap()
         );
         assert_eq!(read_pending_crash(&dir), None);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -163,7 +158,6 @@ mod tests {
         server.join().unwrap();
         assert_eq!(read_pending_crash(&dir).as_deref(), Some(REPORT));
         clear_pending_crash(&dir);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -171,20 +165,18 @@ mod tests {
         let dir = pending_dir();
         upload_to(&dir, "not a URL", Duration::from_millis(100));
         assert_eq!(read_pending_crash(&dir).as_deref(), Some(REPORT));
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn successful_old_upload_does_not_clear_a_new_crash() {
         let dir = pending_dir();
-        let (url, server) = server(201, Some(dir.clone()));
+        let (url, server) = server(201, Some(dir.path().to_owned()));
         upload_to(&dir, &url, Duration::from_secs(5));
         server.join().unwrap();
         assert_eq!(
             read_pending_crash(&dir).as_deref(),
             Some(r#"{"kind":"new_panic"}"#)
         );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -214,7 +206,29 @@ mod tests {
             "timed out late: {elapsed:?}"
         );
         assert_eq!(read_pending_crash(&dir).as_deref(), Some(REPORT));
-        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The timeout path must leave the file byte-identical, even when the peer answers late
+    /// and the response lands after the client has already given up.
+    #[test]
+    fn late_upload_response_never_clears_the_pending_report() {
+        let dir = pending_dir();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/crashes", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_millis(1500));
+            // A 201 that lands after the client timeout must not clear anything.
+            let _ = write!(
+                stream,
+                "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+        });
+
+        upload_to(&dir, &url, Duration::from_millis(250));
+        server.join().unwrap();
+
+        assert_eq!(read_pending_crash(&dir).as_deref(), Some(REPORT));
     }
 
     #[test]
@@ -223,6 +237,5 @@ mod tests {
         clear_pending_crash(&dir);
         upload_pending_crash_blocking(&dir);
         assert_eq!(read_pending_crash(&dir), None);
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

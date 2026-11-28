@@ -6,6 +6,8 @@
 mod audio_service;
 mod crash_upload;
 mod sync;
+#[cfg(test)]
+mod test_support;
 mod update_source;
 
 use audio_service::spawn_offline_audio_worker;

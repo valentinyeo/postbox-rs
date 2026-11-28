@@ -15,61 +15,65 @@ pub const PENDING_CRASH_FILE: &str = "pending-crash.json";
 // An upload of an older report must not remove a panic written while HTTP was in flight.
 static PENDING_CRASH_LOCK: Mutex<()> = Mutex::new(());
 
-/// Locks a pending-crash mutex, recovering from poisoning instead of failing.
-///
-/// The lock only guards a read and a remove. Neither can leave a half-written report
-/// behind, so a poisoned lock carries no broken state. Treating poisoning as fatal would
-/// make every later read return `None` for the rest of the process, which loses the crash
-/// report the user needs to send.
-fn lock_tolerating_poison(mutex: &'static Mutex<()>) -> std::sync::MutexGuard<'static, ()> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+thread_local! {
+    /// Whether this thread already owns [`PENDING_CRASH_LOCK`] through an outer frame.
+    ///
+    /// The panic hook runs on the thread that was panicking, which may be the very thread
+    /// inside a critical section. Locking again there deadlocks the process it is meant to
+    /// report on, so the hook path reads this flag instead of blocking.
+    static HOLDS_PENDING_CRASH_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn pending_crash_lock() -> std::sync::MutexGuard<'static, ()> {
-    lock_tolerating_poison(&PENDING_CRASH_LOCK)
+/// Releases the pending-crash mutex and the re-entrancy flag together.
+struct PendingCrashGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
 }
 
-/// The lock for the panic hook, which must never wait forever.
-///
-/// The hook can run on the very thread that already holds the lock, because a panic inside
-/// the critical section unwinds through it. A plain `lock()` there deadlocks the process
-/// instead of writing the crash report. So the hook waits a short bounded time and then
-/// writes anyway: the content check in [`clear_pending_crash_if_matches`] is what actually
-/// stops an old upload from deleting a newer panic, so a missed lock only risks one
-/// interleaved write in a process that is already dying.
-fn hook_crash_lock() -> Option<std::sync::MutexGuard<'static, ()>> {
-    hook_crash_lock_of(&PENDING_CRASH_LOCK)
-}
-
-fn hook_crash_lock_of(mutex: &'static Mutex<()>) -> Option<std::sync::MutexGuard<'static, ()>> {
-    for _ in 0..25 {
-        match mutex.try_lock() {
-            Ok(guard) => return Some(guard),
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
-                return Some(poisoned.into_inner());
-            }
-            Err(std::sync::TryLockError::WouldBlock) => {
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
-        }
+impl Drop for PendingCrashGuard {
+    fn drop(&mut self) {
+        // Runs before the mutex guard field drops, so this thread never reports holding a
+        // lock it has already released.
+        HOLDS_PENDING_CRASH_LOCK.with(|held| held.set(false));
     }
-    None
+}
+
+fn holds_pending_crash_lock() -> bool {
+    HOLDS_PENDING_CRASH_LOCK.with(|held| held.get())
+}
+
+/// Takes exclusive ownership of the pending-crash file, or reports that this thread has it.
+///
+/// Returns `None` only when the calling thread already holds the lock through an outer
+/// frame, which means the critical section it is about to enter is already exclusive. Every
+/// caller either holds the mutex itself or runs inside one that does, so no write to
+/// `pending-crash.json` can interleave with another thread's read-compare-remove.
+///
+/// Poisoning is recovered, not fatal: the lock guards whole-file reads, writes and removes,
+/// so a panic inside it cannot leave a half-written report. Failing on poison would lose the
+/// crash report the user needs to send for the rest of the process.
+fn lock_pending_crash() -> Option<PendingCrashGuard> {
+    if holds_pending_crash_lock() {
+        return None;
+    }
+    let lock = PENDING_CRASH_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    HOLDS_PENDING_CRASH_LOCK.with(|held| held.set(true));
+    Some(PendingCrashGuard { _lock: lock })
 }
 
 pub fn read_pending_crash(data_dir: &Path) -> Option<String> {
-    let _guard = pending_crash_lock();
+    let _guard = lock_pending_crash();
     std::fs::read_to_string(data_dir.join(PENDING_CRASH_FILE)).ok()
 }
 
 pub fn clear_pending_crash(data_dir: &Path) {
-    let _guard = pending_crash_lock();
+    let _guard = lock_pending_crash();
     let _ = std::fs::remove_file(data_dir.join(PENDING_CRASH_FILE));
 }
 
 pub fn clear_pending_crash_if_matches(data_dir: &Path, uploaded: &str) {
-    let _guard = pending_crash_lock();
+    let _guard = lock_pending_crash();
     let path = data_dir.join(PENDING_CRASH_FILE);
     if std::fs::read_to_string(&path).ok().as_deref() == Some(uploaded) {
         let _ = std::fs::remove_file(path);
@@ -91,7 +95,8 @@ fn write_pending_crash(data_dir: &Path, record: &ExitRecord, backtrace: &str) {
         "backtrace": &backtrace[..end],
         "timestamp_ms": record.timestamp_unix_ms,
     });
-    let _guard = hook_crash_lock();
+    // Always exclusive: either this acquires the mutex, or this thread already holds it.
+    let _guard = lock_pending_crash();
     let _ = std::fs::create_dir_all(data_dir);
     let _ = std::fs::write(data_dir.join(PENDING_CRASH_FILE), report.to_string());
 }
@@ -210,6 +215,23 @@ mod tests {
         dir
     }
 
+    /// Serialises tests that swap the process-wide panic hook, so one test's silent hook
+    /// never swallows another test's panic.
+    static PANIC_HOOK_TEST_SERIAL: Mutex<()> = Mutex::new(());
+
+    /// Runs `body` with the panic output silenced, then puts the previous hook back.
+    fn with_silent_panic_hook<T>(body: impl FnOnce() -> T) -> T {
+        let serial = PANIC_HOOK_TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let out = body();
+        std::panic::set_hook(previous);
+        drop(serial);
+        out
+    }
+
     #[test]
     fn pending_report_round_trips_sanitized_payload_and_clears() {
         let dir = temp_dir("pending").join("nested");
@@ -263,42 +285,142 @@ mod tests {
     }
 
     #[test]
-    fn the_pending_crash_lock_is_never_left_poisoned_by_a_failed_write() {
-        let dir = temp_dir("lock-policy");
+    fn a_panic_inside_the_critical_section_is_recovered_by_every_later_call() {
+        let dir = temp_dir("poison");
         let record = ExitRecord::panic("0.1.0", 1, 2, None, None);
         write_pending_crash(&dir, &record, "a trace");
+        let seeded = read_pending_crash(&dir).expect("a report to start from");
 
-        // The shared lock must be usable again and the report readable. Poisoning it for
-        // real would need a panic while holding it, and that panic would run whatever
-        // global panic hook another test in this binary has installed, so this checks the
-        // normal path plus the recovery call the poisoned path takes.
-        assert!(!PENDING_CRASH_LOCK.is_poisoned());
-        let text = read_pending_crash(&dir).expect("the pending report is readable");
-        assert_eq!(
-            text,
-            std::fs::read_to_string(dir.join(PENDING_CRASH_FILE)).unwrap()
-        );
+        // Another thread panics while holding the lock, which is what a render panic inside
+        // a cleanup does in production. The silent hook keeps the panic out of the output.
+        with_silent_panic_hook(|| {
+            std::thread::spawn(|| {
+                std::panic::catch_unwind(|| {
+                    let _guard = lock_pending_crash();
+                    panic!("panic inside the pending-crash critical section");
+                })
+            })
+            .join()
+            .unwrap()
+            .expect_err("the panic was caught, not swallowed");
+        });
+        assert!(PENDING_CRASH_LOCK.is_poisoned(), "the lock is poisoned now");
+
+        // Every entry point still works: poison is recovered, never fatal.
+        assert_eq!(read_pending_crash(&dir).as_deref(), Some(seeded.as_str()));
+        let fresh = ExitRecord::panic("0.1.0", 3, 4, Some("after the poison"), None);
+        write_pending_crash(&dir, &fresh, "a newer trace");
+        let text = read_pending_crash(&dir).expect("a write after the poison is readable");
+        assert!(text.contains("after the poison"), "{text}");
         clear_pending_crash_if_matches(&dir, &text);
-        assert!(!PENDING_CRASH_LOCK.is_poisoned());
         assert_eq!(read_pending_crash(&dir), None);
+        clear_pending_crash(&dir);
+        assert!(!holds_pending_crash_lock(), "the flag is clear again");
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn the_hook_never_waits_forever_on_a_lock_it_already_holds() {
-        // The panic hook can run on the thread holding the lock. That case must fall
-        // through to writing instead of deadlocking the process it is reporting on.
-        let mutex: &'static Mutex<()> = Box::leak(Box::new(Mutex::new(())));
-        let held = mutex
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let started = Instant::now();
+    fn the_panic_hook_writes_while_its_own_thread_holds_the_lock() {
+        let dir = temp_dir("hook-reentrant");
+        let record = ExitRecord::panic("0.1.0", 7, 8, Some("panic in the critical section"), None);
+        let outer = lock_pending_crash();
         assert!(
-            hook_crash_lock_of(mutex).is_none(),
-            "a held lock must time out, not block"
+            outer.is_some(),
+            "the first acquire on a thread owns the lock"
         );
-        assert!(started.elapsed() < std::time::Duration::from_secs(2));
-        drop(held);
+        assert!(holds_pending_crash_lock());
+
+        // A panic unwinding through the critical section runs the hook on this thread. It
+        // must write the report instead of waiting on a mutex it already owns.
+        let started = Instant::now();
+        write_pending_crash(&dir, &record, "trace from inside the lock");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "the re-entrant write must not block, took {:?}",
+            started.elapsed()
+        );
+
+        let text = read_pending_crash(&dir).expect("the hook wrote without the mutex");
+        let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(report["uptime_ms"], 7);
+        assert_eq!(report["message"], "panic in the critical section");
+
+        drop(outer);
+        assert!(
+            !holds_pending_crash_lock(),
+            "the guard clears the flag on drop"
+        );
+        assert!(
+            lock_pending_crash().is_some(),
+            "a released lock is acquirable again"
+        );
+        clear_pending_crash(&dir);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_crash_write_waits_for_an_upload_that_is_between_comparing_and_removing() {
+        let dir = temp_dir("exclusion");
+        let old = "{\"kind\":\"panic\",\"version\":\"0.0.9\",\"timestamp_ms\":1}";
+        std::fs::write(dir.join(PENDING_CRASH_FILE), old).unwrap();
+
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (removed_tx, removed_rx) = std::sync::mpsc::channel();
+        let (written_tx, written_rx) = std::sync::mpsc::channel();
+
+        // An upload that matched the old report and is paused before removing it, for
+        // longer than the retry window the previous implementation waited.
+        let cleanup_dir = dir.clone();
+        let cleanup = std::thread::spawn(move || {
+            let guard = lock_pending_crash();
+            assert!(guard.is_some());
+            let path = cleanup_dir.join(PENDING_CRASH_FILE);
+            assert_eq!(
+                std::fs::read_to_string(&path).ok().as_deref(),
+                Some(old),
+                "the upload compared the old report"
+            );
+            held_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let _ = std::fs::remove_file(&path);
+            removed_tx.send(Instant::now()).unwrap();
+        });
+        held_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the upload holds the lock");
+
+        let record = ExitRecord::panic("0.1.0", 99, 123, Some("panic during the upload"), None);
+        let write_dir = dir.clone();
+        let writer = std::thread::spawn(move || {
+            let started = Instant::now();
+            write_pending_crash(&write_dir, &record, "new trace");
+            written_tx.send((started, Instant::now())).unwrap();
+        });
+
+        let removed_at = removed_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the upload finished removing");
+        let (started, finished) = written_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the crash write finished");
+        cleanup.join().unwrap();
+        writer.join().unwrap();
+
+        assert!(
+            finished >= removed_at,
+            "the crash write must not land before the old upload removes"
+        );
+        assert!(
+            finished.duration_since(started) >= std::time::Duration::from_millis(100),
+            "the crash write must wait for the upload, waited only {:?}",
+            finished.duration_since(started)
+        );
+
+        let text = read_pending_crash(&dir).expect("the new report survives the old upload");
+        assert!(text.contains("panic during the upload"), "{text}");
+        assert_ne!(text, old);
+        clear_pending_crash(&dir);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -423,15 +545,13 @@ mod tests {
         let store = ExitRecordStore::new(&dir);
         let started = Instant::now();
         // Capture the panic without polluting the test output.
-        let previous = std::panic::take_hook();
-        std::panic::set_hook(Box::new(|_| {}));
-        install_panic_hook(store.clone(), "0.1.0", started);
-        let caught = std::panic::catch_unwind(|| {
-            panic!("simulated render panic");
+        with_silent_panic_hook(|| {
+            install_panic_hook(store.clone(), "0.1.0", started);
+            let caught = std::panic::catch_unwind(|| {
+                panic!("simulated render panic");
+            });
+            assert!(caught.is_err());
         });
-        std::panic::set_hook(previous);
-        assert!(caught.is_err());
-
         let record = store.last().unwrap().expect("a crash record was written");
         assert_eq!(record.kind, ExitKind::Panic);
         assert_eq!(record.version, "0.1.0");

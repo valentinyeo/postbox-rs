@@ -2202,10 +2202,14 @@ impl PostboxShell {
         let label_px = scaled_px(TYPE_LABEL_PX, scale);
         // A Slack thread panel stays flat and never borrows the WhatsApp bubble, whatever the
         // main timeline's fold toggle says.
-        let slack_style = uses_flat_slack_rows(id_prefix, self.vm.chat_replies_fold(), match item {
-            TimelineItem::MessageRow { message, .. } => message.chat.provider,
-            TimelineItem::DateDivider { .. } => Provider::Slack,
-        });
+        let slack_style = uses_flat_slack_rows(
+            id_prefix,
+            self.vm.chat_replies_fold(),
+            match item {
+                TimelineItem::MessageRow { message, .. } => message.chat.provider,
+                TimelineItem::DateDivider { .. } => Provider::Slack,
+            },
+        );
         // A thread row is a narrow column: its media, cards and quote strips must stay inside it.
         let narrow = id_prefix == "thread";
 
@@ -2381,7 +2385,10 @@ impl PostboxShell {
                     .flex()
                     .items_center()
                     .when(slack_style, |el| {
-                        el.h(px(SLACK_HEADER_LINE_PX)).w_full().min_w_0().justify_between()
+                        el.h(px(SLACK_HEADER_LINE_PX))
+                            .w_full()
+                            .min_w_0()
+                            .justify_between()
                     })
                     .when(!slack_style, |el| el.justify_end())
                     .gap_2()
@@ -3392,7 +3399,8 @@ impl PostboxShell {
                             this.vm.set_thread_broadcast(*checked);
                             this.sync_after_vm_change(window, cx);
                         })),
-                )                .into_any_element()
+                )
+                .into_any_element()
         });
 
         let thread_key_ctx = if self
@@ -5071,7 +5079,10 @@ mod message_group_tests {
     fn a_long_link_label_gains_break_opportunities_without_changing_its_text() {
         let url = "https://example.com/very/long/path/with/many/segments/and/a/file";
         let wrapped = wrappable_link_label(url);
-        assert!(wrapped.contains('\u{200B}'), "no break opportunity was added");
+        assert!(
+            wrapped.contains('\u{200B}'),
+            "no break opportunity was added"
+        );
         assert_eq!(
             wrapped.replace('\u{200B}', ""),
             url,
@@ -9642,14 +9653,7 @@ mod desktop_tests {
         ctx.store.upsert_chat(&channel, 300).unwrap();
         let long_url = "https://example.com/very/long/path/with/many/segments/and/a/trailing/file-name-that-keeps/going/for/a/while";
         for (id, sender, name, ts, body, reply_to) in [
-            (
-                "1700.1",
-                "U1",
-                "Zulal",
-                "1700000000.123456",
-                long_url,
-                None,
-            ),
+            ("1700.1", "U1", "Zulal", "1700000000.123456", long_url, None),
             (
                 "1700.2",
                 "U2",

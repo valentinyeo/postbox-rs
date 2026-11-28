@@ -694,15 +694,30 @@ mod tests {
         assert_eq!(format_time_hm("1700000000"), "22:13");
         assert_eq!(message_day("1700000000.123456"), "2023-11-14");
         // Two replies in the same second share a day and therefore a group.
-        assert_eq!(message_day("1700000000.111111"), message_day("1700000000.222222"));
+        assert_eq!(
+            message_day("1700000000.111111"),
+            message_day("1700000000.222222")
+        );
         // A plain short id is not a clock reading.
         assert_eq!(format_time_hm("1700"), "1700");
     }
 
     #[test]
     fn a_raw_slack_epoch_never_reaches_a_date_divider() {
-        let root = msg("1700000000.123456", "u1", false, "1700000000.123456", "Root");
-        let reply = msg("1700000060.123456", "u2", false, "1700000060.123456", "Reply");
+        let root = msg(
+            "1700000000.123456",
+            "u1",
+            false,
+            "1700000000.123456",
+            "Root",
+        );
+        let reply = msg(
+            "1700000060.123456",
+            "u2",
+            false,
+            "1700000060.123456",
+            "Reply",
+        );
         let items = build_timeline_items_with_options(
             &[root, reply],
             None,

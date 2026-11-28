@@ -594,11 +594,7 @@ impl PostboxShell {
                         // A thread column is narrower than a preview, so the frame shrinks to the
                         // room the row has and keeps its aspect ratio.
                         let w = crate::desktop::media_width_cap(id_prefix, natural_w);
-                        let shrink = if natural_w > 0.0 {
-                            w / natural_w
-                        } else {
-                            1.0
-                        };
+                        let shrink = if natural_w > 0.0 { w / natural_w } else { 1.0 };
                         let h = (natural_h * shrink).round();
                         div()
                             .relative()

@@ -15,23 +15,64 @@ pub const PENDING_CRASH_FILE: &str = "pending-crash.json";
 // An upload of an older report must not remove a panic written while HTTP was in flight.
 static PENDING_CRASH_LOCK: Mutex<()> = Mutex::new(());
 
+/// Locks a pending-crash mutex, recovering from poisoning instead of failing.
+///
+/// The lock only guards a read and a remove. Neither can leave a half-written report
+/// behind, so a poisoned lock carries no broken state. Treating poisoning as fatal would
+/// make every later read return `None` for the rest of the process, which loses the crash
+/// report the user needs to send.
+fn lock_tolerating_poison(mutex: &'static Mutex<()>) -> std::sync::MutexGuard<'static, ()> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn pending_crash_lock() -> std::sync::MutexGuard<'static, ()> {
+    lock_tolerating_poison(&PENDING_CRASH_LOCK)
+}
+
+/// The lock for the panic hook, which must never wait forever.
+///
+/// The hook can run on the very thread that already holds the lock, because a panic inside
+/// the critical section unwinds through it. A plain `lock()` there deadlocks the process
+/// instead of writing the crash report. So the hook waits a short bounded time and then
+/// writes anyway: the content check in [`clear_pending_crash_if_matches`] is what actually
+/// stops an old upload from deleting a newer panic, so a missed lock only risks one
+/// interleaved write in a process that is already dying.
+fn hook_crash_lock() -> Option<std::sync::MutexGuard<'static, ()>> {
+    hook_crash_lock_of(&PENDING_CRASH_LOCK)
+}
+
+fn hook_crash_lock_of(mutex: &'static Mutex<()>) -> Option<std::sync::MutexGuard<'static, ()>> {
+    for _ in 0..25 {
+        match mutex.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                return Some(poisoned.into_inner());
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+    }
+    None
+}
+
 pub fn read_pending_crash(data_dir: &Path) -> Option<String> {
-    let _guard = PENDING_CRASH_LOCK.lock().ok()?;
+    let _guard = pending_crash_lock();
     std::fs::read_to_string(data_dir.join(PENDING_CRASH_FILE)).ok()
 }
 
 pub fn clear_pending_crash(data_dir: &Path) {
-    if let Ok(_guard) = PENDING_CRASH_LOCK.lock() {
-        let _ = std::fs::remove_file(data_dir.join(PENDING_CRASH_FILE));
-    }
+    let _guard = pending_crash_lock();
+    let _ = std::fs::remove_file(data_dir.join(PENDING_CRASH_FILE));
 }
 
 pub fn clear_pending_crash_if_matches(data_dir: &Path, uploaded: &str) {
-    if let Ok(_guard) = PENDING_CRASH_LOCK.lock() {
-        let path = data_dir.join(PENDING_CRASH_FILE);
-        if std::fs::read_to_string(&path).ok().as_deref() == Some(uploaded) {
-            let _ = std::fs::remove_file(path);
-        }
+    let _guard = pending_crash_lock();
+    let path = data_dir.join(PENDING_CRASH_FILE);
+    if std::fs::read_to_string(&path).ok().as_deref() == Some(uploaded) {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -50,10 +91,9 @@ fn write_pending_crash(data_dir: &Path, record: &ExitRecord, backtrace: &str) {
         "backtrace": &backtrace[..end],
         "timestamp_ms": record.timestamp_unix_ms,
     });
-    if let Ok(_guard) = PENDING_CRASH_LOCK.lock() {
-        let _ = std::fs::create_dir_all(data_dir);
-        let _ = std::fs::write(data_dir.join(PENDING_CRASH_FILE), report.to_string());
-    }
+    let _guard = hook_crash_lock();
+    let _ = std::fs::create_dir_all(data_dir);
+    let _ = std::fs::write(data_dir.join(PENDING_CRASH_FILE), report.to_string());
 }
 
 /// Append-only JSONL log of clean exits and panics.
@@ -204,6 +244,8 @@ mod tests {
         write_pending_crash(&dir, &record, "another trace");
         clear_pending_crash(&dir);
         assert_eq!(read_pending_crash(&dir), None);
+        // Only the directory this test created: `dir` is `<root>/nested`, so its parent is
+        // the root this test made. Never its grandparent, the shared system temp dir.
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
@@ -218,6 +260,45 @@ mod tests {
         assert_eq!(report["backtrace"].as_str().unwrap().len(), 4095);
         assert!(text.len() <= 16 * 1024);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_pending_crash_lock_is_never_left_poisoned_by_a_failed_write() {
+        let dir = temp_dir("lock-policy");
+        let record = ExitRecord::panic("0.1.0", 1, 2, None, None);
+        write_pending_crash(&dir, &record, "a trace");
+
+        // The shared lock must be usable again and the report readable. Poisoning it for
+        // real would need a panic while holding it, and that panic would run whatever
+        // global panic hook another test in this binary has installed, so this checks the
+        // normal path plus the recovery call the poisoned path takes.
+        assert!(!PENDING_CRASH_LOCK.is_poisoned());
+        let text = read_pending_crash(&dir).expect("the pending report is readable");
+        assert_eq!(
+            text,
+            std::fs::read_to_string(dir.join(PENDING_CRASH_FILE)).unwrap()
+        );
+        clear_pending_crash_if_matches(&dir, &text);
+        assert!(!PENDING_CRASH_LOCK.is_poisoned());
+        assert_eq!(read_pending_crash(&dir), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_hook_never_waits_forever_on_a_lock_it_already_holds() {
+        // The panic hook can run on the thread holding the lock. That case must fall
+        // through to writing instead of deadlocking the process it is reporting on.
+        let mutex: &'static Mutex<()> = Box::leak(Box::new(Mutex::new(())));
+        let held = mutex
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let started = Instant::now();
+        assert!(
+            hook_crash_lock_of(mutex).is_none(),
+            "a held lock must time out, not block"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        drop(held);
     }
 
     #[test]

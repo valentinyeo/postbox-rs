@@ -419,14 +419,26 @@ impl ViewTab {
         marked_count: usize,
         notice: Option<&str>,
     ) -> String {
-        let base_label = match view {
+        Self::window_title_with_chat(view, None, version, marked_count, notice)
+    }
+
+    /// Window title with the active chat first, so the taskbar names what is on screen.
+    pub fn window_title_with_chat(
+        view: Option<&ViewTab>,
+        chat_title: Option<&str>,
+        version: &str,
+        marked_count: usize,
+        notice: Option<&str>,
+    ) -> String {
+        let chat_label = chat_title.map(str::trim).filter(|title| !title.is_empty());
+        let base_label = chat_label.or(match view {
             Some(Self::CombinedInbox) => Some("Combined inbox"),
             Some(Self::Account { label, .. }) => {
                 let trimmed = label.trim();
                 (!trimmed.is_empty()).then_some(trimmed)
             }
             None => None,
-        };
+        });
         let Some(base) = base_label else {
             return format!("Postbox v{version}");
         };
@@ -486,6 +498,42 @@ mod tests {
             label: "Acme Slack".into(),
         };
         assert_eq!(slack.window_title("0.1.0"), "Acme Slack - Postbox v0.1.0");
+    }
+
+    #[test]
+    fn window_title_names_the_active_chat_before_the_view() {
+        assert_eq!(
+            ViewTab::window_title_with_chat(
+                Some(&ViewTab::CombinedInbox),
+                Some("team-hearts"),
+                "0.1.0",
+                0,
+                None,
+            ),
+            "team-hearts - Postbox v0.1.0"
+        );
+        // A blank chat title falls back to the combined inbox label.
+        assert_eq!(
+            ViewTab::window_title_with_chat(
+                Some(&ViewTab::CombinedInbox),
+                Some("   "),
+                "0.1.0",
+                0,
+                None,
+            ),
+            "Combined inbox - Postbox v0.1.0"
+        );
+        // Markers and notices still follow the active chat.
+        assert_eq!(
+            ViewTab::window_title_with_chat(
+                Some(&ViewTab::CombinedInbox),
+                Some("BOSNA Imbi\u{00DF} - Stube"),
+                "0.1.0",
+                2,
+                Some("Copied transcript"),
+            ),
+            "BOSNA Imbi\u{00DF} - Stube \u{00B7} 2 messages marked \u{00B7} Copied transcript - Postbox v0.1.0"
+        );
     }
 
     #[test]

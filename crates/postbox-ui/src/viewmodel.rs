@@ -860,6 +860,16 @@ impl PostboxViewModel {
         self.selected_chat_idx.and_then(|idx| self.chats.get(idx))
     }
 
+    /// Label of the account that owns the active chat, for the main header tag.
+    pub fn selected_chat_account_label(&self) -> Option<&str> {
+        let account_id = self.selected_chat()?.key.account.as_str();
+        self.accounts
+            .iter()
+            .find(|account| account.account_id == account_id)
+            .map(|account| account.label.as_str())
+            .filter(|label| !label.trim().is_empty())
+    }
+
     pub fn messages(&self) -> &[Message] {
         &self.messages
     }
@@ -1098,8 +1108,10 @@ impl PostboxViewModel {
     pub fn window_title(&self) -> String {
         let hub_notice = self.hub_status.title_notice();
         let notice = self.title_notice.as_deref().or(hub_notice.as_deref());
-        ViewTab::window_title_with_status(
+        let chat_title = self.selected_chat().map(|c| c.title.as_str());
+        ViewTab::window_title_with_chat(
             self.active_view.as_ref(),
+            chat_title,
             &self.version,
             self.marked_messages.len(),
             notice,
@@ -4176,29 +4188,30 @@ mod tests {
             PostboxViewModel::new_uninitialized(store, Keymap::postbox_defaults(), "0.1.0");
         assert_eq!(vm_uninit.window_title(), "Postbox v0.1.0");
 
+        // The first chat is selected on load, so the title names it before the view.
         let mut vm = PostboxViewModel::new(seeded_store(), Keymap::postbox_defaults(), "0.1.0");
-        assert_eq!(vm.window_title(), "Combined inbox - Postbox v0.1.0");
+        assert_eq!(vm.window_title(), "Alice Light - Postbox v0.1.0");
 
         vm.toggle_mark_message("m1");
         assert_eq!(
             vm.window_title(),
-            "Combined inbox \u{00B7} 1 messages marked - Postbox v0.1.0"
+            "Alice Light \u{00B7} 1 messages marked - Postbox v0.1.0"
         );
         vm.set_title_notice(Some("Copied transcript".into()));
         assert_eq!(
             vm.window_title(),
-            "Combined inbox \u{00B7} 1 messages marked \u{00B7} Copied transcript - Postbox v0.1.0"
+            "Alice Light \u{00B7} 1 messages marked \u{00B7} Copied transcript - Postbox v0.1.0"
         );
 
         assert!(vm.switch_to_account_slot(3));
         assert_eq!(
             vm.window_title(),
-            "Acme Slack \u{00B7} Copied transcript - Postbox v0.1.0"
+            "Engineering \u{00B7} Copied transcript - Postbox v0.1.0"
         );
         vm.toggle_mark_message("slack-m1");
         assert_eq!(
             vm.window_title(),
-            "Acme Slack \u{00B7} 1 messages marked \u{00B7} Copied transcript - Postbox v0.1.0"
+            "Engineering \u{00B7} 1 messages marked \u{00B7} Copied transcript - Postbox v0.1.0"
         );
     }
 

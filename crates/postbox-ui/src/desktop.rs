@@ -44,6 +44,111 @@ pub const RADIUS_MODAL_PX: f32 = 18.0;
 pub const RADIUS_ROW_PX: f32 = 12.0;
 pub const RADIUS_CHIP_PX: f32 = 9999.0;
 
+/// One header height for the sidebar, the chat column and the thread panel.
+pub const HEADER_HEIGHT_PX: f32 = 48.0;
+/// Circular rail button that carries one account.
+pub const RAIL_ITEM_PX: f32 = 34.0;
+/// Left active indicator on the rail item, in the gutter the rail padding leaves free.
+pub const RAIL_INDICATOR_WIDTH_PX: f32 = 3.0;
+/// Circular sidebar avatar, plus the corner provider badge that overlaps it.
+pub const SIDEBAR_AVATAR_PX: f32 = 30.0;
+pub const SIDEBAR_PROVIDER_BADGE_PX: f32 = 12.0;
+/// Circular header icon button (jump to latest, search, thread, close).
+pub const HEADER_ICON_BUTTON_PX: f32 = 28.0;
+
+/// Two-letter provider tag for a rail tab, matching the wireframe rail glyphs.
+pub fn rail_provider_badge(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Whatsapp => "WA",
+        Provider::Slack => "SL",
+        Provider::Telegram => "TG",
+        Provider::Signal => "SG",
+    }
+}
+
+/// One-glyph provider badge on the sidebar avatar corner.
+pub fn sidebar_provider_glyph(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Whatsapp => "W",
+        Provider::Slack => "S",
+        Provider::Telegram => "TG",
+        Provider::Signal => "SG",
+    }
+}
+
+/// Brand colour behind the sidebar provider badge, so the glyph reads at 12px.
+pub fn sidebar_provider_color(provider: Provider) -> u32 {
+    match provider {
+        Provider::Whatsapp => 0x16A34A,
+        Provider::Slack => 0x4A154B,
+        Provider::Telegram => 0x2AABEE,
+        Provider::Signal => 0x3A76F0,
+    }
+}
+
+/// Provider name for the header workspace tag (`Slack \u{00B7} Acme`).
+pub fn provider_display_name(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Whatsapp => "WhatsApp",
+        Provider::Slack => "Slack",
+        Provider::Telegram => "Telegram",
+        Provider::Signal => "Signal",
+    }
+}
+
+/// Slack group chats are channels: `#name` title and a hash avatar, not an initial.
+pub fn is_slack_channel(chat: &postbox_core::Chat) -> bool {
+    chat.key.provider == Provider::Slack && chat.is_group
+}
+
+/// Header title for the open chat, with the `#` channel prefix the wireframe shows.
+pub fn header_chat_title(chat: &postbox_core::Chat) -> String {
+    if is_slack_channel(chat) {
+        if chat.title.trim_start().starts_with('#') {
+            chat.title.clone()
+        } else {
+            format!("#{}", chat.title)
+        }
+    } else {
+        chat.title.clone()
+    }
+}
+
+/// Pill tag naming the provider and, when there is one, the account workspace.
+pub fn header_workspace_tag(provider: Provider, account_label: Option<&str>) -> String {
+    let name = provider_display_name(provider);
+    match account_label
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+    {
+        Some(label) => format!("{name} \u{00B7} {label}"),
+        None => name.to_owned(),
+    }
+}
+
+/// Sub-label per rail tab: `None` when the provider appears once, else a distinct short tag.
+/// Duplicate `WA` circles are told apart by the account label's first character.
+pub fn rail_sublabels(accounts: &[postbox_core::Account]) -> Vec<Option<String>> {
+    let mut labels = Vec::with_capacity(accounts.len());
+    for (idx, account) in accounts.iter().enumerate() {
+        let same_provider = accounts
+            .iter()
+            .filter(|other| other.provider == account.provider)
+            .count();
+        if same_provider < 2 {
+            labels.push(None);
+            continue;
+        }
+        let from_label = account
+            .label
+            .chars()
+            .find(|c| c.is_alphanumeric())
+            .map(|c| c.to_uppercase().to_string());
+        labels.push(Some(from_label.unwrap_or_else(|| (idx + 1).to_string())));
+    }
+    labels
+}
+
 pub(crate) fn is_slack_display_style(id_prefix: &str, chat_replies_fold: bool) -> bool {
     id_prefix == "msg" && chat_replies_fold
 }
@@ -391,13 +496,22 @@ pub fn apply_postbox_theme(cx: &mut App, choice: ThemeChoice, scale: FontScale) 
     });
 }
 
-fn provider_badge(provider: Provider) -> &'static str {
-    match provider {
-        Provider::Whatsapp => "WA",
-        Provider::Slack => "SL",
-        Provider::Telegram => "TG",
-        Provider::Signal => "SG",
-    }
+/// Everything one rail circle needs, so the render helper keeps a short signature.
+struct RailItemSpec {
+    id: SharedString,
+    label: String,
+    sublabel: Option<String>,
+    is_active: bool,
+    icon: Option<AnyElement>,
+    key: String,
+}
+
+/// One circular header icon button: a lucide icon or a text glyph.
+struct HeaderButtonSpec {
+    id: SharedString,
+    label: String,
+    glyph: Option<&'static str>,
+    icon: Option<gpui_kit::component::IconName>,
 }
 
 fn slot_kbd_badge(slot: u8) -> Kbd {
@@ -1333,12 +1447,229 @@ impl PostboxShell {
         }
     }
 
+    /// 48px sidebar header holding the pill search field, straight from the wireframe.
+    fn render_sidebar_header(&self, p: &ShadcnPalette, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("chat-sidebar-header")
+            .test_support()
+            .h(px(HEADER_HEIGHT_PX))
+            .flex_shrink_0()
+            .px_3()
+            .border_b_1()
+            .border_color(rgb(p.border))
+            .flex()
+            .items_center()
+            .child(
+                div()
+                    .id("sidebar-search-btn")
+                    .test_support()
+                    .aria_label("Search chats")
+                    .w_full()
+                    .h(px(32.0))
+                    .px_3()
+                    .rounded_full()
+                    .bg(rgb(p.secondary))
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(p.muted)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_palette_mode(PaletteMode::SearchChats, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .text_color(rgb(p.muted_foreground))
+                                    .child(gpui_kit::component::Icon::new(
+                                        gpui_kit::component::IconName::Search,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(TYPE_TIME_PX))
+                                    .text_color(rgb(p.muted_foreground))
+                                    .child("Search chats"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px_1p5()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(rgb(p.border))
+                            .text_size(px(10.0))
+                            .text_color(rgb(p.muted_foreground))
+                            .child("Ctrl K"),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Circular 28px header icon button. `glyph` covers the few icons the asset set lacks.
+    fn render_header_icon_button(
+        &self,
+        p: &ShadcnPalette,
+        spec: HeaderButtonSpec,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        let HeaderButtonSpec {
+            id,
+            label,
+            glyph,
+            icon,
+        } = spec;
+        let mut button = div()
+            .id(id)
+            .test_support()
+            .aria_label(label)
+            .w(px(HEADER_ICON_BUTTON_PX))
+            .h(px(HEADER_ICON_BUTTON_PX))
+            .flex_shrink_0()
+            .rounded_full()
+            .bg(rgb(p.secondary))
+            .border_1()
+            .border_color(rgb(p.border))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(TYPE_TIME_PX))
+            .text_color(rgb(p.foreground))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(p.muted)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                on_click(this, window, cx);
+            }));
+        if let Some(icon) = icon {
+            button = button.child(
+                div()
+                    .text_size(px(14.0))
+                    .child(gpui_kit::component::Icon::new(icon)),
+            );
+        }
+        if let Some(glyph) = glyph {
+            button = button.child(glyph);
+        }
+        button.into_any_element()
+    }
+
+    /// One circular rail item: dark container, left active pill bar, optional corner sub-label.
+    fn render_rail_item(
+        &self,
+        p: &ShadcnPalette,
+        spec: RailItemSpec,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let RailItemSpec {
+            id,
+            label,
+            sublabel,
+            is_active,
+            icon,
+            key,
+        } = spec;
+        let mut circle = div()
+            .w(px(RAIL_ITEM_PX))
+            .h(px(RAIL_ITEM_PX))
+            .rounded_full()
+            .overflow_hidden()
+            .border_1()
+            .border_color(rgb(if is_active { p.ring } else { p.border }))
+            .bg(rgb(if is_active { p.accent } else { p.secondary }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(TYPE_LABEL_PX))
+            .text_color(rgb(if is_active {
+                p.foreground
+            } else {
+                p.muted_foreground
+            }));
+        match icon {
+            Some(icon) => {
+                circle = circle.child(icon);
+            }
+            None => {
+                circle = circle.child(label);
+            }
+        }
+
+        let mut item = div()
+            .id(id)
+            .test_support()
+            .relative()
+            .w(px(RAIL_ITEM_PX))
+            .h(px(RAIL_ITEM_PX))
+            .flex_shrink_0()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if key == "all" {
+                    this.vm.switch_to_combined_inbox();
+                } else {
+                    this.vm.switch_to_view_key(&key);
+                }
+                this.sync_after_vm_change(window, cx);
+            }));
+
+        if is_active {
+            item = item.child(
+                div()
+                    .id(SharedString::from("rail-active-bar"))
+                    .test_support()
+                    .absolute()
+                    .top(px(7.0))
+                    .bottom(px(7.0))
+                    .left(px(-((VIEW_RAIL_WIDTH_PX - RAIL_ITEM_PX) / 2.0)))
+                    .w(px(RAIL_INDICATOR_WIDTH_PX))
+                    .rounded_full()
+                    .bg(rgb(p.foreground)),
+            );
+        }
+
+        item = item.child(circle);
+
+        if let Some(sublabel) = sublabel {
+            item = item.child(
+                div()
+                    .id(SharedString::from("rail-sublabel"))
+                    .test_support()
+                    .absolute()
+                    .bottom(px(-3.0))
+                    .right(px(-3.0))
+                    .min_w(px(13.0))
+                    .h(px(13.0))
+                    .px(px(3.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgb(p.sidebar))
+                    .bg(rgb(p.accent))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(8.0))
+                    .text_color(rgb(p.foreground))
+                    .child(sublabel),
+            );
+        }
+
+        item.into_any_element()
+    }
+
     fn render_view_rail(&self, p: &ShadcnPalette, cx: &mut Context<Self>) -> AnyElement {
         let active_is_inbox = matches!(
             self.vm.active_view(),
             Some(postbox_core::ViewTab::CombinedInbox)
         );
         let accounts = self.vm.accounts().to_vec();
+        let sublabels = rail_sublabels(&accounts);
         let active_view_key = self
             .vm
             .active_view()
@@ -1357,35 +1688,19 @@ impl PostboxShell {
             .flex_col()
             .items_center()
             .py_3()
-            .gap_2()
-            .child(
-                div()
-                    .id("view-tab-inbox")
-                    .test_support()
-                    .w(px(34.0))
-                    .h(px(34.0))
-                    .rounded(px(RADIUS_ROW_PX))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(TYPE_LABEL_PX))
-                    .bg(rgb(if active_is_inbox {
-                        p.primary
-                    } else {
-                        p.secondary
-                    }))
-                    .text_color(rgb(if active_is_inbox {
-                        p.primary_foreground
-                    } else {
-                        p.foreground
-                    }))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.vm.switch_to_combined_inbox();
-                        this.sync_after_vm_change(window, cx);
-                    }))
-                    .child("All"),
-            );
+            .gap_2p5()
+            .child(self.render_rail_item(
+                p,
+                RailItemSpec {
+                    id: SharedString::from("view-tab-inbox"),
+                    label: "All".to_owned(),
+                    sublabel: None,
+                    is_active: active_is_inbox,
+                    icon: None,
+                    key: "all".to_owned(),
+                },
+                cx,
+            ));
 
         for (idx, account) in accounts.into_iter().enumerate() {
             let key = account.view_key();
@@ -1404,82 +1719,33 @@ impl PostboxShell {
                 None
             };
 
-            if let Some(frame) = decoded_ws_icon {
-                rail = rail.child(
-                    div()
-                        .id(element_id)
-                        .test_support()
-                        .w(px(34.0))
-                        .h(px(34.0))
-                        .rounded(px(RADIUS_ROW_PX))
-                        .overflow_hidden()
-                        .border_1()
-                        .border_color(rgb(if is_active { p.ring } else { p.border }))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.vm.switch_to_view_key(&key);
-                            this.sync_after_vm_change(window, cx);
-                        }))
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("view-tab-icon-{}", idx + 2)))
-                                .test_support()
-                                .w(px(34.0))
-                                .h(px(34.0))
-                                .child(
-                                    img(frame)
-                                        .w(px(34.0))
-                                        .h(px(34.0))
-                                        .object_fit(ObjectFit::Cover)
-                                        .rounded(px(RADIUS_ROW_PX)),
-                                ),
-                        ),
-                );
+            let label = if account.provider == Provider::Slack {
+                postbox_media::avatar::avatar_initial(&account.label)
             } else {
-                let (bg_hex, fg_hex, label) = if account.provider == Provider::Slack {
-                    let palette_hex = postbox_media::avatar::SENDER_PALETTE_HEX
-                        [postbox_media::avatar::sender_color_index(
-                            &account.account_id,
-                            &account.label,
-                        )];
-                    let initial = postbox_media::avatar::avatar_initial(&account.label);
-                    if is_active {
-                        (p.primary, p.primary_foreground, initial)
-                    } else {
-                        (palette_hex, 0xFFFFFF, initial)
-                    }
-                } else {
-                    (
-                        if is_active { p.primary } else { p.secondary },
-                        if is_active {
-                            p.primary_foreground
-                        } else {
-                            p.foreground
-                        },
-                        provider_badge(account.provider).to_owned(),
-                    )
-                };
-                rail = rail.child(
-                    div()
-                        .id(element_id)
-                        .test_support()
-                        .w(px(34.0))
-                        .h(px(34.0))
-                        .rounded(px(RADIUS_ROW_PX))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(TYPE_LABEL_PX))
-                        .bg(rgb(bg_hex))
-                        .text_color(rgb(fg_hex))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.vm.switch_to_view_key(&key);
-                            this.sync_after_vm_change(window, cx);
-                        }))
-                        .child(label),
-                );
-            }
+                rail_provider_badge(account.provider).to_owned()
+            };
+
+            let icon = decoded_ws_icon.map(|frame| {
+                img(frame)
+                    .w(px(RAIL_ITEM_PX))
+                    .h(px(RAIL_ITEM_PX))
+                    .object_fit(ObjectFit::Cover)
+                    .rounded_full()
+                    .into_any_element()
+            });
+
+            rail = rail.child(self.render_rail_item(
+                p,
+                RailItemSpec {
+                    id: element_id,
+                    label,
+                    sublabel: sublabels.get(idx).cloned().flatten(),
+                    is_active,
+                    icon,
+                    key,
+                },
+                cx,
+            ));
         }
 
         rail.into_any_element()
@@ -1586,17 +1852,19 @@ impl PostboxShell {
         if row.chat.unread_count > 0 {
             bottom_line = bottom_line.child(
                 div()
+                    .id(SharedString::from(format!("chat-unread-{ix}")))
+                    .test_support()
                     .px_1p5()
-                    .py_0p5()
                     .rounded(px(RADIUS_CHIP_PX))
-                    .bg(rgb(p.primary))
+                    .bg(rgb(p.muted))
                     .text_size(px(TYPE_LABEL_PX))
-                    .text_color(rgb(p.primary_foreground))
+                    .text_color(rgb(p.muted_foreground))
                     .child(row.chat.unread_count.to_string()),
             );
         }
 
-        let avatar_px = (geom.height - geom.padding * 2.0).clamp(28.0, 42.0);
+        let avatar_px = SIDEBAR_AVATAR_PX.min(geom.height - geom.padding * 2.0);
+        let channel = is_slack_channel(&row.chat);
         let avatar_el = if let Some(path) = self.vm.avatar_path_for(&row.chat.key)
             && let Some(entry) = self.gpu_textures.peek(&avatar_tex_key(&row.chat.key, path))
             && let Some(frame) = entry.frame_at(0)
@@ -1620,7 +1888,11 @@ impl PostboxShell {
         } else {
             let color_hex = postbox_media::avatar::SENDER_PALETTE_HEX
                 [postbox_media::avatar::sender_color_index(&row.chat.key.id, &row.chat.title)];
-            let initial = postbox_media::avatar::avatar_initial(&row.chat.title);
+            let glyph = if channel {
+                "#".to_owned()
+            } else {
+                postbox_media::avatar::avatar_initial(&row.chat.title)
+            };
             div()
                 .id(SharedString::from(format!("chat-avatar-fallback-{ix}")))
                 .test_support()
@@ -1634,9 +1906,40 @@ impl PostboxShell {
                 .justify_center()
                 .text_size(px((avatar_px * 0.44).clamp(11.0, 16.0)))
                 .text_color(rgb(0xFFFFFF))
-                .child(initial)
+                .child(glyph)
                 .into_any_element()
         };
+
+        let badge_px = SIDEBAR_PROVIDER_BADGE_PX;
+        let avatar_el = div()
+            .id(SharedString::from(format!("chat-avatar-{ix}")))
+            .test_support()
+            .relative()
+            .w(px(avatar_px))
+            .h(px(avatar_px))
+            .flex_shrink_0()
+            .child(avatar_el)
+            .child(
+                div()
+                    .id(SharedString::from(format!("chat-provider-badge-{ix}")))
+                    .test_support()
+                    .absolute()
+                    .bottom(px(-2.0))
+                    .right(px(-2.0))
+                    .w(px(badge_px))
+                    .h(px(badge_px))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(rgb(row_bg))
+                    .bg(rgb(sidebar_provider_color(row.chat.key.provider)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(7.0))
+                    .text_color(rgb(0xFFFFFF))
+                    .child(sidebar_provider_glyph(row.chat.key.provider)),
+            )
+            .into_any_element();
 
         div()
             .w_full()
@@ -1646,8 +1949,6 @@ impl PostboxShell {
                 div()
                     .id(SharedString::from(format!("chat-row-{ix}")))
                     .test_support()
-                    .mx_1p5()
-                    .rounded(px(RADIUS_ROW_PX))
                     .h(px(geom.height))
                     .px_3()
                     .py(px(geom.padding))
@@ -1657,8 +1958,9 @@ impl PostboxShell {
                     .gap_2p5()
                     .bg(rgb(row_bg))
                     .hover(|style| style.bg(rgb(p.accent)))
-                    .border_b_1()
-                    .border_color(rgb(if row.bulk_selected { p.ring } else { p.border }))
+                    .when(row.bulk_selected, |el| {
+                        el.border_1().border_color(rgb(p.ring))
+                    })
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.vm.select_chat_index(ix);
@@ -2383,6 +2685,153 @@ impl PostboxShell {
             .into_any_element()
     }
 
+    /// 48px main header: `# channel` or circular avatar plus the workspace tag, then actions.
+    fn render_chat_header(&self, p: &ShadcnPalette, cx: &mut Context<Self>) -> AnyElement {
+        let chat = self.vm.selected_chat().cloned();
+        let title = match chat.as_ref() {
+            Some(chat) => header_chat_title(chat),
+            None => "Combined inbox".to_owned(),
+        };
+        let tag = match chat.as_ref() {
+            Some(chat) => {
+                header_workspace_tag(chat.key.provider, self.vm.selected_chat_account_label())
+            }
+            None => self
+                .vm
+                .active_view()
+                .map(postbox_core::ViewTab::label)
+                .unwrap_or("All accounts")
+                .to_owned(),
+        };
+
+        let mut title_group = div().flex().items_center().gap_2p5();
+        if let Some(chat) = chat.as_ref()
+            && !is_slack_channel(chat)
+        {
+            let color_hex = postbox_media::avatar::SENDER_PALETTE_HEX
+                [postbox_media::avatar::sender_color_index(&chat.key.id, &chat.title)];
+            let initial = postbox_media::avatar::avatar_initial(&chat.title);
+            title_group = title_group.child(
+                div()
+                    .id("chat-header-avatar")
+                    .test_support()
+                    .w(px(24.0))
+                    .h(px(24.0))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(rgb(color_hex))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.0))
+                    .text_color(rgb(0xFFFFFF))
+                    .child(initial),
+            );
+        }
+        title_group = title_group
+            .child(
+                div()
+                    .id("chat-header-title")
+                    .test_support()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(14.0))
+                    .text_color(rgb(p.foreground))
+                    .child(title),
+            )
+            .child(
+                div()
+                    .id("chat-header-workspace-tag")
+                    .test_support()
+                    .flex_shrink_0()
+                    .px_2p5()
+                    .py_0p5()
+                    .rounded_full()
+                    .bg(rgb(p.secondary))
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .text_size(px(TYPE_LABEL_PX))
+                    .text_color(rgb(p.muted_foreground))
+                    .child(tag),
+            );
+
+        let thread_open = self.vm.thread_panel().is_some();
+        let mut actions =
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(self.render_header_icon_button(
+                    p,
+                    HeaderButtonSpec {
+                        id: SharedString::from("chat-header-jump-btn"),
+                        label: "Jump to latest".to_owned(),
+                        glyph: None,
+                        icon: Some(gpui_kit::component::IconName::ArrowDown),
+                    },
+                    cx,
+                    |this, window, cx| {
+                        this.vm.jump_to_latest();
+                        this.sync_after_vm_change(window, cx);
+                    },
+                ));
+        actions = actions.child(self.render_header_icon_button(
+            p,
+            HeaderButtonSpec {
+                id: SharedString::from("chat-header-search-btn"),
+                label: "Search in chat".to_owned(),
+                glyph: None,
+                icon: Some(gpui_kit::component::IconName::Search),
+            },
+            cx,
+            |this, window, cx| {
+                this.open_palette_mode(PaletteMode::SearchChats, window, cx);
+            },
+        ));
+        if chat.is_some() {
+            let icon = if thread_open {
+                gpui_kit::component::IconName::PanelRightClose
+            } else {
+                gpui_kit::component::IconName::PanelRight
+            };
+            actions = actions.child(self.render_header_icon_button(
+                p,
+                HeaderButtonSpec {
+                    id: SharedString::from("chat-header-thread-btn"),
+                    label: "Toggle thread panel".to_owned(),
+                    glyph: None,
+                    icon: Some(icon),
+                },
+                cx,
+                |this, window, cx| {
+                    if this.vm.thread_panel().is_some() {
+                        this.vm.close_thread_panel();
+                    } else {
+                        this.vm.open_thread_for_selected();
+                    }
+                    this.sync_after_vm_change(window, cx);
+                },
+            ));
+        }
+
+        div()
+            .id("chat-main-header")
+            .test_support()
+            .h(px(HEADER_HEIGHT_PX))
+            .flex_shrink_0()
+            .w_full()
+            .px_5()
+            .border_b_1()
+            .border_color(rgb(p.border))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(title_group)
+            .child(actions)
+            .into_any_element()
+    }
+
     fn render_thread_panel(&self, p: &ShadcnPalette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let panel = self.vm.thread_panel()?;
         let chat_title = self
@@ -2396,9 +2845,12 @@ impl PostboxShell {
         let shell_for_thread = cx.entity();
 
         let header = div()
+            .id("thread-header")
+            .test_support()
             .w_full()
+            .h(px(HEADER_HEIGHT_PX))
+            .flex_shrink_0()
             .px_4()
-            .py_2p5()
             .border_b_1()
             .border_color(rgb(p.border))
             .flex()
@@ -2422,23 +2874,20 @@ impl PostboxShell {
                             .child(replies_line(reply_count)),
                     ),
             )
-            .child(
-                div()
-                    .id("thread-close-btn")
-                    .test_support()
-                    .px_2()
-                    .py_0p5()
-                    .rounded(px(RADIUS_CHIP_PX))
-                    .bg(rgb(p.secondary))
-                    .text_size(px(TYPE_LABEL_PX))
-                    .text_color(rgb(p.muted_foreground))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.vm.close_thread_panel();
-                        this.sync_after_vm_change(window, cx);
-                    }))
-                    .child("Esc"),
-            );
+            .child(self.render_header_icon_button(
+                p,
+                HeaderButtonSpec {
+                    id: SharedString::from("thread-close-btn"),
+                    label: "Close thread".to_owned(),
+                    glyph: Some("\u{00D7}"),
+                    icon: None,
+                },
+                cx,
+                |this, window, cx| {
+                    this.vm.close_thread_panel();
+                    this.sync_after_vm_change(window, cx);
+                },
+            ));
 
         let body = MessageScroller::new(
             "thread-message-timeline",
@@ -2783,7 +3232,8 @@ impl Render for PostboxShell {
             .border_r_1()
             .border_color(rgb(p.border))
             .flex()
-            .flex_col();
+            .flex_col()
+            .child(self.render_sidebar_header(&p, cx));
 
         // Compact inline bulk-archive banner shown ONLY while Ctrl+A selection is active (zero permanent toolbar).
         if bulk_count > 0 {
@@ -3170,6 +3620,7 @@ impl Render for PostboxShell {
             .flex()
             .flex_col()
             .bg(rgb(p.background));
+        main_column = main_column.child(self.render_chat_header(&p, cx));
         if let Some(voice_bar) = self.render_voice_playback_bar(&p, cx) {
             main_column = main_column.child(voice_bar);
         }
@@ -3668,6 +4119,7 @@ pub fn run_desktop(launch_ctx: PostboxLaunchContext) {
 #[cfg(test)]
 mod radius_tests {
     use super::*;
+    use postbox_core::Account;
 
     #[test]
     fn voice_recording_and_dictation_have_gpui_actions() {
@@ -3683,6 +4135,119 @@ mod radius_tests {
         assert_eq!(RADIUS_MODAL_PX, 18.0);
         let chip_radius = RADIUS_CHIP_PX;
         assert!(chip_radius >= 9999.0);
+    }
+
+    #[test]
+    fn one_header_height_and_circular_chrome_family() {
+        assert_eq!(HEADER_HEIGHT_PX, 48.0);
+        assert_eq!(RAIL_ITEM_PX, 34.0);
+        assert_eq!(RAIL_INDICATOR_WIDTH_PX, 3.0);
+        assert_eq!(SIDEBAR_AVATAR_PX, 30.0);
+        assert_eq!(HEADER_ICON_BUTTON_PX, 28.0);
+    }
+
+    #[test]
+    fn duplicate_provider_rail_tabs_get_distinct_sublabels() {
+        let accounts = vec![
+            Account {
+                provider: Provider::Whatsapp,
+                account_id: "work".into(),
+                label: "Work".into(),
+                state: "connected".into(),
+                sort_order: 1,
+                last_event_at: None,
+            },
+            Account {
+                provider: Provider::Whatsapp,
+                account_id: "personal".into(),
+                label: "Personal".into(),
+                state: "connected".into(),
+                sort_order: 2,
+                last_event_at: None,
+            },
+            Account {
+                provider: Provider::Telegram,
+                account_id: "tg".into(),
+                label: "Telegram".into(),
+                state: "connected".into(),
+                sort_order: 3,
+                last_event_at: None,
+            },
+        ];
+        let labels = rail_sublabels(&accounts);
+        assert_eq!(labels[0].as_deref(), Some("W"));
+        assert_eq!(labels[1].as_deref(), Some("P"));
+        // A provider that appears once needs no sub-label.
+        assert_eq!(labels[2], None);
+    }
+
+    #[test]
+    fn rail_sublabel_falls_back_to_the_slot_number() {
+        let accounts = vec![
+            Account {
+                provider: Provider::Signal,
+                account_id: "a".into(),
+                label: "   ".into(),
+                state: "connected".into(),
+                sort_order: 1,
+                last_event_at: None,
+            },
+            Account {
+                provider: Provider::Signal,
+                account_id: "b".into(),
+                label: "".into(),
+                state: "connected".into(),
+                sort_order: 2,
+                last_event_at: None,
+            },
+        ];
+        let labels = rail_sublabels(&accounts);
+        assert_eq!(labels[0].as_deref(), Some("1"));
+        assert_eq!(labels[1].as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn header_names_the_chat_provider_and_slack_channel_prefix() {
+        let whatsapp = postbox_core::Chat {
+            key: postbox_core::ChatKey::new(Provider::Whatsapp, "main", "b@c"),
+            title: "BOSNA Imbi\u{00DF}".into(),
+            is_group: false,
+            archived_local: false,
+            archived_remote: false,
+            pinned: false,
+            unread_count: 0,
+            last_msg_ts: String::new(),
+            last_msg_preview: String::new(),
+            avatar_hash: None,
+        };
+        assert_eq!(header_chat_title(&whatsapp), "BOSNA Imbi\u{00DF}");
+        assert!(!is_slack_channel(&whatsapp));
+        assert_eq!(
+            header_workspace_tag(Provider::Whatsapp, Some("Work")),
+            "WhatsApp \u{00B7} Work"
+        );
+        // No account label, no dangling separator.
+        assert_eq!(header_workspace_tag(Provider::Whatsapp, None), "WhatsApp");
+        assert_eq!(header_workspace_tag(Provider::Slack, Some("  ")), "Slack");
+
+        // Slack channels carry the `#` prefix the wireframe shows.
+        let mut channel = whatsapp.clone();
+        channel.key = postbox_core::ChatKey::new(Provider::Slack, "T1", "C-team-hearts");
+        channel.title = "team-hearts".into();
+        channel.is_group = true;
+        assert!(is_slack_channel(&channel));
+        assert_eq!(header_chat_title(&channel), "#team-hearts");
+        channel.title = "#already".into();
+        assert_eq!(header_chat_title(&channel), "#already");
+    }
+
+    #[test]
+    fn sidebar_provider_glyphs_name_each_provider() {
+        assert_eq!(sidebar_provider_glyph(Provider::Slack), "S");
+        assert_eq!(sidebar_provider_glyph(Provider::Whatsapp), "W");
+        assert_eq!(sidebar_provider_glyph(Provider::Telegram), "TG");
+        assert_eq!(sidebar_provider_glyph(Provider::Signal), "SG");
+        assert_eq!(rail_provider_badge(Provider::Whatsapp), "WA");
     }
 }
 
@@ -4147,13 +4712,181 @@ mod desktop_tests {
             assert!(window.try_find("composer-style-btn").is_some());
             assert!(window.try_find("composer-send-btn").is_some());
             assert!(window.try_find("toolbar").is_none());
+            assert!(window.try_find("chat-sidebar-header").is_some());
+            assert!(window.try_find("sidebar-search-btn").is_some());
+            assert!(window.try_find("chat-main-header").is_some());
+            assert!(window.try_find("chat-header-title").is_some());
+            assert!(window.try_find("chat-header-workspace-tag").is_some());
+            assert!(window.try_find("chat-header-jump-btn").is_some());
+            assert!(window.try_find("chat-header-search-btn").is_some());
+            assert!(window.try_find("chat-header-thread-btn").is_some());
+            assert!(window.try_find("view-tab-inbox").is_some());
         })
         .unwrap();
         cx.update(|cx| {
             assert_eq!(
                 shell.read(cx).view_model().window_title(),
-                "Combined inbox - Postbox v0.1.0"
+                "Alice - Postbox v0.1.0"
             );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn sidebar_search_header_opens_the_command_palette(cx: &mut TestAppContext) {
+        let (handle, shell) = open_shell(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("chat-sidebar-header").is_some());
+            assert!(window.try_find("sidebar-search-btn").is_some());
+            assert!(!shell.read(cx).vm.palette_open());
+            window.click("sidebar-search-btn", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let vm = &shell.read(cx).vm;
+            assert!(vm.palette_open());
+            assert_eq!(vm.palette_mode(), PaletteMode::SearchChats);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn chat_rows_render_previews_and_provider_badges(cx: &mut TestAppContext) {
+        let (handle, shell) = open_shell(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("chat-row-0").is_some());
+            assert!(window.try_find("chat-avatar-0").is_some());
+            assert!(window.try_find("chat-provider-badge-0").is_some());
+            assert!(window.try_find("chat-row-1").is_some());
+            assert!(window.try_find("chat-provider-badge-1").is_some());
+            // Rows carry the truncated last-message preview line.
+            assert_eq!(
+                shell.read(cx).sidebar_rows_cache[0].chat.last_msg_preview,
+                "Hello from Alice"
+            );
+            // The seeded first chat has one unread message.
+            assert!(window.try_find("chat-unread-0").is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn main_header_shows_the_active_chat_workspace_and_actions(cx: &mut TestAppContext) {
+        let (handle, shell) = open_shell(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("chat-main-header").is_some());
+            assert!(window.try_find("chat-header-avatar").is_some());
+            let header = window.find("chat-main-header");
+            let header_height: f32 = header.bounds().size.height.into();
+            assert!(
+                (header_height - HEADER_HEIGHT_PX).abs() < 1.0,
+                "header measures {header_height}px, expected {HEADER_HEIGHT_PX}px"
+            );
+            assert!(window.try_find("chat-header-jump-btn").is_some());
+            assert!(window.try_find("chat-header-search-btn").is_some());
+            assert!(window.try_find("chat-header-thread-btn").is_some());
+        })
+        .unwrap();
+
+        // Switching to the Slack channel swaps the tag and adds the `#` prefix.
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                this.vm.select_chat_index(1);
+                this.sync_after_vm_change(window, cx);
+            });
+            window.render_frame(cx);
+            // Slack DMs keep the circular avatar; the tag is what names the provider.
+            assert!(window.try_find("chat-header-avatar").is_some());
+        })
+        .unwrap();
+        cx.update(|cx| {
+            let vm = &shell.read(cx).vm;
+            let chat = vm.selected_chat().unwrap();
+            assert_eq!(header_chat_title(chat), "Bob");
+            assert_eq!(
+                header_workspace_tag(chat.key.provider, vm.selected_chat_account_label()),
+                "Slack \u{00B7} Acme Slack"
+            );
+            assert_eq!(vm.window_title(), "Bob - Postbox v0.1.0");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn duplicate_whatsapp_rail_tabs_get_distinct_sublabels(cx: &mut TestAppContext) {
+        let launch_ctx = seeded_launch_ctx();
+        launch_ctx
+            .store
+            .upsert_account(&Account {
+                provider: Provider::Whatsapp,
+                account_id: "work".into(),
+                label: "Work".into(),
+                state: "connected".into(),
+                sort_order: 3,
+                last_event_at: None,
+            })
+            .unwrap();
+        let (handle, shell) = open_shell_with_ctx(cx, launch_ctx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("view-tab-inbox").is_some());
+            assert!(window.try_find("view-tab-2").is_some());
+            assert!(window.try_find("view-tab-3").is_some());
+            let sublabels = window.find_all("rail-sublabel");
+            assert_eq!(
+                sublabels.len(),
+                2,
+                "both WhatsApp circles carry a corner sub-label"
+            );
+            let active_bars = window.find_all("rail-active-bar");
+            assert_eq!(active_bars.len(), 1, "only the active tab shows the bar");
+        })
+        .unwrap();
+        cx.update(|cx| {
+            let accounts = shell.read(cx).vm.accounts().to_vec();
+            let sublabels = rail_sublabels(&accounts);
+            let whatsapp: Vec<_> = accounts
+                .iter()
+                .zip(sublabels.iter())
+                .filter(|(account, _)| account.provider == Provider::Whatsapp)
+                .map(|(_, sublabel)| sublabel.clone())
+                .collect();
+            assert_eq!(whatsapp, vec![Some("W".to_owned()), Some("W".to_owned())]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn thread_header_uses_a_circular_close_button_that_closes_the_panel(cx: &mut TestAppContext) {
+        let (handle, shell) = open_shell(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                this.vm.select_chat_index(1);
+                this.sync_after_vm_change(window, cx);
+            });
+            window.render_frame(cx);
+            window.click("chat-header-thread-btn", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            assert!(shell.read(cx).vm.thread_panel().is_some());
+            window.render_frame(cx);
+            assert!(window.try_find("thread-panel").is_some());
+            assert!(window.try_find("thread-header").is_some());
+            let close = window.find("thread-close-btn");
+            assert_eq!(close.label(), Some("Close thread"));
+            let close_width: f32 = close.bounds().size.width.into();
+            assert!(
+                (close_width - HEADER_ICON_BUTTON_PX).abs() < 1.0,
+                "close button measures {close_width}px, expected {HEADER_ICON_BUTTON_PX}px"
+            );
+            window.click("thread-close-btn", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(shell.read(cx).vm.thread_panel().is_none());
         });
     }
 
@@ -4779,7 +5512,7 @@ mod desktop_tests {
                 })
                 .unwrap();
             window.render_frame(cx);
-            window.click(&format!("msg-thread-pill-{root_ix}"), cx);
+            window.click(format!("msg-thread-pill-{root_ix}"), cx);
         })
         .unwrap();
         cx.run_until_parked();
@@ -5230,8 +5963,8 @@ mod desktop_tests {
                 "expected circular chat avatar image rendered"
             );
             assert!(
-                window.try_find("view-tab-icon-3").is_some(),
-                "expected Slack workspace icon rendered in view rail"
+                window.try_find("view-tab-3").is_some(),
+                "expected Slack workspace circle rendered in view rail"
             );
             assert!(
                 window.try_find("msg-media-2").is_some(),

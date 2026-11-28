@@ -695,7 +695,7 @@ pub struct PostboxShell {
     thread_timeline_state: Entity<MessageScrollerState>,
     composer: Entity<TextareaState>,
     thread_composer: Entity<TextareaState>,
-    emoji_search_input: Entity<InputState>,
+    pub(crate) emoji_search_input: Entity<InputState>,
     giphy_search_input: Entity<InputState>,
     palette_state: Entity<CommandState>,
     last_window_title: String,

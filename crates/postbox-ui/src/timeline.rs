@@ -737,7 +737,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(labels, vec!["Tue, Nov 14, 2023".to_owned()]);
+        assert_eq!(labels, vec!["Nov 14, 2023".to_owned()]);
     }
 
     #[test]

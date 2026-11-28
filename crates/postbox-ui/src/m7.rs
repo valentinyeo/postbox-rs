@@ -722,10 +722,8 @@ mod tests {
     fn card_notes_are_clipped_so_the_layout_stays_stable() {
         let card = StatusCard::new("x", "t", "y".repeat(1_000), 0);
         assert_eq!(card.note.chars().count(), MAX_CARD_NOTE_CHARS);
-        assert!(
-            MAX_CARD_NOTE_CHARS >= 200,
-            "a card keeps enough of a real error message to diagnose it"
-        );
+        // A card keeps enough of a real error message to diagnose it.
+        const { assert!(MAX_CARD_NOTE_CHARS >= 200) };
     }
 
     #[test]

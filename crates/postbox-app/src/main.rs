@@ -456,6 +456,7 @@ fn resolve_startup_role(cfg: &StartupConfig, data_dir: &std::path::Path) -> Star
 
 /// What the relaunch handshake decided.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(all(windows, feature = "desktop")), allow(dead_code))]
 struct RelaunchDecision {
     role: StartupRole,
     /// `true` when this process won the single-instance lock and must hold it until exit.

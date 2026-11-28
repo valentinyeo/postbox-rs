@@ -128,6 +128,27 @@ pub struct PaletteEntry {
     pub score: i32,
 }
 
+/// Extra words a palette command answers to, so a search finds it by either name.
+/// Only used for scoring; the label he reads never changes.
+fn command_search_aliases(kind: &PaletteEntryKind) -> &'static [&'static str] {
+    match kind {
+        PaletteEntryKind::Command(PaletteCommand::KeepSelectedArchived) => {
+            &["Archive forever", "Keep archived"]
+        }
+        _ => &[],
+    }
+}
+
+/// Best fuzzy score for a command across its label and its aliases.
+fn command_score(entry: &PaletteEntry, query: &str) -> Option<i32> {
+    let label_score = fuzzy_score(&entry.label, query);
+    command_search_aliases(&entry.kind)
+        .iter()
+        .filter_map(|alias| fuzzy_score(alias, query))
+        .chain(label_score)
+        .max()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaletteSection {
     pub group: PaletteGroupKind,
@@ -632,7 +653,7 @@ pub fn build_palette_items(ctx: &PaletteCatalogContext<'_>) -> Vec<PaletteEntry>
         },
     ));
     items.push(cmd_entry(
-        "Keep selected chat archived",
+        "Archive chat forever (never resurfaces)",
         Some("Ctrl+Shift+E"),
         PaletteCommand::KeepSelectedArchived,
     ));
@@ -990,7 +1011,7 @@ pub fn filter_palette(input: PaletteFilterInput<'_>) -> Vec<PaletteEntry> {
             let mut cmd_matches: Vec<(i32, usize, PaletteEntry)> = Vec::new();
             if mode == PaletteMode::Normal {
                 for (order, cmd) in commands.iter().enumerate() {
-                    if let Some(score) = fuzzy_score(&cmd.label, trimmed) {
+                    if let Some(score) = command_score(cmd, trimmed) {
                         let mut entry = cmd.clone();
                         entry.score = score;
                         cmd_matches.push((score, order, entry));
@@ -1151,6 +1172,75 @@ mod tests {
                 })
                 .expect("the version entry is listed");
             assert_eq!(version_entry.label, label);
+        }
+    }
+
+    fn catalog_ctx(hub_status: &HubConnectionStatus) -> PaletteCatalogContext<'_> {
+        PaletteCatalogContext {
+            version: "0.1.0",
+            version_label: "Postbox v0.1.0",
+            hub_status,
+            theme: ThemeChoice::ZincDark,
+            font_scale: FontScale::default(),
+            dictation_language: DictationLanguage::Automatic,
+            playback_speed_pct: 100,
+            show_archived_inline: false,
+            show_archived_only: false,
+            slack_threads_enabled: false,
+            slack_reply_style: false,
+            accounts: &[],
+            microphones: &[],
+            selected_microphone: None,
+            selected_chat: None,
+            selected_message: None,
+            bulk_selected_count: 0,
+            marked_messages_count: 0,
+            update_label: "Check for updates now",
+            restart_label: None,
+        }
+    }
+
+    #[test]
+    fn archive_forever_is_found_by_either_name() {
+        let hub_status = HubConnectionStatus::Connected {
+            url: "https://hub.example".into(),
+            last_event_id: Some(1),
+        };
+        let ctx = catalog_ctx(&hub_status);
+        let commands = build_palette_items(&ctx);
+        let entry = commands
+            .iter()
+            .find(|entry| {
+                matches!(
+                    entry.kind,
+                    PaletteEntryKind::Command(PaletteCommand::KeepSelectedArchived)
+                )
+            })
+            .expect("the archive-forever command is listed");
+        assert_eq!(entry.label, "Archive chat forever (never resurfaces)");
+        assert_eq!(entry.shortcut.as_deref(), Some("Ctrl+Shift+E"));
+
+        for query in ["archive forever", "keep archived"] {
+            let results = filter_palette(PaletteFilterInput {
+                mode: PaletteMode::Normal,
+                query,
+                commands: &commands,
+                visible_chats: &[],
+                archived_chats: &[],
+                fts_hits: &[],
+                accounts: &[],
+                links: &[],
+            });
+            let found = results.iter().position(|result| {
+                matches!(
+                    result.kind,
+                    PaletteEntryKind::Command(PaletteCommand::KeepSelectedArchived)
+                )
+            });
+            assert!(
+                found.is_some(),
+                "searching {query:?} finds the archive-forever command"
+            );
         }
     }
 

@@ -2,13 +2,14 @@
 //!
 //! When Hub confirms a send without a server `msg_id`, the confirmed message is stored under the
 //! local 32-hex `client_id`. The next sync then ingests the real WhatsApp/Slack row under its
-//! server `msg_id`, which used to leave both rows in the timeline. Pairing is strict: one local
-//! row, one server row, same direction, close in time, same content. No server row is ever
-//! merged away, and failed sends are never touched.
+//! server `msg_id`, which used to leave both rows in the timeline. Client-id pairing requires
+//! the same direction, close timestamps and matching content. Legacy unprefixed WhatsApp ids
+//! pair by exact id within the same chat, regardless of status, direction or timestamp.
+//! Each local and server id is paired at most once.
 
 use crate::archive::unix_seconds;
 use crate::outbox::is_valid_client_id;
-use crate::{ChatKey, Message, ReadStatus};
+use crate::{ChatKey, Message, Provider, ReadStatus};
 
 /// Maximum gap in seconds between the locally stamped `ts` and the server `ts`.
 pub const RECONCILE_WINDOW_SECS: i64 = 180;
@@ -53,7 +54,7 @@ fn has_media_payload(msg: &Message) -> bool {
     msg.filename.is_some() || msg.mime_type.is_some() || msg.file_size.is_some()
 }
 
-/// Pairs superseded local `client_id` rows with their authoritative server copies.
+/// Pairs superseded local `client_id` or unprefixed WhatsApp rows with their server copies.
 ///
 /// `locals` are the stored rows for one chat, `servers` the rows being ingested. Returns one
 /// `(local_msg_id, server_msg_id)` pair per match. Each server row is consumed at most once, and a
@@ -67,13 +68,42 @@ where
         .iter()
         .map(|m| std::borrow::Borrow::<Message>::borrow(m).msg_id.as_str())
         .collect();
+    let mut pairs = Vec::new();
+    let mut paired_local_ids = std::collections::HashSet::new();
+    let mut used_server_ids = std::collections::HashSet::new();
+    for server in servers.iter().map(std::borrow::Borrow::<Message>::borrow) {
+        if server.chat.provider != Provider::Whatsapp {
+            continue;
+        }
+        let Some((prefix, raw_id)) = server.msg_id.split_once(':') else {
+            continue;
+        };
+        if prefix.is_empty()
+            || raw_id.is_empty()
+            || raw_id.contains(':')
+            || server_ids.contains(raw_id)
+            || paired_local_ids.contains(raw_id)
+        {
+            continue;
+        }
+        if locals
+            .iter()
+            .map(std::borrow::Borrow::<Message>::borrow)
+            .any(|local| local.chat == server.chat && local.msg_id == raw_id)
+        {
+            paired_local_ids.insert(raw_id);
+            used_server_ids.insert(server.msg_id.as_str());
+            pairs.push((raw_id.to_owned(), server.msg_id.clone()));
+        }
+    }
+
     let candidates: Vec<&Message> = locals
         .iter()
         .map(std::borrow::Borrow::borrow)
         .filter(|m: &&Message| is_local_client_id_key(m) && !server_ids.contains(m.msg_id.as_str()))
         .collect();
     if candidates.is_empty() {
-        return Vec::new();
+        return pairs;
     }
 
     // Server rows that cannot win a local row: other people's messages, and rows still keyed by
@@ -84,15 +114,18 @@ where
         .filter(|m: &&Message| m.from_me && !is_valid_client_id(&m.msg_id))
         .collect();
 
-    let mut pairs = Vec::new();
     for local in candidates {
-        let Some(idx) = available
-            .iter()
-            .position(|server| supersedes(server, local))
-        else {
+        if paired_local_ids.contains(local.msg_id.as_str()) {
+            continue;
+        }
+        let Some(idx) = available.iter().position(|server| {
+            !used_server_ids.contains(server.msg_id.as_str()) && supersedes(server, local)
+        }) else {
             continue;
         };
         let server = available.remove(idx);
+        paired_local_ids.insert(local.msg_id.as_str());
+        used_server_ids.insert(server.msg_id.as_str());
         pairs.push((local.msg_id.clone(), server.msg_id.clone()));
     }
     pairs
@@ -246,6 +279,98 @@ mod tests {
         assert_eq!(
             pair_superseded_local_messages(&[voice], &[hub_voice]).len(),
             1
+        );
+    }
+
+    #[test]
+    fn pairs_unprefixed_whatsapp_ids_regardless_of_time_status_or_direction() {
+        let mut local = msg("3EB00DD7C5C0BFD3C22015", "2020-01-01T00:00:00Z", "old");
+        local.read_status = ReadStatus::Delivered;
+        let mut server = msg(
+            "personal:3EB00DD7C5C0BFD3C22015",
+            "2026-11-26T10:57:00Z",
+            "updated",
+        );
+        server.from_me = false;
+        assert_eq!(
+            pair_superseded_local_messages(
+                std::slice::from_ref(&local),
+                std::slice::from_ref(&server),
+            ),
+            vec![(local.msg_id, server.msg_id)]
+        );
+    }
+
+    #[test]
+    fn exact_id_pairing_requires_whatsapp_and_matching_unprefixed_ids_in_the_same_chat() {
+        let local = msg("3EB0ABC", "2026-11-26T10:57:00Z", "hello");
+        for id in ["personal:3EB0OTHER", ":3EB0ABC", "personal:", "3EB0ABC"] {
+            let server = msg(id, &local.ts, &local.body);
+            assert!(
+                pair_superseded_local_messages(std::slice::from_ref(&local), &[server]).is_empty()
+            );
+        }
+        for provider in [Provider::Slack, Provider::Telegram, Provider::Signal] {
+            let mut other_local = local.clone();
+            other_local.chat.provider = provider;
+            let mut server = other_local.clone();
+            server.msg_id = "personal:3EB0ABC".into();
+            assert!(pair_superseded_local_messages(&[other_local], &[server]).is_empty());
+        }
+        let mut server = msg("personal:3EB0ABC", &local.ts, &local.body);
+        server.chat.id = "other@s.whatsapp.net".into();
+        assert!(pair_superseded_local_messages(std::slice::from_ref(&local), &[server]).is_empty());
+
+        let mut prefixed_local = local.clone();
+        prefixed_local.msg_id = "personal:3EB0ABC".into();
+        let server = msg("other:personal:3EB0ABC", &local.ts, &local.body);
+        assert!(pair_superseded_local_messages(&[prefixed_local], &[server]).is_empty());
+
+        let server = msg("personal:3EB0ABC", &local.ts, &local.body);
+        assert!(
+            pair_superseded_local_messages(std::slice::from_ref(&local), &[&local, &server])
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn exact_id_pairing_never_emits_a_local_id_twice() {
+        let local = msg("3EB0ABC", "2026-11-26T10:57:00Z", "hello");
+        let first = msg("personal:3EB0ABC", &local.ts, &local.body);
+        let second = msg("other:3EB0ABC", &local.ts, &local.body);
+        assert_eq!(
+            pair_superseded_local_messages(
+                &[local.clone(), local.clone()],
+                &[first.clone(), first.clone(), second],
+            ),
+            vec![(local.msg_id, first.msg_id)]
+        );
+    }
+
+    #[test]
+    fn exact_id_matches_take_priority_and_are_not_reused_by_client_id_pairing() {
+        let local = msg(&cid(1), "2026-11-26T10:57:00Z", "hello");
+        let other = msg(&cid(2), &local.ts, &local.body);
+        let exact = msg(
+            &format!("personal:{}", local.msg_id),
+            &local.ts,
+            &local.body,
+        );
+        let remaining = msg("personal:3EB0OTHER", &local.ts, &local.body);
+        assert_eq!(
+            pair_superseded_local_messages(
+                &[local.clone(), local.clone(), other.clone(), other.clone()],
+                &[
+                    exact.clone(),
+                    exact.clone(),
+                    remaining.clone(),
+                    remaining.clone()
+                ],
+            ),
+            vec![
+                (local.msg_id, exact.msg_id),
+                (other.msg_id, remaining.msg_id)
+            ]
         );
     }
 

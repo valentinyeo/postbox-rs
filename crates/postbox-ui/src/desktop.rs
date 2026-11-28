@@ -7193,6 +7193,9 @@ mod desktop_tests {
         let (handle, shell) = open_shell_with_ctx(cx, seeded_launch_ctx());
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
+            // The emoji entry point lives inside the Beeper `+` menu (PORU-24).
+            window.click("composer-plus-btn", cx);
+            window.render_frame(cx);
             window.click("composer-emoji-btn", cx);
         })
         .unwrap();
@@ -7210,6 +7213,8 @@ mod desktop_tests {
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find("emoji-picker-overlay").is_none());
+            window.click("composer-plus-btn", cx);
+            window.render_frame(cx);
             window.click("composer-emoji-btn", cx);
         })
         .unwrap();
@@ -7273,6 +7278,9 @@ mod desktop_tests {
                 });
                 window.render_frame(cx);
                 while worker.cmd_rx.try_recv().is_ok() {}
+                // The GIF entry point lives inside the Beeper `+` menu (PORU-24).
+                window.click("composer-plus-btn", cx);
+                window.render_frame(cx);
                 window.click("composer-gif-btn", cx);
             })
             .unwrap();

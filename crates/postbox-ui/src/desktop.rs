@@ -2791,13 +2791,31 @@ impl PostboxShell {
         };
         // The row above the first thread reply answers `N replies` on the text column, then hands
         // the rest of the width to a hairline, the wireframe's `.reply-sep`.
-        let sep_label = match item {
-            TimelineItem::MessageRow {
-                grouped_with_prev: false,
-                thread_reply_count,
-                ..
-            } if *thread_reply_count > 0 => Some(replies_line(*thread_reply_count)),
-            _ => None,
+        let is_slack = self
+            .vm
+            .thread_panel()
+            .is_some_and(|p| p.chat.provider == Provider::Slack);
+        let sep_label = if is_slack {
+            match item {
+                TimelineItem::MessageRow { message, .. }
+                    if self
+                        .vm
+                        .thread_panel()
+                        .is_some_and(|p| p.root_msg_id == message.msg_id) =>
+                {
+                    self.vm.thread_panel().and_then(|p| {
+                        let replies = p
+                            .messages
+                            .iter()
+                            .filter(|m| m.reply_to_id.is_some())
+                            .count();
+                        (replies > 0).then(|| replies_line(replies))
+                    })
+                }
+                _ => None,
+            }
+        } else {
+            None
         };
         let row = self.render_timeline_item(item, "thread", ix, shell);
         match sep_label {
@@ -9755,7 +9773,7 @@ mod desktop_tests {
 
             // The unbroken URL is still its own clickable run inside the thread.
             assert!(
-                window.try_find("thread-md-1-0-0-0").is_some(),
+                window.try_find("thread-md-1-0-0-0-lnk0").is_some(),
                 "the thread root URL should render as its own link span"
             );
 
@@ -9787,13 +9805,27 @@ mod desktop_tests {
             });
             window.render_frame(cx);
 
-            // A Slack thread keeps its 28px circular avatar and its reply separator.
+            // A Slack thread keeps its 28px circular avatar.
             let (_, _, avatar_h) = edges(window, "thread-sender-avatar-1");
             assert!(
                 (avatar_h - SLACK_AVATAR_PX).abs() < 1.0,
                 "the thread avatar is {avatar_h}px, expected {SLACK_AVATAR_PX}px"
             );
-            assert!(window.try_find("thread-reply-sep-1").is_some());
+            // A separator answers the reply count on the root row's text column.
+            let panel = shell.read(cx).vm.thread_panel().unwrap();
+            let root_ix = panel
+                .timeline_items
+                .iter()
+                .position(|it| {
+                    matches!(it, TimelineItem::MessageRow { message, .. } if message.msg_id == "1700.1")
+                })
+                .expect("the thread should hold its root row");
+            assert!(
+                window
+                    .try_find(format!("thread-reply-sep-{root_ix}"))
+                    .is_some(),
+                "the root row should carry an `N replies` separator"
+            );
 
             // No visible text is a run of epoch digits.
             for text in gpui_kit::base::test_support::texts(window) {

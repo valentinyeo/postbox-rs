@@ -324,6 +324,10 @@ gpui_kit::actions!(
         CancelDictation,
         CopyMessageText,
         SmartCopy,
+        PaletteNext,
+        PalettePrev,
+        PaletteActivate,
+        ClosePalette,
         MoveViewUp,
         MoveViewDown,
         ToggleVideoFullscreen,
@@ -413,6 +417,10 @@ fn gpui_action_for(action: PbAction) -> Option<Box<dyn GpuiAction>> {
         PbAction::CancelDictation => Some(Box::new(CancelDictation)),
         PbAction::CopyMessageText => Some(Box::new(CopyMessageText)),
         PbAction::SmartCopy => Some(Box::new(SmartCopy)),
+        PbAction::PaletteNext => Some(Box::new(PaletteNext)),
+        PbAction::PalettePrev => Some(Box::new(PalettePrev)),
+        PbAction::PaletteActivate => Some(Box::new(PaletteActivate)),
+        PbAction::ClosePalette => Some(Box::new(ClosePalette)),
         PbAction::MoveViewUp => Some(Box::new(MoveViewUp)),
         PbAction::MoveViewDown => Some(Box::new(MoveViewDown)),
         PbAction::ToggleVideoFullscreen => Some(Box::new(ToggleVideoFullscreen)),
@@ -1457,11 +1465,13 @@ impl PostboxShell {
                 self.vm.handle_action(PbAction::PageUpMessages, now);
                 self.sync_after_vm_change(window, cx);
             }
-            PbAction::MoveViewUp | PbAction::MoveViewDown => {
-                let moved = if matches!(action, PbAction::MoveViewUp) {
-                    self.vm.palette_move_view_up()
-                } else {
-                    self.vm.palette_move_view_down()
+            // Every way of moving the palette highlight ends the same way: the view model
+            // moves, then the list widget is told the new row so the render agrees.
+            PbAction::MoveViewUp | PbAction::MoveViewDown | PbAction::PaletteNext
+            | PbAction::PalettePrev => {
+                let moved = match action {
+                    PbAction::MoveViewUp | PbAction::PalettePrev => self.vm.palette_move_view_up(),
+                    _ => self.vm.palette_move_view_down(),
                 };
                 if moved
                     && self.palette_state.read(cx).matched_count() > 0
@@ -4511,6 +4521,18 @@ impl Render for PostboxShell {
             }))
             .on_action(cx.listener(|this, _: &SmartCopy, window, cx| {
                 this.dispatch_vm_action(PbAction::SmartCopy, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PaletteNext, window, cx| {
+                this.dispatch_vm_action(PbAction::PaletteNext, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PalettePrev, window, cx| {
+                this.dispatch_vm_action(PbAction::PalettePrev, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PaletteActivate, window, cx| {
+                this.dispatch_vm_action(PbAction::PaletteActivate, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ClosePalette, window, cx| {
+                this.dispatch_vm_action(PbAction::ClosePalette, window, cx);
             }))
             .on_action(cx.listener(|this, _: &MoveViewUp, window, cx| {
                 this.dispatch_vm_action(PbAction::MoveViewUp, window, cx);

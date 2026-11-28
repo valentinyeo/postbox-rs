@@ -1046,6 +1046,14 @@ impl SyncEngine {
                 if let Some((_prev_gen, prev_tx)) = self.giphy_cancel_tx.take() {
                     let _ = prev_tx.send(true);
                 }
+                if self.giphy_api_key.is_none() {
+                    let plat = NativePlatform::default();
+                    if let postbox_platform::GiphyKeyOutcome::Ready(key) =
+                        postbox_platform::discover_giphy_api_key_from_system(&plat, &plat)
+                    {
+                        self.giphy_api_key = Some(key);
+                    }
+                }
                 let Some(api_key) = self.giphy_api_key.clone() else {
                     self.emit(SyncEvent::GiphyResults {
                         generation,

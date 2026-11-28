@@ -1962,6 +1962,143 @@ fn m3_regression_f5_giphy_capacity_full_cleans_up_focus_and_preview_map() {
 }
 
 #[test]
+fn per_message_reactions_and_picker_keep_the_clicked_target() {
+    use postbox_media::emoji::EmojiPickerMode;
+
+    let mut store = Store::open_in_memory().unwrap();
+    let chat = mk_chat(
+        Provider::Whatsapp,
+        "main",
+        "alice",
+        "Alice",
+        "2026-11-26T10:00:00Z",
+    );
+    store.upsert_chat(&chat, 1000).unwrap();
+    for id in ["clicked", "selected"] {
+        store
+            .upsert_message(&mk_media_msg(
+                &chat.key,
+                id,
+                false,
+                "2026-11-26T10:00:00Z",
+                id,
+                None,
+            ))
+            .unwrap();
+    }
+    let mut vm = PostboxViewModel::new(store, Keymap::postbox_defaults(), "test");
+    vm.select_chat_key(&chat.key);
+    vm.select_message_index(1);
+    vm.take_pending_sync_commands();
+
+    assert!(vm.react_to_message_with_chip(&chat.key, "clicked", "👍", false));
+    assert!(vm.take_pending_sync_commands().iter().any(|cmd| matches!(
+        cmd, SyncCommand::ReactToMessage { chat: target, msg_id, emoji, .. }
+            if target == &chat.key && msg_id == "clicked" && emoji == "👍"
+    )));
+    assert!(vm.open_insert_emoji_picker());
+    assert!(vm.open_reaction_picker_for_message(&chat.key, "clicked"));
+    assert_eq!(
+        vm.emoji_picker().unwrap().mode,
+        EmojiPickerMode::React {
+            chat: chat.key.clone(),
+            msg_id: "clicked".into(),
+        }
+    );
+    assert_eq!(vm.focus(), postbox_ui::FocusTarget::EmojiPicker);
+    vm.set_emoji_picker_query("heart");
+    let emoji = vm
+        .emoji_picker()
+        .unwrap()
+        .selected_entry()
+        .unwrap()
+        .emoji
+        .to_owned();
+    assert!(vm.activate_emoji_picker());
+    assert!(vm.emoji_picker().is_none());
+    assert!(vm.take_pending_sync_commands().iter().any(|cmd| matches!(
+        cmd, SyncCommand::ReactToMessage { chat: target, msg_id, emoji: sent, .. }
+            if target == &chat.key && msg_id == "clicked" && sent == &emoji
+    )));
+}
+
+#[test]
+fn giphy_without_a_key_opens_instructions_then_can_search_after_key_discovery() {
+    use postbox_media::giphy::GIPHY_MSG_NEEDS_KEY;
+
+    let store = Store::open_in_memory().unwrap();
+    let chat = mk_chat(
+        Provider::Whatsapp,
+        "main",
+        "alice",
+        "Alice",
+        "2026-11-26T10:00:00Z",
+    );
+    store.upsert_chat(&chat, 1000).unwrap();
+    let mut vm = PostboxViewModel::new(store, Keymap::postbox_defaults(), "test");
+    vm.select_chat_key(&chat.key);
+    vm.open_insert_emoji_picker();
+    vm.take_pending_sync_commands();
+
+    assert!(!vm.giphy_key_available());
+    assert!(vm.open_giphy_picker());
+    assert_eq!(vm.giphy_picker().status, GiphyStatus::NeedsKey);
+    assert!(vm.giphy_picker().is_open());
+    assert!(vm.emoji_picker().is_none());
+    assert_eq!(vm.focus(), postbox_ui::FocusTarget::GiphyPicker);
+    assert_eq!(vm.status_notice(), Some(GIPHY_MSG_NEEDS_KEY));
+    assert_eq!(vm.giphy_picker().empty_state_text(), GIPHY_MSG_NEEDS_KEY);
+    assert!(
+        !vm.take_pending_sync_commands()
+            .iter()
+            .any(|cmd| matches!(cmd, SyncCommand::SearchGiphy { .. }))
+    );
+    vm.set_giphy_query("cats");
+    assert!(!vm.submit_giphy_search());
+    vm.set_giphy_key_available(true);
+    assert!(vm.giphy_key_available());
+    assert!(vm.submit_giphy_search());
+    assert_eq!(vm.giphy_picker().status, GiphyStatus::Loading);
+    assert!(vm.take_pending_sync_commands().iter().any(|cmd| matches!(
+        cmd, SyncCommand::SearchGiphy { query, target, .. }
+            if query == "cats" && target.chat == chat.key
+    )));
+    vm.close_giphy_picker();
+    assert!(!vm.giphy_picker().is_open());
+}
+
+#[test]
+fn giphy_requires_a_chat_even_without_a_key() {
+    let mut vm = PostboxViewModel::new(
+        Store::open_in_memory().unwrap(),
+        Keymap::postbox_defaults(),
+        "test",
+    );
+    assert!(!vm.open_giphy_picker());
+    assert!(!vm.giphy_picker().is_open());
+    assert_eq!(vm.status_notice(), Some("Select a chat first"));
+}
+
+#[test]
+fn emoji_category_queries_have_rich_results_and_insert_the_selected_emoji() {
+    let mut vm = PostboxViewModel::new(
+        Store::open_in_memory().unwrap(),
+        Keymap::postbox_defaults(),
+        "test",
+    );
+    vm.set_composer_text("hello ");
+    vm.open_insert_emoji_picker();
+    for query in ["", "face", "hand", "heart", "event", "tool"] {
+        vm.set_emoji_picker_query(query);
+        assert!(vm.emoji_picker().unwrap().matches.len() >= 16, "{query}");
+    }
+    let emoji = vm.emoji_picker().unwrap().selected_entry().unwrap().emoji;
+    assert!(vm.activate_emoji_picker_index(0));
+    assert_eq!(vm.composer_text(), format!("hello {emoji}"));
+    assert!(vm.emoji_picker().is_none());
+}
+
+#[test]
 fn m3_regression_insert_emoji_picker_captures_post_dismiss_origin_chat() {
     let store = Store::open_in_memory().unwrap();
     let chat = mk_chat(

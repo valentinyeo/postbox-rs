@@ -20,7 +20,7 @@ use postbox_media::decode::{
     BitmapLru, DecodedImage, decode_circle_avatar_file, decode_file_sync,
     decode_workspace_icon_file, recommended_decode_workers,
 };
-use postbox_media::emoji::{EMOJI_GRID_COLUMNS, EmojiCatalog};
+use postbox_media::emoji::{EMOJI_GRID_COLUMNS, EmojiCatalog, EmojiPickerMode};
 use postbox_media::giphy::{GIPHY_GRID_COLUMNS, GiphyStatus};
 use postbox_media::unfurl::{
     UNFURL_THUMB_MAX_WIDTH_PX, UNFURL_VIDEO_CARD_HEIGHT_PX, UnfurlCard, UnfurlProvider,
@@ -1232,7 +1232,7 @@ impl PostboxShell {
         id_prefix: &str,
         shell: &Entity<Self>,
     ) -> Option<AnyElement> {
-        if msg.reactions.is_empty() {
+        if msg.deleted || msg.reactions.is_empty() {
             return None;
         }
         let pending = self.vm.is_reaction_pending(&msg.chat, &msg.msg_id);
@@ -1294,6 +1294,33 @@ impl PostboxShell {
                     .child(label),
             );
         }
+        let chat = msg.chat.clone();
+        let msg_id = msg.msg_id.clone();
+        let shell_add = shell.clone();
+        row = row.child(
+            div()
+                .id(SharedString::from(format!("{id_prefix}-react-add-{ix}")))
+                .test_support()
+                .px_1p5()
+                .py_0p5()
+                .rounded(px(RADIUS_CHIP_PX))
+                .bg(rgb(p.card))
+                .border_1()
+                .border_color(rgb(p.border))
+                .text_size(px(TYPE_LABEL_PX))
+                .text_color(rgb(p.foreground))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(p.accent)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    shell_add.update(cx, |this, cx| {
+                        this.vm.open_reaction_picker_for_message(&chat, &msg_id);
+                        this.sync_after_vm_change(window, cx);
+                    });
+                })
+                .child("+"),
+        );
         Some(row.into_any_element())
     }
 
@@ -1778,6 +1805,49 @@ impl PostboxShell {
         let picker = self.vm.emoji_picker()?;
         let (start, visible) = picker.visible_slice();
         let catalog = EmojiCatalog::global();
+        let title = match &picker.mode {
+            EmojiPickerMode::React { .. } => "React to message",
+            EmojiPickerMode::InsertIntoComposer { .. } => "Insert emoji",
+        };
+        let mut categories = div().flex().flex_wrap().gap_1();
+        for (label, query) in [
+            ("Recents", ""),
+            ("Smileys", "face"),
+            ("Hands", "hand"),
+            ("Hearts", "heart"),
+            ("Party", "event"),
+            ("Objects", "tool"),
+        ] {
+            categories = categories.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "emoji-category-{}",
+                        label.to_ascii_lowercase()
+                    )))
+                    .test_support()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(RADIUS_CHIP_PX))
+                    .bg(rgb(if picker.query == query {
+                        p.accent
+                    } else {
+                        p.secondary
+                    }))
+                    .text_size(px(TYPE_LABEL_PX))
+                    .text_color(rgb(p.foreground))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(p.accent)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.emoji_search_input.update(cx, |input, cx| {
+                            input.set_value(query, window, cx);
+                        });
+                        this.vm.set_emoji_picker_query(query);
+                        this.sync_after_vm_change(window, cx);
+                    }))
+                    .child(label),
+            );
+        }
 
         let mut grid = div().flex().flex_col().gap_1();
         if visible.is_empty() {
@@ -1803,6 +1873,7 @@ impl PostboxShell {
                             .h(px(40.0))
                             .rounded(px(RADIUS_ROW_PX))
                             .bg(rgb(if selected { p.accent } else { p.popover }))
+                            .hover(|s| s.bg(rgb(p.accent)))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1850,8 +1921,49 @@ impl PostboxShell {
                         .flex_col()
                         .gap_2()
                         .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_color(rgb(p.foreground))
+                                .child(title)
+                                .child(
+                                    div()
+                                        .id("emoji-picker-close-btn")
+                                        .test_support()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(px(RADIUS_CHIP_PX))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(p.accent)))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.vm.close_emoji_picker();
+                                            this.sync_after_vm_change(window, cx);
+                                        }))
+                                        .child("×"),
+                                ),
+                        )
+                        .child(categories)
                         .child(Input::new(input))
-                        .child(grid),
+                        .child(grid)
+                        .child(
+                            div()
+                                .id("emoji-picker-footer")
+                                .test_support()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(rgb(p.border))
+                                .text_size(px(TYPE_LABEL_PX))
+                                .text_color(rgb(p.muted_foreground))
+                                .when_some(picker.selected_entry(), |el, entry| {
+                                    el.child(format!(
+                                        "{}  {}  :{}:",
+                                        entry.emoji, entry.name, entry.normalized_code
+                                    ))
+                                }),
+                        ),
                 )
                 .into_any_element(),
         )
@@ -1919,6 +2031,7 @@ impl PostboxShell {
                             .bg(rgb(p.secondary))
                             .border_1()
                             .border_color(rgb(if selected { p.ring } else { p.border }))
+                            .hover(|s| s.border_color(rgb(p.ring)))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1965,7 +2078,55 @@ impl PostboxShell {
                         .flex_col()
                         .gap_2()
                         .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
-                        .child(Input::new(input))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_color(rgb(p.foreground))
+                                .child("Giphy GIFs")
+                                .child(
+                                    div()
+                                        .id("giphy-picker-close-btn")
+                                        .test_support()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(px(RADIUS_CHIP_PX))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(p.accent)))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.vm.close_giphy_picker();
+                                            this.sync_after_vm_change(window, cx);
+                                        }))
+                                        .child("×"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().flex_1().min_w_0().child(Input::new(input)))
+                                .child(
+                                    div()
+                                        .id("giphy-search-btn")
+                                        .test_support()
+                                        .px_3()
+                                        .py_1()
+                                        .rounded(px(RADIUS_CHIP_PX))
+                                        .bg(rgb(p.accent))
+                                        .text_color(rgb(p.foreground))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.refresh_giphy_key_availability();
+                                            this.vm.submit_giphy_search();
+                                            this.sync_after_vm_change(window, cx);
+                                        }))
+                                        .child("Search"),
+                                ),
+                        )
                         .child(grid),
                 )
                 .into_any_element(),

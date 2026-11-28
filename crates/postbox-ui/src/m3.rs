@@ -143,6 +143,10 @@ impl PostboxViewModel {
         self
     }
 
+    pub fn giphy_key_available(&self) -> bool {
+        self.m3.giphy_key_available
+    }
+
     pub fn set_giphy_key_available(&mut self, available: bool) {
         self.m3.giphy_key_available = available;
     }
@@ -785,6 +789,20 @@ impl PostboxViewModel {
         true
     }
 
+    pub fn open_reaction_picker_for_message(&mut self, chat: &ChatKey, msg_id: &str) -> bool {
+        self.resolve_emoji_recents_if_needed();
+        self.dismiss_all_modals();
+        self.m3.emoji_picker = Some(EmojiPickerState::open(
+            EmojiPickerMode::React {
+                chat: chat.clone(),
+                msg_id: msg_id.to_owned(),
+            },
+            &self.m3.emoji_recents,
+        ));
+        self.set_focus_raw(FocusTarget::EmojiPicker);
+        true
+    }
+
     pub fn open_insert_emoji_picker(&mut self) -> bool {
         self.dismiss_all_modals();
         self.resolve_emoji_recents_if_needed();
@@ -1273,14 +1291,18 @@ impl PostboxViewModel {
     }
 
     pub fn open_giphy_picker(&mut self) -> bool {
-        if !self.m3.giphy_key_available {
-            self.set_status_notice(GIPHY_MSG_NEEDS_KEY);
-            return false;
-        }
         let Some(target) = self.current_giphy_target() else {
             self.set_status_notice("Select a chat first");
             return false;
         };
+        if !self.m3.giphy_key_available {
+            self.dismiss_all_modals();
+            self.m3.giphy_preview_paths.clear();
+            self.m3.giphy_picker.begin(target, false, String::new());
+            self.set_focus_raw(FocusTarget::GiphyPicker);
+            self.set_status_notice(GIPHY_MSG_NEEDS_KEY);
+            return true;
+        }
         self.dismiss_all_modals();
         self.m3.giphy_preview_paths.clear();
         let gen_id = self

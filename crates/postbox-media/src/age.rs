@@ -35,7 +35,8 @@ fn parse_ascii_digits(bytes: &[u8]) -> Option<i64> {
     Some(val)
 }
 
-fn parse_civil_date(ts: &str) -> Option<(i64, i64, i64)> {
+/// Parses the leading `YYYY-MM-DD` of a timestamp, rejecting impossible civil dates.
+pub fn parse_civil_date(ts: &str) -> Option<(i64, i64, i64)> {
     let bytes = ts.as_bytes();
     if bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
         return None;

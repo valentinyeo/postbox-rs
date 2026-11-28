@@ -1989,13 +1989,17 @@ fn per_message_reactions_and_picker_keep_the_clicked_target() {
     let mut vm = PostboxViewModel::new(store, Keymap::postbox_defaults(), "test");
     vm.select_chat_key(&chat.key);
     vm.select_message_index(1);
-    vm.take_pending_sync_commands();
+    vm.take_emitted_sync_commands();
 
     assert!(vm.react_to_message_with_chip(&chat.key, "clicked", "👍", false));
-    assert!(vm.take_pending_sync_commands().iter().any(|cmd| matches!(
-        cmd, SyncCommand::ReactToMessage { chat: target, msg_id, emoji, .. }
-            if target == &chat.key && msg_id == "clicked" && emoji == "👍"
-    )));
+    assert!(
+        vm.take_emitted_sync_commands()
+            .into_iter()
+            .any(|cmd| matches!(
+                cmd, SyncCommand::ReactToMessage { chat: target, msg_id, emoji, .. }
+                    if target == chat.key && msg_id == "clicked" && emoji == "👍"
+            ))
+    );
     assert!(vm.open_insert_emoji_picker());
     assert!(vm.open_reaction_picker_for_message(&chat.key, "clicked"));
     assert_eq!(
@@ -2016,10 +2020,14 @@ fn per_message_reactions_and_picker_keep_the_clicked_target() {
         .to_owned();
     assert!(vm.activate_emoji_picker());
     assert!(vm.emoji_picker().is_none());
-    assert!(vm.take_pending_sync_commands().iter().any(|cmd| matches!(
-        cmd, SyncCommand::ReactToMessage { chat: target, msg_id, emoji: sent, .. }
-            if target == &chat.key && msg_id == "clicked" && sent == &emoji
-    )));
+    assert!(
+        vm.take_emitted_sync_commands()
+            .into_iter()
+            .any(|cmd| matches!(
+                cmd, SyncCommand::ReactToMessage { chat: target, msg_id, emoji: sent, .. }
+                    if target == chat.key && msg_id == "clicked" && sent == emoji
+            ))
+    );
 }
 
 #[test]
@@ -2038,7 +2046,7 @@ fn giphy_without_a_key_opens_instructions_then_can_search_after_key_discovery() 
     let mut vm = PostboxViewModel::new(store, Keymap::postbox_defaults(), "test");
     vm.select_chat_key(&chat.key);
     vm.open_insert_emoji_picker();
-    vm.take_pending_sync_commands();
+    vm.take_emitted_sync_commands();
 
     assert!(!vm.giphy_key_available());
     assert!(vm.open_giphy_picker());
@@ -2049,7 +2057,7 @@ fn giphy_without_a_key_opens_instructions_then_can_search_after_key_discovery() 
     assert_eq!(vm.status_notice(), Some(GIPHY_MSG_NEEDS_KEY));
     assert_eq!(vm.giphy_picker().empty_state_text(), GIPHY_MSG_NEEDS_KEY);
     assert!(
-        !vm.take_pending_sync_commands()
+        !vm.take_emitted_sync_commands()
             .iter()
             .any(|cmd| matches!(cmd, SyncCommand::SearchGiphy { .. }))
     );
@@ -2059,7 +2067,7 @@ fn giphy_without_a_key_opens_instructions_then_can_search_after_key_discovery() 
     assert!(vm.giphy_key_available());
     assert!(vm.submit_giphy_search());
     assert_eq!(vm.giphy_picker().status, GiphyStatus::Loading);
-    assert!(vm.take_pending_sync_commands().iter().any(|cmd| matches!(
+    assert!(vm.take_emitted_sync_commands().iter().any(|cmd| matches!(
         cmd, SyncCommand::SearchGiphy { query, target, .. }
             if query == "cats" && target.chat == chat.key
     )));

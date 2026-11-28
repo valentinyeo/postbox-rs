@@ -11,9 +11,9 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, Entity, FocusHandle, IntoElement, MouseButton, ObjectFit,
-    ParentElement as _, RenderImage, SharedString, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, Window, div, hsla, img, px, rgb,
+    AnyElement, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement, MouseButton,
+    ObjectFit, ParentElement as _, RenderImage, SharedString, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, Window, div, hsla, img, px, rgb,
 };
 use postbox_core::{ChatKey, Message, Provider};
 use postbox_media::decode::{
@@ -933,7 +933,9 @@ impl PostboxShell {
             let base_id = format!("{id_prefix}-md-{ix}-{block_ix}-{line_ix}-{span_ix}");
             match span {
                 postbox_media::mrkdwn::MrkdwnSpan::Text(text) => {
-                    parts.extend(self.render_slack_text_run(msg, text, style, emoji_ix, &base_id))
+                    parts.extend(self.render_slack_text_run(
+                        msg, ix, text, style, emoji_ix, &base_id,
+                    ))
                 }
                 postbox_media::mrkdwn::MrkdwnSpan::Bold(text) => {
                     parts.push(
@@ -987,6 +989,7 @@ impl PostboxShell {
     fn render_slack_text_run(
         &self,
         msg: &Message,
+        ix: usize,
         text: &str,
         style: BodyStyle,
         emoji_ix: &mut usize,
@@ -997,7 +1000,7 @@ impl PostboxShell {
         for (link_ix, segment) in split_text_and_links(text).into_iter().enumerate() {
             match segment {
                 TextSegment::Text(chunk) => {
-                    parts.extend(self.render_slack_emoji_text_run(msg, &chunk, style, emoji_ix))
+                    parts.extend(self.render_slack_emoji_text_run(msg, ix, &chunk, style, emoji_ix))
                 }
                 TextSegment::Link { display, target } => parts.push(self.render_link_span(
                     SharedString::from(format!("{base_id}-lnk{link_ix}")),
@@ -1018,6 +1021,7 @@ impl PostboxShell {
     fn render_slack_emoji_text_run(
         &self,
         msg: &Message,
+        ix: usize,
         text: &str,
         style: BodyStyle,
         emoji_ix: &mut usize,
@@ -1026,6 +1030,7 @@ impl PostboxShell {
             body_px,
             bubble_fg,
             id_prefix,
+            ..
         } = style;
         let team = msg.chat.account.as_str();
         let emoji_px = (body_px * 1.35).round().clamp(16.0, 28.0);

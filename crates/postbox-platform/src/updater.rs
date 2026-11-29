@@ -25,7 +25,30 @@
 
 use crate::PlatformError;
 use postbox_core::update::{UpdateAsset, digest_matches};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+
+/// Best-effort diagnostics; an oversized log is replaced on the next write.
+pub fn append_updater_log(data_dir: &Path, line: &str) {
+    let path = data_dir.join("updater.log");
+    let truncate = std::fs::metadata(&path).is_ok_and(|meta| meta.len() > 64 * 1024);
+    let file = if truncate {
+        std::fs::File::create(&path)
+    } else {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+    };
+    if let Ok(mut file) = file {
+        let unix_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let line = line.replace(['\r', '\n'], " ");
+        let _ = writeln!(file, "{unix_secs} {line}");
+    }
+}
 
 /// Suffix of the download before verification.
 pub const STAGED_SUFFIX: &str = ".staged";
@@ -558,6 +581,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn updater_log_creates_appends_and_replaces_an_oversized_file() {
+        let dir = temp_dir("log");
+        let path = dir.join("updater.log");
+        append_updater_log(&dir, "first check");
+        let first = std::fs::read_to_string(&path).unwrap();
+        let (timestamp, message) = first.trim_end().split_once(' ').unwrap();
+        assert!(timestamp.parse::<u64>().unwrap() > 0);
+        assert_eq!(message, "first check");
+
+        append_updater_log(&dir, "second check\nwith a newline");
+        let appended = std::fs::read_to_string(&path).unwrap();
+        assert!(appended.starts_with(&first));
+        assert_eq!(appended.lines().count(), 2);
+        assert!(appended.ends_with(" second check with a newline\n"));
+
+        std::fs::write(&path, vec![b'x'; 64 * 1024 + 1]).unwrap();
+        append_updater_log(&dir, "after truncation");
+        let truncated = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(truncated.lines().count(), 1);
+        assert!(truncated.ends_with(" after truncation\n"));
+        assert!(truncated.len() < 64 * 1024);
+
+        // A bad data directory must never turn logging into an updater failure.
+        append_updater_log(&path, "not a directory");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), truncated);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn asset_for(bytes: &[u8]) -> UpdateAsset {

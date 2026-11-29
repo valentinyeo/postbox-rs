@@ -41,10 +41,12 @@ impl GithubReleaseSource {
 
 impl ReleaseSource for GithubReleaseSource {
     fn fetch_manifest(&self) -> Result<UpdateManifest, UpdateError> {
-        let response =
-            self.client.get(&self.manifest_url).send().map_err(|err| {
-                UpdateError::Io(format!("cannot reach the update manifest: {err}"))
-            })?;
+        let response = self
+            .client
+            .get(&self.manifest_url)
+            .header(reqwest::header::CACHE_CONTROL, "no-cache")
+            .send()
+            .map_err(|err| UpdateError::Io(format!("cannot reach the update manifest: {err}")))?;
         if !response.status().is_success() {
             return Err(UpdateError::Io(format!(
                 "the update manifest returned HTTP {}",
@@ -111,6 +113,55 @@ mod tests {
     fn the_client_keeps_the_two_connection_pool_from_the_ram_diet() {
         assert!(GithubReleaseSource::new().is_ok());
         assert!(GithubReleaseSource::with_manifest_url("https://example.invalid/u.json").is_ok());
+    }
+
+    #[test]
+    fn manifest_requests_bypass_caches_even_after_a_redirect() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for redirect in [true, false] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut byte = [0];
+                while !request.ends_with(b"\r\n\r\n") {
+                    stream.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
+                assert!(
+                    request.contains("\r\ncache-control: no-cache\r\n"),
+                    "{request}"
+                );
+                if redirect {
+                    write!(
+                        stream,
+                        "HTTP/1.1 302 Found\r\nLocation: http://{address}/update.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .unwrap();
+                } else {
+                    let body = r#"{"tag":"v0.2.0"}"#;
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                }
+            }
+        });
+        let source =
+            GithubReleaseSource::with_manifest_url(format!("http://{address}/latest")).unwrap();
+        assert_eq!(
+            source.fetch_manifest().unwrap().tag().as_deref(),
+            Some("v0.2.0")
+        );
+        server.join().unwrap();
     }
 
     #[test]

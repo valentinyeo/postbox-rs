@@ -318,7 +318,7 @@ impl M7State {
     /// The manifest still advertises the release already staged, so nothing was downloaded.
     ///
     /// A manual check surfaces the card again and says why; a background tick stays quiet and
-    /// leaves a dismissed card dismissed, so the same release never nags every 15 minutes.
+    /// leaves a dismissed card dismissed, so the same release never nags on each tick.
     pub fn mark_already_staged(&mut self, tag: &str, notes: &str, manual: bool, now_ms: u64) {
         if self.staged_tag() != Some(tag) {
             self.mark_staged(tag, notes, now_ms);

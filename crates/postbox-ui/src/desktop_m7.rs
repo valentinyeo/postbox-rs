@@ -12,14 +12,15 @@ use crate::theme::ShadcnPalette;
 use crate::{FONT_MONO, FONT_SANS};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::{
-    AsyncWindowContext, Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Task, WeakEntity, Window, div, px,
-    rgb,
+    AsyncWindowContext, Context, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Task,
+    WeakEntity, Window, div, px, rgb,
 };
 use postbox_core::control::{ControlRequest, ControlResponse, decode_request, encode_response};
 use postbox_core::crash::ExitKind;
 use postbox_platform::control_pipe::Transport;
 use postbox_platform::os_integration::route_line;
+use postbox_platform::updater::append_updater_log;
 use postbox_platform::{LinkOutcome, exit_records::ExitRecordStore};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -32,9 +33,11 @@ pub const CONTROL_POLL_MS: u64 = 60;
 /// Longest queue of pending link lines kept before dropping the oldest.
 pub const MAX_PENDING_LINKS: usize = 16;
 /// Delay before the first automatic update check, so cold start stays untouched.
-pub const UPDATE_FIRST_CHECK_DELAY_MS: u64 = 20_000;
-/// Gap between automatic update checks. Zig checks every 15 minutes.
-pub const UPDATE_CHECK_INTERVAL_MS: u64 = 15 * 60 * 1000;
+pub const UPDATE_FIRST_CHECK_DELAY_MS: u64 = 10_000;
+/// Gap between automatic update checks.
+pub const UPDATE_CHECK_INTERVAL_MS: u64 = 2 * 60 * 1000;
+/// Minimum gap between checks when the window regains focus.
+pub const UPDATE_FOCUS_COOLDOWN_MS: u64 = 60_000;
 /// Width of the restart card, matching Zig's `update_card_layout.zig` compact card.
 pub const UPDATE_CARD_WIDTH_PX: f32 = 366.0;
 
@@ -344,6 +347,22 @@ impl PostboxShell {
         Some(())
     }
 
+    /// Checks on focus without disturbing cold start or repeating a recent check.
+    pub fn maybe_check_updates_on_focus(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.release_source.is_none() || self.vm.m7().busy() {
+            return false;
+        }
+        let ready = match self.last_update_check {
+            Some(last) => last.elapsed() >= Duration::from_millis(UPDATE_FOCUS_COOLDOWN_MS),
+            None => self.started_at.elapsed() >= Duration::from_millis(UPDATE_FIRST_CHECK_DELAY_MS),
+        };
+        if !ready {
+            return false;
+        }
+        self.start_update_cycle(cx, false);
+        true
+    }
+
     /// Runs one update cycle: check, download, verify and stage, all off the UI thread.
     ///
     /// Every cycle asks GitHub for the manifest, so a manual `Ctrl+K` check always sees a
@@ -375,6 +394,7 @@ impl PostboxShell {
         if !self.vm.m7_mut().begin_check(manual) {
             return;
         }
+        self.last_update_check = Some(std::time::Instant::now());
         let install_dir = self.install_dir.clone();
         let version = self.vm.version().to_owned();
         let current = postbox_core::update::Version::parse(&version)
@@ -403,6 +423,19 @@ impl PostboxShell {
 
     /// Folds one cycle into shell state. Background failures stay silent.
     pub fn apply_update_cycle(&mut self, outcome: UpdateCycleOutcome, manual: bool) {
+        let result = match &outcome {
+            UpdateCycleOutcome::UpToDate { .. } => "up_to_date".to_owned(),
+            UpdateCycleOutcome::AlreadyStaged { .. } => "already_staged".to_owned(),
+            UpdateCycleOutcome::Staged { staged, .. } => format!("staged({})", staged.tag),
+            UpdateCycleOutcome::Failed { reason } => format!("failed({reason})"),
+        };
+        append_updater_log(
+            self.vm.data_dir(),
+            &format!(
+                "check manual={manual} current={} -> {result}",
+                self.vm.version()
+            ),
+        );
         let now_ms = now_millis();
         match outcome {
             UpdateCycleOutcome::UpToDate { current } => {
@@ -485,12 +518,14 @@ impl PostboxShell {
         match postbox_platform::commit(&staged, native_replacer().as_ref()) {
             Ok(report) => {
                 let tag = staged.tag.clone();
+                append_updater_log(self.vm.data_dir(), &format!("commit({tag}) -> ok"));
                 self.vm.m7_mut().mark_installed(&tag);
                 match self
                     .relauncher
                     .relaunch(&report.installed_exe, &relaunch_args(&window_state))
                 {
                     Ok(()) => {
+                        append_updater_log(self.vm.data_dir(), "relaunch -> ok");
                         if let Some(note) = self.vm.m7().update_note.clone() {
                             self.vm.set_status_notice(note);
                         }
@@ -501,6 +536,10 @@ impl PostboxShell {
                         }
                     }
                     Err(err) => {
+                        append_updater_log(
+                            self.vm.data_dir(),
+                            &format!("relaunch -> failed({err})"),
+                        );
                         let message = format!(
                             "Update installed, but Postbox could not restart itself: {err}. Close and reopen Postbox to finish."
                         );
@@ -512,6 +551,10 @@ impl PostboxShell {
                 }
             }
             Err(err) => {
+                append_updater_log(
+                    self.vm.data_dir(),
+                    &format!("commit({}) -> failed({err})", staged.tag),
+                );
                 // Put the staged download back so the card can offer another try.
                 self.staged_update = Some(staged);
                 self.vm.m7_mut().mark_failed(&err.to_string(), true);
@@ -611,6 +654,37 @@ impl PostboxShell {
         };
         self.vm
             .notify_incoming(message, ts, window_focused, notifier.as_ref())
+    }
+
+    /// A staged update stays reachable even after the restart card is dismissed.
+    pub fn render_header_update_pill(
+        &self,
+        p: &ShadcnPalette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::AnyElement> {
+        let tag = self.vm.m7().staged_tag()?;
+        Some(
+            div()
+                .id("header-update-pill")
+                .test_support()
+                .aria_label(format!("Update {tag}"))
+                .h(px(26.0))
+                .px_2p5()
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(rgb(p.primary))
+                .text_color(rgb(p.primary_foreground))
+                .text_size(px(TYPE_TIME_PX))
+                .font_weight(FontWeight::MEDIUM)
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _event, window, cx| {
+                    this.request_update_restart(window, cx);
+                }))
+                .child(format!("Update {tag}"))
+                .into_any_element(),
+        )
     }
 
     /// The non-modal "Restart to update" card, once an update is staged.
@@ -1098,7 +1172,7 @@ mod update_scheduling_tests {
 
     #[test]
     fn the_check_cadence_matches_the_zig_schedule_and_keeps_cold_start_clear() {
-        assert_eq!(UPDATE_CHECK_INTERVAL_MS, 15 * 60 * 1000);
+        assert_eq!(UPDATE_CHECK_INTERVAL_MS, 2 * 60 * 1000);
         // A first check would otherwise land inside the cold-start measurement window.
         const { assert!(UPDATE_FIRST_CHECK_DELAY_MS >= 10_000) };
     }

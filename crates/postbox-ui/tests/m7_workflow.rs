@@ -455,8 +455,10 @@ fn a_staged_update_can_be_restarted_from_ctrl_k_and_esc_does_not_break_modals() 
         "the non-modal card survives a modal's Esc"
     );
 
-    // `Esc` with nothing modal hides the card for this session.
     vm.handle_escape();
+    assert!(vm.update_prompt().is_some());
+
+    assert!(vm.dismiss_update_prompt(), "only Later hides the card");
     assert!(vm.update_prompt().is_none());
     assert_eq!(vm.m7().staged_tag(), Some("v0.2.0"));
 

@@ -3696,11 +3696,6 @@ impl PostboxViewModel {
             self.refresh_chats();
             return;
         }
-        // The restart card is non-modal, so `Esc` only reaches it when nothing else is open,
-        // which keeps every modal's `Esc` behaviour unchanged.
-        if self.m7.dismiss_update_prompt() {
-            return;
-        }
         if self.focus == FocusTarget::Composer {
             self.focus = FocusTarget::ChatList;
         }
@@ -4638,6 +4633,23 @@ mod tests {
             persisted.view_order,
             vec!["slack:T1".to_owned(), "whatsapp:main".to_owned()]
         );
+    }
+
+    #[test]
+    fn escape_leaves_the_update_prompt_visible_and_later_dismisses_it() {
+        let mut vm = PostboxViewModel::new(seeded_store(), Keymap::postbox_defaults(), "0.1.0");
+        vm.m7_mut().mark_staged("v0.2.0", "", 1_000);
+        vm.set_focus(FocusTarget::Composer);
+
+        vm.handle_escape();
+        assert_eq!(vm.focus(), FocusTarget::ChatList);
+        assert!(vm.update_prompt().is_some());
+        vm.handle_escape();
+        assert!(vm.update_prompt().is_some());
+
+        assert!(vm.dismiss_update_prompt());
+        assert!(vm.update_prompt().is_none());
+        assert_eq!(vm.m7().staged_tag(), Some("v0.2.0"));
     }
 
     #[test]

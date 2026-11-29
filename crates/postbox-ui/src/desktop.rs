@@ -771,6 +771,7 @@ pub struct PostboxShell {
     pub(crate) staged_update: Option<postbox_platform::StagedUpdate>,
     /// Milestone 7: deferred first check plus the repeating background update loop.
     pub(crate) update_scheduler_task: Option<Task<()>>,
+    pub(crate) last_update_check: Option<Instant>,
     /// Milestone 7: how the restart click launches the installed build.
     pub(crate) relauncher: std::sync::Arc<dyn postbox_platform::Relauncher>,
 }
@@ -1024,6 +1025,7 @@ impl PostboxShell {
                 }
                 cx.notify();
             } else {
+                this.maybe_check_updates_on_focus(cx);
                 this.sync_gif_animation_timer(window, cx);
                 this.sync_dictation_meter_timer(window, cx);
             }
@@ -1124,6 +1126,7 @@ impl PostboxShell {
             release_source: None,
             staged_update: None,
             update_scheduler_task: None,
+            last_update_check: None,
             relauncher: std::sync::Arc::new(postbox_platform::ProcessRelauncher),
         };
         shell.refresh_visible_gpu_textures(window, cx);
@@ -3336,6 +3339,7 @@ impl PostboxShell {
                 .flex()
                 .items_center()
                 .gap_2()
+                .children(self.render_header_update_pill(p, cx))
                 .child(self.render_header_icon_button(
                     p,
                     HeaderButtonSpec {
@@ -9177,6 +9181,152 @@ mod desktop_tests {
     }
 
     #[gpui_kit::test]
+    fn focus_checks_respect_cold_start_busy_state_and_the_cooldown(cx: &mut TestAppContext) {
+        use crate::desktop_m7::{UPDATE_FIRST_CHECK_DELAY_MS, UPDATE_FOCUS_COOLDOWN_MS};
+        use std::time::Duration;
+
+        let (install_dir, _live) = install_fixture("update_focus");
+        let data_dir = unique_desktop_test_dir("update_focus_data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let source = std::sync::Arc::new(OfflineRelease {
+            attempts: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let launch_ctx = update_launch_ctx(&data_dir, source.clone());
+        let (_handle, shell, _recorder) = open_update_shell(cx, launch_ctx, install_dir.clone());
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            shell.update(cx, |this, cx| {
+                this.started_at = Instant::now();
+                assert!(!this.maybe_check_updates_on_focus(cx), "cold start stays clear");
+                assert!(this.last_update_check.is_none());
+                this.started_at -= Duration::from_millis(UPDATE_FIRST_CHECK_DELAY_MS + 1);
+                let source = this.release_source.take();
+                assert!(!this.maybe_check_updates_on_focus(cx), "no source, no check");
+                this.release_source = source;
+                assert!(this.maybe_check_updates_on_focus(cx), "first eligible focus checks");
+                assert!(this.last_update_check.is_some());
+                // Even an expired cooldown cannot start a second in-flight check.
+                this.last_update_check =
+                    Some(Instant::now() - Duration::from_millis(UPDATE_FOCUS_COOLDOWN_MS + 1));
+                assert!(!this.maybe_check_updates_on_focus(cx), "already busy");
+            });
+        });
+        settle_update_cycle(cx, &shell);
+        assert_eq!(source.attempts.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        cx.update(|cx| {
+            shell.update(cx, |this, cx| {
+                this.last_update_check = Some(Instant::now());
+                assert!(!this.maybe_check_updates_on_focus(cx), "inside cooldown");
+                this.last_update_check =
+                    Some(Instant::now() - Duration::from_millis(UPDATE_FOCUS_COOLDOWN_MS + 1));
+                assert!(this.maybe_check_updates_on_focus(cx), "cooldown elapsed");
+            });
+        });
+        settle_update_cycle(cx, &shell);
+        assert_eq!(source.attempts.load(std::sync::atomic::Ordering::Relaxed), 2);
+        cx.update(|cx| {
+            shell.update(cx, |this, cx| {
+                assert!(!this.maybe_check_updates_on_focus(cx), "the new check resets cooldown");
+            });
+        });
+
+        let _ = std::fs::remove_dir_all(&install_dir);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[gpui_kit::test]
+    fn the_header_pill_survives_escape_and_later_and_restarts_the_update(cx: &mut TestAppContext) {
+        let (install_dir, live) = install_fixture("update_pill");
+        let data_dir = unique_desktop_test_dir("update_pill_data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let archive = b"release installed from header".to_vec();
+        let source = std::sync::Arc::new(MovingRelease::new("v0.2.0", &archive));
+        let launch_ctx = update_launch_ctx(&data_dir, source);
+        let (handle, shell, recorder) = open_update_shell(cx, launch_ctx, install_dir.clone());
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("header-update-pill").is_none());
+            shell.update(cx, |this, cx| this.start_update_cycle(cx, false));
+        })
+        .unwrap();
+        settle_update_cycle(cx, &shell);
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("header-update-pill").label(), Some("Update v0.2.0"));
+            window.press("escape", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("update-ready-card").is_some(), "Esc keeps the offer");
+            assert!(window.try_find("header-update-pill").is_some());
+            window.click("update-ready-later", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("update-ready-card").is_none());
+            assert!(window.try_find("header-update-pill").is_some(), "Later keeps the pill");
+            assert_eq!(std::fs::read(&live).unwrap(), b"installed build");
+            window.click("header-update-pill", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(std::fs::read(&live).unwrap(), archive);
+        let calls = recorder.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, live);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("header-update-pill").is_none(), "installed, no pill");
+        })
+        .unwrap();
+        let log = std::fs::read_to_string(data_dir.join("updater.log")).unwrap();
+        assert!(log.contains("check manual=false current=0.1.0 -> staged(v0.2.0)"), "{log}");
+        assert!(log.contains("commit(v0.2.0) -> ok"), "{log}");
+        assert!(log.contains("relaunch -> ok"), "{log}");
+
+        let _ = std::fs::remove_dir_all(&install_dir);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[gpui_kit::test]
+    fn a_missing_staged_executable_logs_the_commit_failure(cx: &mut TestAppContext) {
+        let (install_dir, live) = install_fixture("update_commit_log");
+        let data_dir = unique_desktop_test_dir("update_commit_log_data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let source = std::sync::Arc::new(MovingRelease::new("v0.2.0", b"new build"));
+        let launch_ctx = update_launch_ctx(&data_dir, source);
+        let (handle, shell, recorder) = open_update_shell(cx, launch_ctx, install_dir.clone());
+        cx.run_until_parked();
+        cx.update(|cx| {
+            shell.update(cx, |this, cx| this.start_update_cycle(cx, false));
+        });
+        settle_update_cycle(cx, &shell);
+        std::fs::remove_file(install_dir.join("postbox.exe.staged.exe")).unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("header-update-pill", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(std::fs::read(&live).unwrap(), b"installed build");
+        assert!(recorder.calls().is_empty());
+        let log = std::fs::read_to_string(data_dir.join("updater.log")).unwrap();
+        assert!(log.contains("commit(v0.2.0) -> failed("), "{log}");
+        assert!(!log.contains("relaunch ->"), "{log}");
+
+        let _ = std::fs::remove_dir_all(&install_dir);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[gpui_kit::test]
     fn auto_check_stages_the_download_and_offers_the_restart_card(cx: &mut TestAppContext) {
         let (install_dir, live) = install_fixture("update_auto");
         let data_dir = unique_desktop_test_dir("update_auto_data");
@@ -10050,7 +10200,7 @@ mod desktop_tests {
         cx.run_until_parked();
         assert_eq!(source.downloads(), 1);
 
-        // The next 15 minute tick sees the same tag: it must not move 12.8 MB again, and a
+        // The next 2 minute tick sees the same tag: it must not move 12.8 MB again, and a
         // dismissed card stays dismissed.
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -10081,6 +10231,9 @@ mod desktop_tests {
             );
         })
         .unwrap();
+
+        let log = std::fs::read_to_string(data_dir.join("updater.log")).unwrap();
+        assert!(log.contains("check manual=false current=0.1.0 -> already_staged"), "{log}");
 
         let _ = std::fs::remove_dir_all(&install_dir);
         let _ = std::fs::remove_dir_all(&data_dir);
@@ -10134,6 +10287,9 @@ mod desktop_tests {
             assert!(card.note.contains("dns lookup failed"), "{}", card.note);
         });
 
+        let log = std::fs::read_to_string(data_dir.join("updater.log")).unwrap();
+        assert!(log.contains("check manual=true current=0.1.0 -> failed(dns lookup failed)"), "{log}");
+
         let _ = std::fs::remove_dir_all(&install_dir);
         let _ = std::fs::remove_dir_all(&data_dir);
     }
@@ -10178,6 +10334,9 @@ mod desktop_tests {
             assert!(!card.is_error(), "nothing failed, so no destructive border");
             assert!(card.note.contains("newest version"), "{}", card.note);
         });
+
+        let log = std::fs::read_to_string(data_dir.join("updater.log")).unwrap();
+        assert!(log.contains("check manual=true current=0.1.0 -> up_to_date"), "{log}");
 
         let _ = std::fs::remove_dir_all(&install_dir);
         let _ = std::fs::remove_dir_all(&data_dir);
@@ -10244,6 +10403,9 @@ mod desktop_tests {
                 card.note
             );
         });
+
+        let log = std::fs::read_to_string(data_dir.join("updater.log")).unwrap();
+        assert!(log.contains("relaunch -> failed(process creation was denied)"), "{log}");
 
         let _ = std::fs::remove_dir_all(&install_dir);
         let _ = std::fs::remove_dir_all(&data_dir);

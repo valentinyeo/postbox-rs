@@ -222,6 +222,9 @@ impl PostboxShell {
             .flex()
             .flex_col()
             .gap_0p5()
+            // The menu is opaque and floats over the timeline, so a click inside it must never
+            // reach a message, a link or an image behind the popup. Scroll passes through.
+            .block_mouse_except_scroll()
             // Clicks inside the menu belong to the menu, so they never reach the root's
             // outside-click handler that would close it.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

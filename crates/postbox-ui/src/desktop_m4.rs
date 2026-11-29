@@ -1,7 +1,7 @@
 //! Milestone 4 GPUI + `gpui-kit` desktop views:
 //! - Persistent top voice playback bar (`voice-playback-bar`, rendered ONLY while active -> 0% idle)
 //! - Voice-note waveform pill (play/pause zone, `1x`/`1.5x`/`2x` speed zone, clickable waveform scrubber, `m:ss` clock, `"✓ played"`, inline `Ctrl+T` transcript toggle & body)
-//! - `Ctrl+Shift+M` live 64-bar recording strip (`voice-recording-strip`, `PostboxVoiceRecording` key context)
+//! - `Ctrl+Shift+M` inline 16-bar recording pill (`voice-recording-strip`, `PostboxVoiceRecording` key context)
 
 use crate::desktop::{PostboxShell, RADIUS_BUBBLE_PX, RADIUS_CHIP_PX};
 use crate::geometry::TYPE_LABEL_PX;

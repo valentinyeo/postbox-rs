@@ -90,6 +90,18 @@ pub const COMPOSER_MENU_WIDTH_PX: f32 = 244.0;
 /// Extra bottom clearance on the newest timeline row, so the newest message scrolls
 /// fully clear of the floating composer instead of sliding underneath it.
 pub const TIMELINE_FLOAT_CLEARANCE_PX: f32 = 96.0;
+/// The taller clearance the newest row asks for while the composer card carries a reply
+/// preview or a staged attachment strip above its textarea.
+pub const TIMELINE_FLOAT_CLEARANCE_TALL_PX: f32 = 156.0;
+
+/// Bottom clearance the newest timeline row carries for the current composer height.
+pub fn timeline_float_clearance_px(composer_is_tall: bool) -> f32 {
+    if composer_is_tall {
+        TIMELINE_FLOAT_CLEARANCE_TALL_PX
+    } else {
+        TIMELINE_FLOAT_CLEARANCE_PX
+    }
+}
 
 /// Two-letter provider tag for a rail tab, matching the wireframe rail glyphs.
 pub fn rail_provider_badge(provider: Provider) -> &'static str {
@@ -2909,9 +2921,14 @@ impl PostboxShell {
         if ix + 1 == self.vm.timeline_items().len() {
             // The floating composer overlays the timeline, so the newest row carries a
             // bottom clearance and scrolls fully clear of it instead of hiding under it.
+            // A reply preview or a staged attachment strip makes the card taller, so the
+            // clearance grows with it and the newest message stays visible.
+            let composer_is_tall = self.vm.reply_to_msg_id().is_some()
+                || !self.vm.staged_attachments().is_empty();
+            let clearance = timeline_float_clearance_px(composer_is_tall);
             div()
                 .w_full()
-                .pb(px(TIMELINE_FLOAT_CLEARANCE_PX))
+                .pb(px(clearance))
                 .child(row)
                 .into_any_element()
         } else {
@@ -4275,6 +4292,10 @@ impl Render for PostboxShell {
             .flex_1()
             .w_full()
             .with_bottom_fade(rgb(p.background))
+            // The floating composer card already sits over the bottom edge of the timeline,
+            // so the scroller's own bottom-center jump button would be trapped behind it.
+            // The chat header keeps its Jump to latest button.
+            .jump_button(false)
             .into_any_element()
         };
 
@@ -4335,6 +4356,22 @@ impl Render for PostboxShell {
         }
 
         composer_section = composer_section
+            // The card is opaque, so a click on its textarea, its buttons or its own padding
+            // must never reach a message, a link, an image or the scroller underneath. The
+            // transparent side margins live on the `composer-anchor` wrapper, so they stay
+            // pass-through and clicks outside the card still hit the timeline.
+            .block_mouse_except_scroll()
+            // The `+` button and the `+` menu stop propagation, so a left click that lands
+            // anywhere else on the card closes an open menu.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _window, cx| {
+                    if this.composer_menu_open {
+                        this.close_composer_menu();
+                        cx.notify();
+                    }
+                }),
+            )
             .on_action(cx.listener(|this, _: &PasteImage, window, cx| {
                 let plat = NativePlatform::default();
                 let payload = plat
@@ -5964,6 +6001,44 @@ mod desktop_tests {
             window.render_frame(cx);
             assert!(window.try_find("composer-plus-menu").is_none());
             assert!(!shell.read(cx).composer_menu_open);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn clicking_the_composer_card_closes_an_open_plus_menu(cx: &mut TestAppContext) {
+        let (handle, shell) = open_shell(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("composer-plus-btn", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("composer-plus-menu").is_some());
+            // A click on the card, away from the `+` button and the menu, closes the menu
+            // instead of falling through to the timeline behind the floating card.
+            window.click("composer-container", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("composer-plus-menu").is_none());
+            assert!(!shell.read(cx).composer_menu_open);
+            // The `+` button still toggles the menu open again on the next click.
+            window.click("composer-plus-btn", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("composer-plus-menu").is_some());
+            assert!(shell.read(cx).composer_menu_open);
         })
         .unwrap();
     }

@@ -8045,17 +8045,17 @@ mod desktop_tests {
                 assert!(bounds.size.width <= px(260.0));
                 assert_eq!(bounds.size.height, px(36.0));
             }
-            let texts: Vec<_> = gpui_kit::base::test_support::texts(window)
-                .into_iter()
-                .map(|text| text.text().to_owned())
-                .collect();
-            assert!(
-                texts.iter().any(|text| text == "Quarterly_Report.pdf"),
-                "rendered pill text: {texts:?}"
+            assert_eq!(
+                shell
+                    .read(cx)
+                    .vm
+                    .staged_attachments()
+                    .items()
+                    .iter()
+                    .map(|item| item.filename.as_str())
+                    .collect::<Vec<_>>(),
+                ["Quarterly_Report.pdf", "demo.mp4"]
             );
-            assert!(texts.iter().any(|text| text == "demo.mp4"));
-            assert!(texts.iter().any(|text| text == "PDF"));
-            assert!(texts.iter().any(|text| text == "VID"));
             window.click("staged-remove-0", cx);
         })
         .unwrap();

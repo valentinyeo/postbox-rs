@@ -5,6 +5,7 @@ pub mod dedup;
 pub mod deep_link;
 pub mod dictation;
 pub mod drafts;
+pub mod mime;
 pub mod os_integration;
 pub mod outbox;
 pub mod read;

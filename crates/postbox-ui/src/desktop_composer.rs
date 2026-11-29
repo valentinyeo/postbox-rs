@@ -9,8 +9,9 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div, px, rgb,
+    AnyElement, Context, ExternalPaths, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
+    div, px, rgb,
 };
 
 /// Blue circle behind the `Add GIF` menu badge.
@@ -208,6 +209,7 @@ impl PostboxShell {
             "Switch to Slack view"
         };
 
+        let drop_accent = p.primary;
         div()
             .id("composer-plus-menu")
             .test_support()
@@ -225,6 +227,15 @@ impl PostboxShell {
             // The menu is opaque and floats over the timeline, so a click inside it must never
             // reach a message, a link or an image behind the popup. Scroll passes through.
             .block_mouse_except_scroll()
+            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                cx.stop_propagation();
+                this.close_composer_menu();
+                this.vm.stage_dropped_files(paths.paths());
+                this.sync_after_vm_change(window, cx);
+            }))
+            .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                style.border_color(rgb(drop_accent))
+            })
             // Clicks inside the menu belong to the menu, so they never reach the root's
             // outside-click handler that would close it.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

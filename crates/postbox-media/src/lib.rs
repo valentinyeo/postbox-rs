@@ -55,6 +55,8 @@ pub enum MediaError {
     PixelBudgetExceeded,
     #[error("file_too_large")]
     FileTooLarge,
+    #[error("not_a_file")]
+    NotAFile,
     #[error("unsupported_format")]
     UnsupportedFormat,
     #[error("decode_failed: {0}")]

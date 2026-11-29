@@ -428,6 +428,9 @@ impl StagedAttachments {
         if self.items.len() >= STAGED_ATTACHMENTS_CAPACITY {
             return Err(MediaError::CapacityFull);
         }
+        if bytes.len() as u64 > postbox_core::outbox::MAX_FILE_BYTES {
+            return Err(MediaError::FileTooLarge);
+        }
         std::fs::create_dir_all(paste_dir)?;
         let seq = PASTE_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
         let safe_ext =
@@ -469,8 +472,14 @@ impl StagedAttachments {
         source_path: &Path,
     ) -> Result<&StagedAttachment, MediaError> {
         self.guard_chat_match(chat);
+        if self.items.len() >= STAGED_ATTACHMENTS_CAPACITY {
+            return Err(MediaError::CapacityFull);
+        }
         let meta = std::fs::metadata(source_path)?;
-        if meta.len() > crate::MAX_AUTO_BYTES {
+        if !meta.is_file() {
+            return Err(MediaError::NotAFile);
+        }
+        if meta.len() > postbox_core::outbox::MAX_FILE_BYTES {
             return Err(MediaError::FileTooLarge);
         }
         let bytes = std::fs::read(source_path)?;
@@ -718,6 +727,99 @@ mod tests {
         let mut bad = make_v5_dib_with_duplicate_mask(true);
         bad[44..48].copy_from_slice(&0x00FF_0000u32.to_le_bytes()); // overlaps R
         assert!(matches!(dib_to_rgba(&bad), Err(MediaError::InvalidDib)));
+    }
+
+    #[test]
+    fn disk_staging_accepts_documents_videos_and_decodable_images_only_as_images() {
+        let dir = std::env::temp_dir().join(format!(
+            "postbox_disk_staging_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let chat = ChatKey::new(Provider::Whatsapp, "main", "a@s.whatsapp.net");
+        let png = encode_png(2, 2, &[120u8; 16]).unwrap();
+        let mut staged = StagedAttachments::new();
+        for (name, bytes, is_image) in [
+            ("report.pdf", b"%PDF-1.7".as_slice(), false),
+            ("demo.mp4", b"video-bytes".as_slice(), false),
+            ("photo.png", png.as_slice(), true),
+            ("broken.png", b"not-an-image".as_slice(), false),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let item = staged.stage_disk_file(&chat, &dir.join("paste"), &path).unwrap();
+            assert_eq!(item.is_image, is_image, "{name}");
+            assert_eq!(item.thumb.is_some(), is_image, "{name}");
+            assert_eq!(item.filename, name);
+            assert_eq!(std::fs::read(&item.path).unwrap(), bytes);
+        }
+        assert_eq!(staged.len(), 4);
+        staged.discard_all();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stage_bytes_keeps_arbitrary_file_extensions_without_image_previews() {
+        let dir = std::env::temp_dir().join(format!(
+            "postbox_stage_extensions_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let chat = ChatKey::new(Provider::Whatsapp, "main", "a@s.whatsapp.net");
+        let mut staged = StagedAttachments::new();
+        for ext in [
+            "pdf", "mp4", "mov", "webm", "mkv", "mp3", "wav", "ogg", "docx", "xlsx", "pptx",
+            "txt", "csv", "json", "zip", "unknown",
+        ] {
+            let name = format!("attachment.{ext}");
+            let item = staged.stage_bytes(&chat, &dir, &name, ext, b"file-bytes").unwrap();
+            assert!(!item.is_image, "{ext}");
+            assert!(item.thumb.is_none());
+            assert_eq!(item.path.extension().unwrap(), ext);
+            staged.discard_all();
+        }
+        let oversized = vec![0; postbox_core::outbox::MAX_FILE_BYTES as usize + 1];
+        assert!(matches!(
+            staged.stage_bytes(&chat, &dir, "large.bin", "bin", &oversized),
+            Err(MediaError::FileTooLarge)
+        ));
+        assert!(staged.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn disk_staging_rejects_directories_and_files_above_outbox_limit() {
+        let dir = std::env::temp_dir().join(format!(
+            "postbox_disk_rejections_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let chat = ChatKey::new(Provider::Whatsapp, "main", "a@s.whatsapp.net");
+        let mut staged = StagedAttachments::new();
+        assert!(matches!(
+            staged.stage_disk_file(&chat, &dir.join("paste"), &dir),
+            Err(MediaError::NotAFile)
+        ));
+        let path = dir.join("too-large.mp4");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(postbox_core::outbox::MAX_FILE_BYTES + 1)
+            .unwrap();
+        assert!(matches!(
+            staged.stage_disk_file(&chat, &dir.join("paste"), &path),
+            Err(MediaError::FileTooLarge)
+        ));
+        assert!(staged.is_empty());
+        assert!(!dir.join("paste").exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -406,7 +406,7 @@ pub fn encode_send_file_multipart(
     let mime = if req.ptt {
         "audio/ogg"
     } else {
-        "application/octet-stream"
+        postbox_core::mime::mime_type_for_filename(&wire_name)
     };
 
     let mut body = Vec::with_capacity(req.bytes.len() + 512);
@@ -451,6 +451,40 @@ pub fn encode_send_file_multipart(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multipart_infers_file_mime_types_and_preserves_voice_notes() {
+        for (filename, ptt, expected) in [
+            ("report.pdf", false, "application/pdf"),
+            ("demo.mp4", false, "video/mp4"),
+            ("photo.png", false, "image/png"),
+            ("PHOTO.JPEG", false, "image/jpeg"),
+            ("audio.ogg", false, "audio/ogg"),
+            ("voice.ogg", true, "audio/ogg"),
+            ("ignored.bin", true, "audio/ogg"),
+            ("unknown.bin", false, "application/octet-stream"),
+            ("no-extension", false, "application/octet-stream"),
+        ] {
+            let (_, body) = encode_send_file_multipart(
+                &SendFileRequest {
+                    chat: "whatsapp:p:1@s.whatsapp.net",
+                    text: "",
+                    reply_to: "",
+                    client_id: "0123456789abcdef0123456789abcdef",
+                    ptt,
+                    filename,
+                    bytes: b"file-bytes",
+                },
+                "fedcba9876543210fedcba9876543210",
+            )
+            .unwrap();
+            let body = String::from_utf8(body).unwrap();
+            assert!(body.contains(&format!("Content-Type: {expected}\r\n\r\n")), "{filename}");
+            if ptt {
+                assert!(body.contains("filename=\"voice.ogg\""));
+            }
+        }
+    }
 
     #[test]
     fn chats_requests_preserve_unfiltered_paths_and_scope_by_provider() {

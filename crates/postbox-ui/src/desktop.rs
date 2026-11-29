@@ -2923,8 +2923,8 @@ impl PostboxShell {
             // bottom clearance and scrolls fully clear of it instead of hiding under it.
             // A reply preview or a staged attachment strip makes the card taller, so the
             // clearance grows with it and the newest message stays visible.
-            let composer_is_tall = self.vm.reply_to_msg_id().is_some()
-                || !self.vm.staged_attachments().is_empty();
+            let composer_is_tall =
+                self.vm.reply_to_msg_id().is_some() || !self.vm.staged_attachments().is_empty();
             let clearance = timeline_float_clearance_px(composer_is_tall);
             div()
                 .w_full()

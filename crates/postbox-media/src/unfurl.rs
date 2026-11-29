@@ -643,7 +643,7 @@ pub fn is_stream_url_allowed(url_str: &str) -> bool {
     false
 }
 
-/// Decodes common HTML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&#39;`, `&apos;`) safely.
+/// Decodes common named HTML entities and bounded decimal or hex character references safely.
 pub fn decode_html_entities(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
@@ -667,14 +667,45 @@ pub fn decode_html_entities(input: &str) -> String {
                 out.push('"');
                 i += 6;
                 continue;
-            } else if rest.starts_with("&#39;") {
-                out.push('\'');
-                i += 5;
-                continue;
             } else if rest.starts_with("&apos;") {
                 out.push('\'');
                 i += 6;
                 continue;
+            } else if rest.starts_with("&nbsp;") {
+                out.push(' ');
+                i += 6;
+                continue;
+            } else if let Some(numeric) = rest.strip_prefix("&#") {
+                let (digits, radix, limit) = if let Some(hex) = numeric
+                    .strip_prefix('x')
+                    .or_else(|| numeric.strip_prefix('X'))
+                {
+                    (hex, 16, 6)
+                } else {
+                    (numeric, 10, 7)
+                };
+                let len = digits
+                    .bytes()
+                    .take(limit + 1)
+                    .take_while(|b| {
+                        if radix == 16 {
+                            b.is_ascii_hexdigit()
+                        } else {
+                            b.is_ascii_digit()
+                        }
+                    })
+                    .count();
+                if len > 0
+                    && len <= limit
+                    && digits.as_bytes().get(len) == Some(&b';')
+                    && let Ok(value) = u32::from_str_radix(&digits[..len], radix)
+                    && let Some(ch) = char::from_u32(value)
+                    && (!ch.is_control() || ch.is_whitespace())
+                {
+                    out.push(ch);
+                    i += rest.len() - digits.len() + len + 1;
+                    continue;
+                }
             }
         }
         let ch = input[i..].chars().next().unwrap();
@@ -1376,6 +1407,62 @@ mod tests {
         assert!(!is_stream_url_allowed(
             "https://evil.com/?x=.googlevideo.com"
         ));
+    }
+
+    #[test]
+    fn html_entities_decode_named_decimal_and_hex_references() {
+        for (input, expected) in [
+            ("Menus | Rosa&#039;s Thai", "Menus | Rosa's Thai"),
+            ("&#39;&#x27;&#X27;&#8217;&#x2019;", "'''’’"),
+            (
+                "Cats&nbsp;&amp;&nbsp;Dogs &lt;3 &quot;hi&quot;&apos;",
+                "Cats & Dogs <3 \"hi\"'",
+            ),
+            ("&#9;&#10;&#13;&#32;", "\t\n\r "),
+            ("&#0000039;&#x000027;", "''"),
+            ("&#128512;&#x1F600;", "😀😀"),
+            ("é&#039;ไทย", "é'ไทย"),
+        ] {
+            assert_eq!(decode_html_entities(input), expected, "{input}");
+        }
+        assert_eq!(
+            scrape_og_meta(
+                r#"<meta property="og:title" content="Menus | Rosa&#039;s Thai">"#,
+                "og:title"
+            )
+            .as_deref(),
+            Some("Menus | Rosa's Thai")
+        );
+    }
+
+    #[test]
+    fn invalid_html_entities_pass_through_literally() {
+        for input in [
+            "&#;",
+            "&#x;",
+            "&#X;",
+            "&#39",
+            "&#x27",
+            "&#-39;",
+            "&#+39;",
+            "&#x+27;",
+            "&#3z;",
+            "&#xGG;",
+            "&#00000039;",
+            "&#x0000027;",
+            "&#1114112;",
+            "&#x110000;",
+            "&#55296;",
+            "&#xDFFF;",
+            "&#0;",
+            "&#x1F;",
+            "&#127;",
+            "&#é;",
+            "&unknown;",
+            "&",
+        ] {
+            assert_eq!(decode_html_entities(input), input);
+        }
     }
 
     #[test]

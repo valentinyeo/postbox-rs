@@ -2245,6 +2245,7 @@ impl PostboxShell {
         id_prefix: &str,
         ix: usize,
         shell: Entity<Self>,
+        pane_width: f32,
     ) -> AnyElement {
         let p = ShadcnPalette::for_choice(self.vm.theme());
         let scale = self.vm.font_scale().percent();
@@ -2263,6 +2264,7 @@ impl PostboxShell {
         );
         // A thread row is a narrow column: its media, cards and quote strips must stay inside it.
         let narrow = id_prefix == "thread";
+        let beside_bubble = !slack_style && !narrow && pane_width >= CHAT_COLUMN_MAX_WIDTH_PX;
 
         match item {
             TimelineItem::DateDivider { date_label } => {
@@ -2788,9 +2790,9 @@ impl PostboxShell {
                     .test_support()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .flex()
-                    .flex_wrap()
+                    .flex_shrink_0()
+                    .when(!beside_bubble, |el| el.flex_wrap().max_w_full())
                     .items_center()
-                    .max_w_full()
                     .p_0p5()
                     .rounded(px(RADIUS_CHIP_PX))
                     .bg(rgb(p.popover))
@@ -2871,15 +2873,6 @@ impl PostboxShell {
                             .when(message.from_me, |el| el.items_end())
                             .when(!message.from_me, |el| el.items_start())
                     })
-                    .when(!message.deleted, |el| {
-                        el.child(
-                            div()
-                                .max_w_full()
-                                .min_w_0()
-                                .when(slack_style, |el| el.pl(px(SLACK_AVATAR_GUTTER_PX)))
-                                .child(reaction_bar),
-                        )
-                    })
                     .child(bubble);
                 if let Some(chips) = self.render_reaction_chips(message, &p, ix, id_prefix, &shell)
                 {
@@ -2892,7 +2885,8 @@ impl PostboxShell {
                 } else {
                     message_group_spacing(*grouped_with_prev, *grouped_with_next)
                 };
-                let row = div()
+                let mut row = div()
+                    .relative()
                     .when(!message.deleted, |el| el.group(group_name.clone()))
                     .w_full()
                     .min_w_0()
@@ -2906,18 +2900,56 @@ impl PostboxShell {
                     .pb(px(bottom_pb))
                     .flex()
                     .when(!slack_style && message.from_me, |el| el.justify_end())
-                    .when(slack_style || !message.from_me, |el| el.justify_start())
-                    .child(bubble_column);
+                    .when(slack_style || !message.from_me, |el| el.justify_start());
+                if message.deleted {
+                    row = row.child(bubble_column);
+                } else if beside_bubble {
+                    let anchor = div()
+                        .relative()
+                        .w(px(0.0))
+                        .h(px(0.0))
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .when(message.from_me, |el| el.right(px(8.0)))
+                                .when(!message.from_me, |el| el.left(px(8.0)))
+                                .child(reaction_bar),
+                        );
+                    row = if message.from_me {
+                        row.child(anchor).child(bubble_column)
+                    } else {
+                        row.child(bubble_column).child(anchor)
+                    };
+                } else {
+                    row = row.child(bubble_column).child(
+                        reaction_bar
+                            .absolute()
+                            .top(px(top_pt))
+                            .when(slack_style, |el| el.right(px(TIMELINE_ROW_INSET_PX)))
+                            .when(!slack_style && message.from_me, |el| el.left(px(16.0)))
+                            .when(!slack_style && !message.from_me, |el| el.right(px(16.0))),
+                    );
+                }
                 row.into_any_element()
             }
         }
     }
 
-    fn render_timeline_row(&self, ix: usize, shell: Entity<Self>) -> AnyElement {
+    fn render_timeline_row(&self, ix: usize, shell: Entity<Self>, window: &Window) -> AnyElement {
         let Some(item) = self.vm.timeline_items().get(ix) else {
             return div().into_any_element();
         };
-        let row = self.render_timeline_item(item, "msg", ix, shell);
+        let pane_width = f32::from(window.viewport_size().width)
+            - VIEW_RAIL_WIDTH_PX
+            - SIDEBAR_WIDTH_PX
+            - if self.vm.thread_panel().is_some() {
+                THREAD_PANEL_WIDTH_PX
+            } else {
+                0.0
+            };
+        let row = self.render_timeline_item(item, "msg", ix, shell, pane_width);
         if ix + 1 == self.vm.timeline_items().len() {
             // The floating composer overlays the timeline, so the newest row carries a
             // bottom clearance and scrolls fully clear of it instead of hiding under it.
@@ -2972,7 +3004,7 @@ impl PostboxShell {
         } else {
             None
         };
-        let row = self.render_timeline_item(item, "thread", ix, shell);
+        let row = self.render_timeline_item(item, "thread", ix, shell, THREAD_PANEL_WIDTH_PX);
         match sep_label {
             Some(label) => {
                 let p = ShadcnPalette::for_choice(self.vm.theme());
@@ -3443,6 +3475,7 @@ impl PostboxShell {
         )
         .flex_1()
         .w_full()
+        .with_row_style(gpui_kit::StyleRefinement::default().pb_0())
         .with_bottom_fade(rgb(p.background));
 
         // The dock mirrors the main composer dock shape for shape: the same 12px outer
@@ -4283,14 +4316,18 @@ impl Render for PostboxShell {
             MessageScroller::new(
                 "message-timeline",
                 self.timeline_state.clone(),
-                move |ix, _window, cx| {
-                    shell_for_timeline
-                        .read(cx)
-                        .render_timeline_row(ix, shell_for_timeline.clone())
+                move |ix, window, cx| {
+                    shell_for_timeline.read(cx).render_timeline_row(
+                        ix,
+                        shell_for_timeline.clone(),
+                        window,
+                    )
                 },
             )
             .flex_1()
             .w_full()
+            // Message rows own group spacing; the scroller's default adds a gap to every row.
+            .with_row_style(gpui_kit::StyleRefinement::default().pb_0())
             .with_bottom_fade(rgb(p.background))
             // The floating composer card already sits over the bottom edge of the timeline,
             // so the scroller's own bottom-center jump button would be trapped behind it.
@@ -5405,6 +5442,14 @@ mod desktop_tests {
         cx: &mut TestAppContext,
         launch_ctx: PostboxLaunchContext,
     ) -> (WindowHandle<Root>, Entity<PostboxShell>) {
+        open_shell_with_ctx_at_width(cx, launch_ctx, 1200.0)
+    }
+
+    fn open_shell_with_ctx_at_width(
+        cx: &mut TestAppContext,
+        launch_ctx: PostboxLaunchContext,
+        width: f32,
+    ) -> (WindowHandle<Root>, Entity<PostboxShell>) {
         let keymap = launch_ctx.keymap.clone();
         cx.update(|cx| {
             gpui_kit::init(cx);
@@ -5416,7 +5461,7 @@ mod desktop_tests {
         cx.update(|cx| {
             let bounds = Bounds {
                 origin: Point::default(),
-                size: size(px(1200.0), px(800.0)),
+                size: size(px(width), px(800.0)),
             };
             let (window, shell) = gpui_kit::open_window(
                 WindowOptions {
@@ -7169,95 +7214,205 @@ mod desktop_tests {
     fn per_message_reaction_controls_use_the_clicked_message(cx: &mut TestAppContext) {
         use postbox_media::emoji::EmojiPickerMode;
 
-        let (bridge, worker) = create_sync_bridge();
-        let mut ctx = seeded_launch_ctx();
-        ctx.sync_bridge = Some(bridge);
-        let chat = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
-        ctx.store
-            .upsert_message(&Message {
-                chat: chat.clone(),
-                msg_id: "m2".into(),
-                sender_id: "me".into(),
-                sender_name: "You".into(),
-                from_me: true,
-                ts: "2025-01-15T12:01:00Z".into(),
-                body: "Another message".into(),
-                reply_to_id: None,
-                reply_broadcast: false,
-                media_kind: None,
-                mime_type: None,
-                filename: None,
-                file_size: None,
-                reactions: vec![],
-                read_status: ReadStatus::Read,
-                deleted: false,
-            })
-            .unwrap();
-        let (handle, shell) = open_shell_with_ctx(cx, ctx);
-        for slack_style in [false, true] {
+        for width in [1200.0, 1600.0] {
+            let (bridge, worker) = create_sync_bridge();
+            let mut ctx = seeded_launch_ctx();
+            ctx.sync_bridge = Some(bridge);
+            let chat = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
+            ctx.store
+                .upsert_message(&Message {
+                    chat: chat.clone(),
+                    msg_id: "m2".into(),
+                    sender_id: "me".into(),
+                    sender_name: "You".into(),
+                    from_me: true,
+                    ts: "2025-01-15T12:01:00Z".into(),
+                    body: "Another message".into(),
+                    reply_to_id: None,
+                    reply_broadcast: false,
+                    media_kind: None,
+                    mime_type: None,
+                    filename: None,
+                    file_size: None,
+                    reactions: vec![],
+                    read_status: ReadStatus::Read,
+                    deleted: false,
+                })
+                .unwrap();
+            let (handle, shell) = open_shell_with_ctx_at_width(cx, ctx, width);
+            for slack_style in [false, true] {
+                cx.update_window(handle.into(), |_, window, cx| {
+                    shell.update(cx, |this, cx| {
+                        this.vm.set_chat_replies_fold(slack_style);
+                        this.vm.select_message_index(1);
+                        this.sync_after_vm_change(window, cx);
+                    });
+                    window.render_frame(cx);
+                    let (left, right, _) = edges(window, "msg-react-bar-1");
+                    let (_, bubble_right, _) = edges(window, "msg-bubble-1");
+                    let (pane_left, pane_right, _) = edges(window, "chat-main-column");
+                    assert!(left >= pane_left && right <= pane_right);
+                    let (react_left, react_right, _) = edges(window, "msg-react-bar-2");
+                    assert!(react_left >= pane_left && react_right <= pane_right);
+                    if slack_style {
+                        assert!((right - bubble_right).abs() < 1.5);
+                    } else if pane_right - pane_left >= CHAT_COLUMN_MAX_WIDTH_PX {
+                        let (bubble_left, _, _) = edges(window, "msg-bubble-2");
+                        assert!((left - bubble_right - 8.0).abs() < 1.5);
+                        assert!((bubble_left - react_right - 8.0).abs() < 1.5);
+                    } else {
+                        let inset = MESSAGE_SCROLLER_ROW_INSET_PX + 16.0;
+                        assert!((pane_right - right - inset).abs() < 1.5);
+                        assert!((react_left - pane_left - inset).abs() < 1.5);
+                    }
+                    let bar = window.find("msg-react-bar-1").bounds();
+                    let bubble = window.find("msg-bubble-1").bounds();
+                    assert!((f32::from(bar.top()) - f32::from(bubble.top())).abs() < 1.5);
+                    let before = window.find("msg-bubble-1").bounds();
+                    window.hover("msg-bubble-1", cx);
+                    window.render_frame(cx);
+                    assert_eq!(window.find("msg-bubble-1").bounds(), before);
+                    while worker.cmd_rx.try_recv().is_ok() {}
+                    window.click("msg-qreact-1-0", cx);
+                })
+                .unwrap();
+                cx.run_until_parked();
+                let mut reactions = Vec::new();
+                while let Ok(cmd) = worker.cmd_rx.try_recv() {
+                    if matches!(cmd, SyncCommand::ReactToMessage { .. }) {
+                        reactions.push(cmd);
+                    }
+                }
+                assert_eq!(reactions.len(), 1);
+                assert!(
+                    matches!(&reactions[0], SyncCommand::ReactToMessage { chat: target, msg_id, emoji, .. }
+                    if target == &chat && msg_id == "m1" && emoji == "👍")
+                );
+
+                for button in ["msg-react-more-1", "msg-react-add-1"] {
+                    cx.update_window(handle.into(), |_, window, cx| {
+                        window.render_frame(cx);
+                        assert_eq!(shell.read(cx).vm.selected_message_idx(), Some(1));
+                        window.hover("msg-bubble-1", cx);
+                        window.click(button, cx);
+                    })
+                    .unwrap();
+                    cx.run_until_parked();
+                    cx.update_window(handle.into(), |_, window, cx| {
+                        window.render_frame(cx);
+                        assert_eq!(
+                            shell.read(cx).vm.emoji_picker().unwrap().mode,
+                            EmojiPickerMode::React {
+                                chat: chat.clone(),
+                                msg_id: "m1".into(),
+                            }
+                        );
+                        assert!(window.try_find("emoji-picker-overlay").is_some());
+                        window.click("emoji-picker-close-btn", cx);
+                    })
+                    .unwrap();
+                    cx.run_until_parked();
+                }
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn whatsapp_grouped_and_ungrouped_bubbles_keep_tight_spacing(cx: &mut TestAppContext) {
+        for width in [1200.0, 1600.0] {
+            let mut ctx = seeded_launch_ctx();
+            let chat = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
+            let long_body = "A long message that fills the bubble's available width. ".repeat(4);
+            for (id, sender, from_me, ts, body) in [
+                (
+                    "m1",
+                    "alice",
+                    false,
+                    "2025-01-15T12:00:00Z",
+                    long_body.as_str(),
+                ),
+                (
+                    "m2",
+                    "alice",
+                    false,
+                    "2025-01-15T12:01:00Z",
+                    "Grouped reply",
+                ),
+                ("m3", "me", true, "2025-01-15T12:02:00Z", long_body.as_str()),
+            ] {
+                ctx.store
+                    .upsert_message(&Message {
+                        chat: chat.clone(),
+                        msg_id: id.into(),
+                        sender_id: sender.into(),
+                        sender_name: sender.into(),
+                        from_me,
+                        ts: ts.into(),
+                        body: body.into(),
+                        reply_to_id: None,
+                        reply_broadcast: false,
+                        media_kind: None,
+                        mime_type: None,
+                        filename: None,
+                        file_size: None,
+                        reactions: vec![],
+                        read_status: ReadStatus::Read,
+                        deleted: false,
+                    })
+                    .unwrap();
+            }
+            let (handle, shell) = open_shell_with_ctx_at_width(cx, ctx, width);
             cx.update_window(handle.into(), |_, window, cx| {
                 shell.update(cx, |this, cx| {
-                    this.vm.set_chat_replies_fold(slack_style);
-                    this.vm.select_message_index(1);
+                    this.vm.set_chat_replies_fold(false);
                     this.sync_after_vm_change(window, cx);
                 });
                 window.render_frame(cx);
-                let (left, right, _) = edges(window, "msg-react-bar-1");
-                let (bubble_left, _, _) = edges(window, "msg-bubble-1");
+                assert!(matches!(
+                    &shell.read(cx).vm.timeline_items()[2],
+                    TimelineItem::MessageRow {
+                        grouped_with_prev: true,
+                        ..
+                    }
+                ));
+                assert!(matches!(
+                    &shell.read(cx).vm.timeline_items()[3],
+                    TimelineItem::MessageRow {
+                        grouped_with_prev: false,
+                        ..
+                    }
+                ));
+                let first = window.find("msg-bubble-1").bounds();
+                let second = window.find("msg-bubble-2").bounds();
+                let third = window.find("msg-bubble-3").bounds();
+                let grouped_gap = f32::from(second.top()) - f32::from(first.bottom());
+                let ungrouped_gap = f32::from(third.top()) - f32::from(second.bottom());
+                assert!((0.0..=10.0).contains(&grouped_gap), "gap = {grouped_gap}px");
+                assert!(
+                    (0.0..=20.0).contains(&ungrouped_gap),
+                    "gap = {ungrouped_gap}px"
+                );
                 let (pane_left, pane_right, _) = edges(window, "chat-main-column");
-                assert!(left >= pane_left && right <= pane_right);
-                if slack_style {
-                    assert!((left - bubble_left - SLACK_AVATAR_GUTTER_PX).abs() < 1.5);
-                } else {
-                    let (_, react_right, _) = edges(window, "msg-react-bar-2");
-                    let (_, bubble_right, _) = edges(window, "msg-bubble-2");
-                    assert!((react_right - bubble_right).abs() < 1.5);
+                for ix in [1, 3] {
+                    let (left, right, _) = edges(window, format!("msg-react-bar-{ix}"));
+                    assert!(left >= pane_left && right <= pane_right);
+                    if pane_right - pane_left >= CHAT_COLUMN_MAX_WIDTH_PX {
+                        let (bubble_left, bubble_right, _) =
+                            edges(window, format!("msg-bubble-{ix}"));
+                        if ix == 1 {
+                            assert!((left - bubble_right - 8.0).abs() < 1.5);
+                        } else {
+                            assert!((bubble_left - right - 8.0).abs() < 1.5);
+                        }
+                    }
                 }
-                let before = window.find("msg-bubble-1").bounds();
-                window.hover("msg-bubble-1", cx);
+                window.hover("msg-bubble-2", cx);
                 window.render_frame(cx);
-                assert_eq!(window.find("msg-bubble-1").bounds(), before);
-                while worker.cmd_rx.try_recv().is_ok() {}
-                window.click("msg-qreact-1-0", cx);
+                assert_eq!(window.find("msg-bubble-1").bounds(), first);
+                assert_eq!(window.find("msg-bubble-2").bounds(), second);
+                assert_eq!(window.find("msg-bubble-3").bounds(), third);
             })
             .unwrap();
-            cx.run_until_parked();
-            let mut reactions = Vec::new();
-            while let Ok(cmd) = worker.cmd_rx.try_recv() {
-                if matches!(cmd, SyncCommand::ReactToMessage { .. }) {
-                    reactions.push(cmd);
-                }
-            }
-            assert_eq!(reactions.len(), 1);
-            assert!(
-                matches!(&reactions[0], SyncCommand::ReactToMessage { chat: target, msg_id, emoji, .. }
-                if target == &chat && msg_id == "m1" && emoji == "👍")
-            );
-
-            for button in ["msg-react-more-1", "msg-react-add-1"] {
-                cx.update_window(handle.into(), |_, window, cx| {
-                    window.render_frame(cx);
-                    assert_eq!(shell.read(cx).vm.selected_message_idx(), Some(1));
-                    window.hover("msg-bubble-1", cx);
-                    window.click(button, cx);
-                })
-                .unwrap();
-                cx.run_until_parked();
-                cx.update_window(handle.into(), |_, window, cx| {
-                    window.render_frame(cx);
-                    assert_eq!(
-                        shell.read(cx).vm.emoji_picker().unwrap().mode,
-                        EmojiPickerMode::React {
-                            chat: chat.clone(),
-                            msg_id: "m1".into(),
-                        }
-                    );
-                    assert!(window.try_find("emoji-picker-overlay").is_some());
-                    window.click("emoji-picker-close-btn", cx);
-                })
-                .unwrap();
-                cx.run_until_parked();
-            }
         }
     }
 
@@ -10714,9 +10869,15 @@ mod desktop_tests {
             );
 
             let (react_left, react_right, _) = edges(window, "thread-react-bar-1");
-            let (body_left, _, _) = edges(window, "thread-body-1");
-            assert!((react_left - body_left).abs() < 1.5);
+            let (_, bubble_right, _) = edges(window, "thread-bubble-1");
+            assert!((react_right - bubble_right).abs() < 1.5);
             assert!(react_left >= panel_left && react_right <= panel_right);
+            let before = window.find("thread-bubble-1").bounds();
+            let bar = window.find("thread-react-bar-1").bounds();
+            assert!((f32::from(bar.top()) - f32::from(before.top())).abs() < 1.5);
+            window.hover("thread-bubble-1", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("thread-bubble-1").bounds(), before);
 
             // Every element the thread panel registers stops at its trailing edge.
             let mut widest = panel_left;

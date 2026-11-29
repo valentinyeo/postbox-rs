@@ -9,6 +9,7 @@
 //! - #25 SSRF-safe link unfurl cards
 //! - #26 Giphy 4×3 picker with 5-field target race guard
 
+use crate::m7::StatusCard;
 use crate::sync_bridge::{MediaDownloadTarget, SyncCommand};
 use crate::viewmodel::{
     FocusTarget, PostboxViewModel, new_client_id_public, now_epoch_millis_public,
@@ -473,24 +474,65 @@ impl PostboxViewModel {
     pub fn stage_dropped_files(&mut self, paths: &[PathBuf]) -> usize {
         let Some(chat_key) = self.selected_chat().map(|c| c.key.clone()) else {
             self.set_status_notice("Select a chat first");
+            self.m7.card = Some(StatusCard::new(
+                "attach-error",
+                "Could not attach file",
+                "Select a chat first",
+                now_epoch_millis_public().max(0) as u64,
+            ));
             return 0;
         };
         let paste_dir = self.m3.paste_dir();
         let mut staged = 0usize;
+        let mut failures = Vec::new();
         for path in paths {
-            if self
+            match self
                 .m3
                 .staged_attachments
                 .stage_disk_file(&chat_key, &paste_dir, path)
-                .is_err()
             {
-                break;
+                Ok(_) => staged += 1,
+                Err(error) => {
+                    let reason = match error {
+                        postbox_media::MediaError::FileTooLarge => {
+                            "File exceeds the 64 MB limit".to_owned()
+                        }
+                        postbox_media::MediaError::NotAFile => {
+                            "Folders cannot be attached".to_owned()
+                        }
+                        postbox_media::MediaError::CapacityFull => {
+                            "Attachment limit (16) reached".to_owned()
+                        }
+                        _ => format!("Could not read or save file: {error}"),
+                    };
+                    let name = path
+                        .file_name()
+                        .unwrap_or(path.as_os_str())
+                        .to_string_lossy();
+                    failures.push(format!("{reason}: {name}"));
+                }
             }
-            staged += 1;
         }
         if staged > 0 {
             self.set_status_notice("File attached - Enter sends, Esc discards");
             self.observe_dictation_context();
+        }
+        if !failures.is_empty() {
+            let reason = failures.join("; ");
+            self.set_status_notice(reason.clone());
+            self.m7.card = Some(StatusCard::new(
+                "attach-error",
+                "Could not attach file",
+                reason,
+                now_epoch_millis_public().max(0) as u64,
+            ));
+        } else if self
+            .m7
+            .card
+            .as_ref()
+            .is_some_and(|card| card.id == "attach-error")
+        {
+            self.m7.card = None;
         }
         staged
     }
@@ -562,6 +604,16 @@ impl PostboxViewModel {
                 self.set_status_notice("Outbox full; retry or discard failed sends");
                 break;
             }
+            let mime_type = postbox_core::mime::mime_type_for_filename(&item.filename);
+            let media_kind = if item.is_image {
+                MediaKind::Image
+            } else if mime_type.starts_with("video/") {
+                MediaKind::Video
+            } else if mime_type.starts_with("audio/") {
+                MediaKind::Audio
+            } else {
+                MediaKind::Document
+            };
             let optimistic = Message {
                 chat: chat_key.clone(),
                 msg_id: client_id,
@@ -576,12 +628,8 @@ impl PostboxViewModel {
                     None
                 },
                 reply_broadcast: false,
-                media_kind: Some(if item.is_image {
-                    MediaKind::Image
-                } else {
-                    MediaKind::Document
-                }),
-                mime_type: None,
+                media_kind: Some(media_kind),
+                mime_type: Some(mime_type.to_owned()),
                 filename: Some(item.filename.clone()),
                 file_size: Some(item.byte_size),
                 reactions: Vec::new(),

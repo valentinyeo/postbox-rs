@@ -176,6 +176,163 @@ fn paste_to_attach_stages_44x44_thumb_propagates_text_and_submits_to_outbox() {
 }
 
 #[test]
+fn dropped_files_stage_and_send_with_correct_media_kinds_and_mime_types() {
+    let store = Store::open_in_memory().unwrap();
+    let chat = mk_chat(
+        Provider::Whatsapp,
+        "main",
+        "a@s.whatsapp.net",
+        "Alice",
+        "2026-11-26T12:00:00Z",
+    );
+    store.upsert_chat(&chat, 1000).unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "postbox_drop_types_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut vm = PostboxViewModel::new(store, Keymap::postbox_defaults(), "0.1.0")
+        .with_data_dir(dir.clone());
+    let png = encode_png(2, 2, &[120u8; 16]).unwrap();
+    let cases = [
+        (
+            "Quarterly_Report.pdf",
+            b"%PDF-1.7".as_slice(),
+            false,
+            MediaKind::Document,
+            "application/pdf",
+        ),
+        (
+            "demo.MP4",
+            b"video-bytes".as_slice(),
+            false,
+            MediaKind::Video,
+            "video/mp4",
+        ),
+        (
+            "photo.png",
+            png.as_slice(),
+            true,
+            MediaKind::Image,
+            "image/png",
+        ),
+        (
+            "audio.mp3",
+            b"audio-bytes".as_slice(),
+            false,
+            MediaKind::Audio,
+            "audio/mpeg",
+        ),
+        (
+            "notes.txt",
+            b"notes".as_slice(),
+            false,
+            MediaKind::Document,
+            "text/plain",
+        ),
+        (
+            "unknown.bin",
+            b"data".as_slice(),
+            false,
+            MediaKind::Document,
+            "application/octet-stream",
+        ),
+    ];
+    let paths: Vec<_> = cases
+        .iter()
+        .map(|(name, bytes, ..)| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        })
+        .collect();
+    assert_eq!(vm.stage_dropped_files(&paths), cases.len());
+    assert!(vm.status_card().is_none());
+    for (item, (name, _, is_image, _, _)) in vm.staged_attachments().items().iter().zip(&cases) {
+        assert_eq!(item.filename, *name);
+        assert_eq!(item.is_image, *is_image, "{name}");
+    }
+    assert!(vm.submit_composer_message());
+    assert!(vm.staged_attachments().is_empty());
+    assert_eq!(vm.store().list_outbox().unwrap().len(), cases.len());
+    for (name, bytes, _, kind, mime) in cases {
+        let message = vm
+            .messages()
+            .iter()
+            .find(|msg| msg.filename.as_deref() == Some(name))
+            .unwrap();
+        assert_eq!(message.media_kind, Some(kind), "{name}");
+        assert_eq!(message.mime_type.as_deref(), Some(mime), "{name}");
+        assert_eq!(message.file_size, Some(bytes.len() as u64));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn dropped_invalid_files_do_not_block_valid_files_and_show_dismissible_errors() {
+    let store = Store::open_in_memory().unwrap();
+    let chat = mk_chat(
+        Provider::Whatsapp,
+        "main",
+        "a@s.whatsapp.net",
+        "Alice",
+        "2026-11-26T12:00:00Z",
+    );
+    store.upsert_chat(&chat, 1000).unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "postbox_drop_errors_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pdf = dir.join("report.pdf");
+    std::fs::write(&pdf, b"%PDF-1.7").unwrap();
+    let large = dir.join("large.mp4");
+    std::fs::File::create(&large)
+        .unwrap()
+        .set_len(postbox_core::outbox::MAX_FILE_BYTES + 1)
+        .unwrap();
+    let mut vm = PostboxViewModel::new(store, Keymap::postbox_defaults(), "0.1.0")
+        .with_data_dir(dir.clone());
+    assert_eq!(
+        vm.stage_dropped_files(&[dir.clone(), large, dir.join("missing.txt"), pdf.clone()]),
+        1
+    );
+    assert_eq!(vm.staged_attachments().items()[0].filename, "report.pdf");
+    let card = vm.status_card().unwrap();
+    assert_eq!(card.id, "attach-error");
+    assert!(card.is_error());
+    assert!(card.note.contains("Folders cannot be attached"));
+    assert!(card.note.contains("64 MB limit"));
+    assert!(card.note.contains("Could not read or save file"));
+    assert!(vm.close_status_card());
+    assert!(vm.status_card().is_none());
+    assert_eq!(vm.stage_dropped_files(&vec![pdf; 16]), 15);
+    assert_eq!(vm.staged_attachments().len(), 16);
+    assert!(
+        vm.status_card()
+            .unwrap()
+            .note
+            .contains("Attachment limit (16) reached")
+    );
+    vm.discard_staged_attachments();
+    std::fs::remove_dir_all(dir).unwrap();
+
+    let mut empty = PostboxViewModel::new(
+        Store::open_in_memory().unwrap(),
+        Keymap::postbox_defaults(),
+        "0.1.0",
+    );
+    assert_eq!(empty.stage_dropped_files(&["report.pdf".into()]), 0);
+    assert_eq!(empty.status_card().unwrap().note, "Select a chat first");
+}
+
+#[test]
 fn reaction_picker_chips_wa_double_click_shortcodes_mentions_lightbox_unfurl_and_giphy_flow() {
     let mut store = Store::open_in_memory().unwrap();
     let chat = mk_chat(

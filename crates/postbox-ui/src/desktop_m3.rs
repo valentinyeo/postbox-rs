@@ -32,6 +32,16 @@ use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+fn format_byte_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
 /// Type, color and id prefix for one rendered message body run.
 ///
 /// Bundled so the body, link and emoji renderers keep a small argument list.
@@ -1501,51 +1511,102 @@ impl PostboxShell {
                 .id(SharedString::from(format!("staged-chip-{idx}")))
                 .test_support()
                 .relative()
-                .w(px(52.0))
-                .h(px(52.0))
-                .rounded(px(RADIUS_BUBBLE_PX))
+                .rounded(px(12.0))
                 .bg(rgb(p.secondary))
                 .border_1()
                 .border_color(rgb(p.border))
                 .flex()
+                .flex_row()
                 .items_center()
-                .justify_center()
                 .overflow_hidden();
 
-            if let Some(entry) = self.gpu_textures.peek(&key)
-                && let Some(frame) = entry.frame_at(0)
-            {
-                chip = chip.child(
-                    img(frame)
-                        .w(px(44.0))
-                        .h(px(44.0))
-                        .object_fit(ObjectFit::Contain)
-                        .rounded(px(RADIUS_BUBBLE_PX)),
-                );
+            if item.is_image {
+                chip = chip.w(px(52.0)).h(px(52.0)).justify_center();
+                if let Some(entry) = self.gpu_textures.peek(&key)
+                    && let Some(frame) = entry.frame_at(0)
+                {
+                    chip = chip.child(
+                        img(frame)
+                            .w(px(44.0))
+                            .h(px(44.0))
+                            .object_fit(ObjectFit::Contain)
+                            .rounded(px(RADIUS_BUBBLE_PX)),
+                    );
+                }
             } else {
-                chip = chip.child(
-                    div()
-                        .px_1()
-                        .text_size(px(TYPE_TIME_PX))
-                        .text_color(rgb(p.foreground))
-                        .truncate()
-                        .child(item.filename.clone()),
-                );
+                let mime = postbox_core::mime::mime_type_for_filename(&item.filename);
+                let (badge, tint) = if mime == "application/pdf" {
+                    ("PDF".to_owned(), hsla(0.0, 0.7, 0.5, 0.16))
+                } else if mime.starts_with("video/") {
+                    ("VID".to_owned(), hsla(0.6, 0.7, 0.5, 0.16))
+                } else if mime.starts_with("audio/") {
+                    ("AUD".to_owned(), hsla(0.75, 0.7, 0.5, 0.16))
+                } else {
+                    let ext = Path::new(&item.filename)
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .filter(|ext| !ext.is_empty())
+                        .unwrap_or("FILE");
+                    (
+                        ext.chars().take(5).collect::<String>().to_uppercase(),
+                        rgb(p.muted).into(),
+                    )
+                };
+                chip = chip
+                    .h(px(36.0))
+                    .max_w(px(260.0))
+                    .min_w_0()
+                    .px_2()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1()
+                            .rounded(px(4.0))
+                            .bg(tint)
+                            .text_size(px(TYPE_TIME_PX))
+                            .text_color(rgb(p.foreground))
+                            .child(badge),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(TYPE_LABEL_PX))
+                            .text_color(rgb(p.foreground))
+                            .truncate()
+                            .child(item.filename.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(TYPE_TIME_PX))
+                            .text_color(rgb(p.muted_foreground))
+                            .child(format_byte_size(item.byte_size)),
+                    );
             }
 
             chip = chip.child(
                 div()
                     .id(SharedString::from(format!("staged-remove-{idx}")))
                     .test_support()
-                    .absolute()
-                    .top(px(2.0))
-                    .right(px(2.0))
-                    .w(px(14.0))
-                    .h(px(14.0))
+                    .flex_shrink_0()
+                    .w(px(18.0))
+                    .h(px(18.0))
                     .rounded(px(RADIUS_CHIP_PX))
-                    .bg(rgb(p.destructive))
-                    .text_size(px(10.0))
-                    .text_color(rgb(p.primary_foreground))
+                    .text_size(px(TYPE_LABEL_PX))
+                    .text_color(rgb(p.muted_foreground))
+                    .hover(|style| style.bg(rgb(p.accent)).text_color(rgb(p.foreground)))
+                    .when(item.is_image, |el| {
+                        el.absolute()
+                            .top(px(2.0))
+                            .right(px(2.0))
+                            .w(px(14.0))
+                            .h(px(14.0))
+                            .bg(rgb(p.destructive))
+                            .text_size(px(10.0))
+                            .text_color(rgb(p.primary_foreground))
+                    })
                     .flex()
                     .items_center()
                     .justify_center()
@@ -2145,6 +2206,15 @@ impl PostboxShell {
 #[cfg(test)]
 mod ram_diet_tests {
     use super::*;
+
+    #[test]
+    fn attachment_sizes_are_readable() {
+        assert_eq!(format_byte_size(0), "0 B");
+        assert_eq!(format_byte_size(512), "512 B");
+        assert_eq!(format_byte_size(184 * 1024), "184 KB");
+        assert_eq!(format_byte_size(2_516_582), "2.4 MB");
+        assert_eq!(format_byte_size(64 * 1024 * 1024), "64.0 MB");
+    }
 
     #[test]
     fn transient_and_persistent_texture_keys_partition_by_prefix() {

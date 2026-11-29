@@ -3475,6 +3475,7 @@ impl PostboxShell {
         )
         .flex_1()
         .w_full()
+        .with_row_style(gpui_kit::StyleRefinement::default().pb_0())
         .with_bottom_fade(rgb(p.background));
 
         // The dock mirrors the main composer dock shape for shape: the same 12px outer
@@ -4316,13 +4317,17 @@ impl Render for PostboxShell {
                 "message-timeline",
                 self.timeline_state.clone(),
                 move |ix, window, cx| {
-                    shell_for_timeline
-                        .read(cx)
-                        .render_timeline_row(ix, shell_for_timeline.clone(), window)
+                    shell_for_timeline.read(cx).render_timeline_row(
+                        ix,
+                        shell_for_timeline.clone(),
+                        window,
+                    )
                 },
             )
             .flex_1()
             .w_full()
+            // Message rows own group spacing; the scroller's default adds a gap to every row.
+            .with_row_style(gpui_kit::StyleRefinement::default().pb_0())
             .with_bottom_fade(rgb(p.background))
             // The floating composer card already sits over the bottom edge of the timeline,
             // so the scroller's own bottom-center jump button would be trapped behind it.
@@ -7319,8 +7324,20 @@ mod desktop_tests {
             let chat = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
             let long_body = "A long message that fills the bubble's available width. ".repeat(4);
             for (id, sender, from_me, ts, body) in [
-                ("m1", "alice", false, "2025-01-15T12:00:00Z", long_body.as_str()),
-                ("m2", "alice", false, "2025-01-15T12:01:00Z", "Grouped reply"),
+                (
+                    "m1",
+                    "alice",
+                    false,
+                    "2025-01-15T12:00:00Z",
+                    long_body.as_str(),
+                ),
+                (
+                    "m2",
+                    "alice",
+                    false,
+                    "2025-01-15T12:01:00Z",
+                    "Grouped reply",
+                ),
                 ("m3", "me", true, "2025-01-15T12:02:00Z", long_body.as_str()),
             ] {
                 ctx.store
@@ -7371,7 +7388,10 @@ mod desktop_tests {
                 let grouped_gap = f32::from(second.top()) - f32::from(first.bottom());
                 let ungrouped_gap = f32::from(third.top()) - f32::from(second.bottom());
                 assert!((0.0..=10.0).contains(&grouped_gap), "gap = {grouped_gap}px");
-                assert!((0.0..=20.0).contains(&ungrouped_gap), "gap = {ungrouped_gap}px");
+                assert!(
+                    (0.0..=20.0).contains(&ungrouped_gap),
+                    "gap = {ungrouped_gap}px"
+                );
                 let (pane_left, pane_right, _) = edges(window, "chat-main-column");
                 for ix in [1, 3] {
                     let (left, right, _) = edges(window, format!("msg-react-bar-{ix}"));

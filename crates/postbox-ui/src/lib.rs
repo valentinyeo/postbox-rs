@@ -14,6 +14,8 @@ pub mod viewmodel;
 #[cfg(feature = "desktop")]
 pub mod desktop;
 #[cfg(feature = "desktop")]
+mod desktop_composer;
+#[cfg(feature = "desktop")]
 mod desktop_m3;
 #[cfg(feature = "desktop")]
 mod desktop_m4;

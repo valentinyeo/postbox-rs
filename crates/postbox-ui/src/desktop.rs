@@ -9,7 +9,7 @@ use crate::theme::{ShadcnPalette, archived_row_color, archived_text_color};
 use crate::timeline::{OutboxBadge, ReadTickDisplay, TimelineItem, format_time_hm};
 use crate::viewmodel::{FocusTarget, PostboxLaunchContext, PostboxViewModel, SidebarChatRow};
 use crate::{BASE_FONT_PX, FONT_MONO, FONT_SANS, scaled_px};
-use gpui_kit::assets::Assets;
+use gpui_kit::assets::AllAssets;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::base::actions::Cancel;
 use gpui_kit::component::checkbox::Checkbox;
@@ -79,6 +79,29 @@ pub const THREAD_PANEL_WIDTH_PX: f32 = 420.0;
 /// 38px, so anything wider than this would overhang the panel's right edge.
 pub const THREAD_MEDIA_MAX_WIDTH_PX: f32 =
     THREAD_PANEL_WIDTH_PX - TIMELINE_PADDING_PX * 2.0 - SLACK_AVATAR_GUTTER_PX - 1.0;
+/// Corner radius of the floating composer card, matching the approved wireframe pill.
+pub const COMPOSER_CARD_RADIUS_PX: f32 = 24.0;
+/// Gap between the floating composer card and the bottom edge of the chat column.
+pub const COMPOSER_FLOAT_GAP_PX: f32 = 14.0;
+/// Diameter of the circular composer action buttons (`+`, dictate, voice, send).
+pub const COMPOSER_ACTION_BUTTON_PX: f32 = 34.0;
+/// Width of the Beeper-style `+` composer menu.
+pub const COMPOSER_MENU_WIDTH_PX: f32 = 244.0;
+/// Extra bottom clearance on the newest timeline row, so the newest message scrolls
+/// fully clear of the floating composer instead of sliding underneath it.
+pub const TIMELINE_FLOAT_CLEARANCE_PX: f32 = 96.0;
+/// The taller clearance the newest row asks for while the composer card carries a reply
+/// preview or a staged attachment strip above its textarea.
+pub const TIMELINE_FLOAT_CLEARANCE_TALL_PX: f32 = 156.0;
+
+/// Bottom clearance the newest timeline row carries for the current composer height.
+pub fn timeline_float_clearance_px(composer_is_tall: bool) -> f32 {
+    if composer_is_tall {
+        TIMELINE_FLOAT_CLEARANCE_TALL_PX
+    } else {
+        TIMELINE_FLOAT_CLEARANCE_PX
+    }
+}
 
 /// Two-letter provider tag for a rail tab, matching the wireframe rail glyphs.
 pub fn rail_provider_badge(provider: Provider) -> &'static str {
@@ -691,6 +714,10 @@ pub struct PostboxShell {
     pub(crate) sidebar_rows_cache: Vec<SidebarChatRow>,
     /// Right-click context menu for a sidebar chat row, when one is open.
     pub(crate) chat_menu: Option<ChatContextMenu>,
+    /// Beeper-style `+` composer menu, when one is open.
+    pub(crate) composer_menu_open: bool,
+    /// Chat the `+` composer menu opened on, so switching chats closes it.
+    composer_menu_chat: Option<String>,
     timeline_state: Entity<MessageScrollerState>,
     thread_timeline_state: Entity<MessageScrollerState>,
     composer: Entity<TextareaState>,
@@ -1047,6 +1074,8 @@ impl PostboxShell {
             sidebar_item_sizes,
             sidebar_rows_cache,
             chat_menu: None,
+            composer_menu_open: false,
+            composer_menu_chat: None,
             timeline_state,
             thread_timeline_state,
             composer,
@@ -1280,6 +1309,13 @@ impl PostboxShell {
     }
 
     pub(crate) fn sync_after_vm_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Switching chats closes the Beeper `+` composer menu: it belongs to one composer.
+        if self.composer_menu_open {
+            let current = self.vm.selected_chat().map(|c| c.key.id.clone());
+            if current != self.composer_menu_chat {
+                self.close_composer_menu();
+            }
+        }
         let theme = self.vm.theme();
         let scale = self.vm.font_scale();
         let scale_changed = scale != self.last_applied_scale;
@@ -1447,6 +1483,7 @@ impl PostboxShell {
         cx: &mut Context<Self>,
     ) {
         self.chat_menu = None;
+        self.close_composer_menu();
         match mode {
             PaletteMode::Normal => self.vm.open_palette(),
             PaletteMode::SearchChats => self.vm.open_search_palette(),
@@ -1464,14 +1501,14 @@ impl PostboxShell {
         self.sync_after_vm_change(window, cx);
     }
 
-    fn sync_selections_to_vm(&mut self, cx: &App) {
+    pub(crate) fn sync_selections_to_vm(&mut self, cx: &App) {
         let main_sel = self.composer.read(cx).selected_range();
         let thread_sel = self.thread_composer.read(cx).selected_range();
         self.vm.set_composer_selection(main_sel);
         self.vm.set_thread_selection(thread_sel);
     }
 
-    fn refresh_deepgram_key_availability(&mut self) {
+    pub(crate) fn refresh_deepgram_key_availability(&mut self) {
         if !self.vm.deepgram_key_available() {
             let plat = NativePlatform::default();
             if let postbox_platform::ApiKeyOutcome::Ready(_) =
@@ -2179,6 +2216,7 @@ impl PostboxShell {
                             if this.vm.prepare_chat_menu_target(&menu_key) {
                                 this.vm.set_focus(FocusTarget::ChatList);
                             }
+                            this.close_composer_menu();
                             this.chat_menu = Some(ChatContextMenu {
                                 key: menu_key.clone(),
                                 position: event.position,
@@ -2879,7 +2917,23 @@ impl PostboxShell {
         let Some(item) = self.vm.timeline_items().get(ix) else {
             return div().into_any_element();
         };
-        self.render_timeline_item(item, "msg", ix, shell)
+        let row = self.render_timeline_item(item, "msg", ix, shell);
+        if ix + 1 == self.vm.timeline_items().len() {
+            // The floating composer overlays the timeline, so the newest row carries a
+            // bottom clearance and scrolls fully clear of it instead of hiding under it.
+            // A reply preview or a staged attachment strip makes the card taller, so the
+            // clearance grows with it and the newest message stays visible.
+            let composer_is_tall =
+                self.vm.reply_to_msg_id().is_some() || !self.vm.staged_attachments().is_empty();
+            let clearance = timeline_float_clearance_px(composer_is_tall);
+            div()
+                .w_full()
+                .pb(px(clearance))
+                .child(row)
+                .into_any_element()
+        } else {
+            row
+        }
     }
 
     fn render_thread_timeline_row(&self, ix: usize, shell: Entity<Self>) -> AnyElement {
@@ -3560,6 +3614,23 @@ impl PostboxShell {
         }
     }
 
+    /// Opens the Beeper-style `+` composer menu, remembering the chat it belongs to.
+    pub(crate) fn toggle_composer_menu(&mut self) {
+        if self.composer_menu_open {
+            self.close_composer_menu();
+        } else {
+            self.composer_menu_open = true;
+            self.composer_menu_chat = self.vm.selected_chat().map(|c| c.key.id.clone());
+        }
+    }
+
+    /// Closes the Beeper-style `+` composer menu. Callers repaint via `cx.notify()` or
+    /// `sync_after_vm_change`.
+    pub(crate) fn close_composer_menu(&mut self) {
+        self.composer_menu_open = false;
+        self.composer_menu_chat = None;
+    }
+
     /// One row of the right-click chat menu, with its shortcut hint and dimming.
     fn render_chat_menu_item(
         &self,
@@ -4221,13 +4292,20 @@ impl Render for PostboxShell {
             .flex_1()
             .w_full()
             .with_bottom_fade(rgb(p.background))
+            // The floating composer card already sits over the bottom edge of the timeline,
+            // so the scroller's own bottom-center jump button would be trapped behind it.
+            // The chat header keeps its Jump to latest button.
+            .jump_button(false)
             .into_any_element()
         };
 
+        // PORU-24: the composer floats over the timeline as one rounded card. The reply
+        // preview and the staged attachments live inside its top; the mention/shortcode
+        // popups and the `+` menu anchor directly above it.
         let mut composer_section = div()
             .id("composer-container")
             .test_support()
-            .rounded(px(RADIUS_BUBBLE_PX))
+            .rounded(px(COMPOSER_CARD_RADIUS_PX))
             .key_context(
                 match (
                     self.vm.composer_text().is_empty(),
@@ -4248,11 +4326,12 @@ impl Render for PostboxShell {
                     (false, false, false) => "PostboxComposer",
                 },
             )
-            .w_full()
-            .max_w(px(CHAT_COLUMN_MAX_WIDTH_PX))
-            .mx_auto()
-            .px_4()
-            .py_3()
+            .bg(rgb(p.card))
+            .border_1()
+            .border_color(rgb(p.border))
+            .shadow_lg()
+            .px_2()
+            .py_1p5()
             .flex()
             .flex_col()
             .gap_1p5();
@@ -4272,23 +4351,27 @@ impl Render for PostboxShell {
             );
         }
 
-        if let Some(popup) = self.render_composer_popups(&p, cx) {
-            composer_section = composer_section.child(popup);
-        }
-
         if let Some(strip) = self.render_staged_attachments_strip(&p, cx) {
             composer_section = composer_section.child(strip);
         }
 
-        if let Some(rec_strip) = self.render_voice_recording_strip(&p, cx) {
-            composer_section = composer_section.child(rec_strip);
-        }
-
-        if let Some(mic_pill) = self.render_dictation_mic_pill(false, &p, cx) {
-            composer_section = composer_section.child(mic_pill);
-        }
-
         composer_section = composer_section
+            // The card is opaque, so a click on its textarea, its buttons or its own padding
+            // must never reach a message, a link, an image or the scroller underneath. The
+            // transparent side margins live on the `composer-anchor` wrapper, so they stay
+            // pass-through and clicks outside the card still hit the timeline.
+            .block_mouse_except_scroll()
+            // The `+` button and the `+` menu stop propagation, so a left click that lands
+            // anywhere else on the card closes an open menu.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _window, cx| {
+                    if this.composer_menu_open {
+                        this.close_composer_menu();
+                        cx.notify();
+                    }
+                }),
+            )
             .on_action(cx.listener(|this, _: &PasteImage, window, cx| {
                 let plat = NativePlatform::default();
                 let payload = plat
@@ -4306,213 +4389,20 @@ impl Render for PostboxShell {
             }))
             .child(
                 div()
-                    .rounded(px(RADIUS_BUBBLE_PX))
-                    .bg(rgb(p.secondary))
-                    .border_1()
-                    .border_color(rgb(p.border))
-                    .p_2()
+                    .id("composer-row")
                     .flex()
-                    .flex_col()
-                    .gap_1p5()
+                    .flex_row()
+                    .items_end()
+                    .gap_2()
+                    .child(self.render_composer_plus_button(&p, cx))
                     .child(
-                        Textarea::new(&self.composer)
-                            .aria_label("Message composer")
-                            .bordered(false)
-                            .rounded(px(RADIUS_BUBBLE_PX)),
+                        div().flex_1().min_w_0().child(
+                            Textarea::new(&self.composer)
+                                .aria_label("Message composer")
+                                .bordered(false),
+                        ),
                     )
-                    .child(
-                        div()
-                            .id("composer-action-bar")
-                            .test_support()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .px_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .id("composer-attach-btn")
-                                            .test_support()
-                                            .px_1p5()
-                                            .py_1()
-                                            .rounded(px(RADIUS_CHIP_PX))
-                                            .bg(rgb(p.muted))
-                                            .border_1()
-                                            .border_color(rgb(p.border))
-                                            .text_size(px(TYPE_LABEL_PX))
-                                            .text_color(rgb(p.foreground))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.vm.request_attachment_picker();
-                                                this.sync_after_vm_change(window, cx);
-                                            }))
-                                            .child("Attach"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("composer-emoji-btn")
-                                            .test_support()
-                                            .px_1p5()
-                                            .py_1()
-                                            .rounded(px(RADIUS_CHIP_PX))
-                                            .bg(rgb(p.muted))
-                                            .border_1()
-                                            .border_color(rgb(p.border))
-                                            .text_size(px(TYPE_LABEL_PX))
-                                            .text_color(rgb(p.foreground))
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(rgb(p.accent)))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.sync_selections_to_vm(cx);
-                                                this.vm.open_insert_emoji_picker();
-                                                this.sync_after_vm_change(window, cx);
-                                            }))
-                                            .child("Emoji"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("composer-gif-btn")
-                                            .test_support()
-                                            .px_1p5()
-                                            .py_1()
-                                            .rounded(px(RADIUS_CHIP_PX))
-                                            .bg(rgb(p.muted))
-                                            .border_1()
-                                            .border_color(rgb(p.border))
-                                            .text_size(px(TYPE_LABEL_PX))
-                                            .text_color(rgb(p.foreground))
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(rgb(p.accent)))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.refresh_giphy_key_availability();
-                                                this.vm.open_giphy_picker();
-                                                this.sync_after_vm_change(window, cx);
-                                            }))
-                                            .child("GIF"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("composer-dictate-btn")
-                                            .test_support()
-                                            .px_1p5()
-                                            .py_1()
-                                            .rounded(px(RADIUS_CHIP_PX))
-                                            .bg(rgb(p.muted))
-                                            .border_1()
-                                            .border_color(rgb(p.border))
-                                            .text_size(px(TYPE_LABEL_PX))
-                                            .text_color(rgb(p.foreground))
-                                            .when(self.vm.is_dictation_active(), |button| {
-                                                button
-                                                    .bg(rgb(p.destructive))
-                                                    .border_color(rgb(p.destructive))
-                                                    .text_color(rgb(p.primary_foreground))
-                                            })
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.refresh_deepgram_key_availability();
-                                                this.sync_selections_to_vm(cx);
-                                                this.vm.toggle_dictation(true);
-                                                this.sync_after_vm_change(window, cx);
-                                            }))
-                                            .child(if self.vm.is_dictation_active() {
-                                                "Stop dictation"
-                                            } else {
-                                                "Dictate"
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("composer-voice-btn")
-                                            .test_support()
-                                            .px_1p5()
-                                            .py_1()
-                                            .rounded(px(RADIUS_CHIP_PX))
-                                            .bg(rgb(p.muted))
-                                            .border_1()
-                                            .border_color(rgb(p.border))
-                                            .text_size(px(TYPE_LABEL_PX))
-                                            .text_color(rgb(p.foreground))
-                                            .when(
-                                                self.vm.voice_record_state().is_active(),
-                                                |button| {
-                                                    button
-                                                        .bg(rgb(p.destructive))
-                                                        .border_color(rgb(p.destructive))
-                                                        .text_color(rgb(p.primary_foreground))
-                                                },
-                                            )
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.vm.toggle_voice_recording(true);
-                                                this.sync_after_vm_change(window, cx);
-                                            }))
-                                            .child(if self.vm.voice_record_state().is_active() {
-                                                "Stop & send"
-                                            } else {
-                                                "Voice"
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("composer-style-btn")
-                                            .test_support()
-                                            .px_1p5()
-                                            .py_1()
-                                            .rounded(px(RADIUS_CHIP_PX))
-                                            .bg(rgb(p.muted))
-                                            .border_1()
-                                            .border_color(rgb(p.border))
-                                            .text_size(px(TYPE_LABEL_PX))
-                                            .text_color(rgb(p.foreground))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                let current = this.vm.chat_replies_fold();
-                                                this.vm.set_chat_replies_fold(!current);
-                                                this.sync_after_vm_change(window, cx);
-                                            }))
-                                            .child(if self.vm.chat_replies_fold() {
-                                                "Slack view"
-                                            } else {
-                                                "WhatsApp view"
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("composer-send-btn")
-                                    .test_support()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded(px(RADIUS_CHIP_PX))
-                                    .bg(rgb(p.primary))
-                                    .text_color(rgb(p.primary_foreground))
-                                    .text_size(px(TYPE_LABEL_PX))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.sync_selections_to_vm(cx);
-                                        if this.vm.is_dictation_active() {
-                                            this.vm.finish_dictation_and_auto_send();
-                                        } else if this.vm.voice_record_state().is_active() {
-                                            this.vm.finish_voice_recording();
-                                        } else {
-                                            this.vm.submit_composer_message();
-                                        }
-                                        this.sync_after_vm_change(window, cx);
-                                    }))
-                                    .child("Send"),
-                            ),
-                    ),
+                    .child(self.render_composer_action_cluster(&p, cx)),
             );
 
         let mut main_column = div()
@@ -4550,16 +4440,47 @@ impl Render for PostboxShell {
                     .children(status_card),
             );
         }
-        let main_column = main_column.child(timeline_pane).child(
+        // PORU-24: the timeline and the floating composer share one relative container, so
+        // the timeline runs right behind the floating card instead of stopping above a
+        // full-width opaque footer.
+        let composer_popups = self.render_composer_popups(&p, cx);
+        let composer_plus_menu = if self.composer_menu_open {
+            Some(self.render_composer_plus_menu(&p, cx))
+        } else {
+            None
+        };
+        let main_column = main_column.child(
             div()
-                .id("composer-dock")
+                .id("chat-timeline-dock")
                 .test_support()
+                .relative()
+                .flex_1()
+                .min_h_0()
                 .w_full()
-                .flex_shrink_0()
-                .border_t_1()
-                .border_color(rgb(p.border))
-                .bg(rgb(p.card))
-                .child(composer_section),
+                .flex()
+                .flex_col()
+                .child(timeline_pane)
+                .child(
+                    div()
+                        .id("composer-dock")
+                        .absolute()
+                        .bottom(px(COMPOSER_FLOAT_GAP_PX))
+                        .left_0()
+                        .right_0()
+                        .child(
+                            div()
+                                .id("composer-anchor")
+                                .w_full()
+                                .max_w(px(CHAT_COLUMN_MAX_WIDTH_PX))
+                                .mx_auto()
+                                .px_4()
+                                .flex()
+                                .flex_col()
+                                .children(composer_popups)
+                                .children(composer_plus_menu)
+                                .child(composer_section),
+                        ),
+                ),
         );
 
         // ZERO TOOLBAR: Root container holds only View Rail + Virtualized Sidebar + Timeline/Composer + Optional Thread Panel + Overlays.
@@ -4579,6 +4500,17 @@ impl Render for PostboxShell {
                 this.vm.stage_dropped_files(paths.paths());
                 this.sync_after_vm_change(window, cx);
             }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _window, cx| {
+                    // A left click that still reaches the root landed outside the `+` menu
+                    // and the `+` button (both stop propagation), so it closes the menu.
+                    if this.composer_menu_open {
+                        this.close_composer_menu();
+                        cx.notify();
+                    }
+                }),
+            )
             .on_modifiers_changed(cx.listener(
                 |this, event: &ModifiersChangedEvent, _window, cx| {
                     let ctrl_only = event.modifiers.control
@@ -4672,6 +4604,12 @@ impl Render for PostboxShell {
                 this.dispatch_vm_action(PbAction::SearchChats, window, cx);
             }))
             .on_action(cx.listener(|this, _: &ClearSearchOrBack, window, cx| {
+                // `Esc` closes the Beeper `+` composer menu before any other escape step.
+                if this.composer_menu_open {
+                    this.close_composer_menu();
+                    cx.notify();
+                    return;
+                }
                 // `Esc` closes the right-click chat menu before it clears a filter or a reply.
                 if this.chat_menu.is_some() {
                     this.close_chat_menu(window, cx);
@@ -5001,7 +4939,7 @@ pub fn run_desktop(launch_ctx: PostboxLaunchContext) {
         };
 
     gpui_kit::application()
-        .with_assets(Assets)
+        .with_assets(AllAssets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
             register_bundled_fonts(cx);
@@ -5718,12 +5656,13 @@ mod desktop_tests {
             assert!(window.try_find("chat-main-column").is_some());
             assert!(window.try_find("composer-container").is_some());
             assert!(window.try_find("composer-action-bar").is_some());
-            assert!(window.try_find("composer-attach-btn").is_some());
-            assert!(window.try_find("composer-emoji-btn").is_some());
-            assert!(window.try_find("composer-gif-btn").is_some());
+            // The Beeper `+` menu items live inside the menu, which starts closed.
+            assert!(window.try_find("composer-plus-btn").is_some());
+            assert!(window.try_find("composer-plus-menu").is_none());
+            assert!(window.try_find("composer-attach-btn").is_none());
+            assert!(window.try_find("composer-style-btn").is_none());
             assert!(window.try_find("composer-dictate-btn").is_some());
             assert!(window.try_find("composer-voice-btn").is_some());
-            assert!(window.try_find("composer-style-btn").is_some());
             assert!(window.try_find("composer-send-btn").is_some());
             assert!(window.try_find("toolbar").is_none());
             assert!(window.try_find("chat-sidebar-header").is_some());
@@ -5910,6 +5849,9 @@ mod desktop_tests {
         for expected in [true, false] {
             cx.update_window(handle.into(), |_, window, cx| {
                 window.render_frame(cx);
+                // The style toggle lives inside the Beeper `+` menu now.
+                window.click("composer-plus-btn", cx);
+                window.render_frame(cx);
                 window.click("composer-style-btn", cx);
             })
             .unwrap();
@@ -5998,6 +5940,192 @@ mod desktop_tests {
         cx.update(|cx| {
             assert!(shell.read(cx).vm.live_dictation().unwrap().auto_send_armed);
             assert!(shell.read(cx).vm.store().list_outbox().unwrap().is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn floating_composer_renders_one_idle_row_with_the_plus_menu_closed(cx: &mut TestAppContext) {
+        let (handle, shell) = open_shell(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("composer-plus-btn").is_some());
+            assert!(window.try_find("composer-dictate-btn").is_some());
+            assert!(window.try_find("composer-voice-btn").is_some());
+            assert!(window.try_find("composer-send-btn").is_some());
+            assert!(window.try_find("composer-plus-menu").is_none());
+            assert!(!shell.read(cx).composer_menu_open);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn composer_plus_menu_opens_and_closes_on_escape_and_second_click(cx: &mut TestAppContext) {
+        let (handle, shell) = open_shell(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("composer-plus-btn", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("composer-plus-menu").is_some());
+            assert!(window.try_find("composer-gif-btn").is_some());
+            assert!(window.try_find("composer-attach-btn").is_some());
+            assert!(window.try_find("composer-emoji-btn").is_some());
+            assert!(window.try_find("composer-style-btn").is_some());
+            window.press("escape", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("composer-plus-menu").is_none());
+            // Clicking `+` a second time also closes the open menu.
+            window.click("composer-plus-btn", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("composer-plus-menu").is_some());
+            window.click("composer-plus-btn", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("composer-plus-menu").is_none());
+            assert!(!shell.read(cx).composer_menu_open);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn clicking_the_composer_card_closes_an_open_plus_menu(cx: &mut TestAppContext) {
+        let (handle, shell) = open_shell(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("composer-plus-btn", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("composer-plus-menu").is_some());
+            // A click on the card, away from the `+` button and the menu, closes the menu
+            // instead of falling through to the timeline behind the floating card.
+            window.click("composer-container", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("composer-plus-menu").is_none());
+            assert!(!shell.read(cx).composer_menu_open);
+            // The `+` button still toggles the menu open again on the next click.
+            window.click("composer-plus-btn", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("composer-plus-menu").is_some());
+            assert!(shell.read(cx).composer_menu_open);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn composer_plus_menu_style_item_toggles_the_chat_view_and_closes(cx: &mut TestAppContext) {
+        let (handle, shell) = open_shell(cx);
+        for expected in [true, false] {
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.click("composer-plus-btn", cx);
+                window.render_frame(cx);
+                window.click("composer-style-btn", cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update(|cx| {
+                let view = shell.read(cx);
+                assert_eq!(view.vm.chat_replies_fold(), expected);
+                assert!(
+                    !view.composer_menu_open,
+                    "selecting an item closes the menu"
+                );
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn composer_dictate_button_expands_the_inline_dictation_pill(cx: &mut TestAppContext) {
+        let (handle, shell) = open_shell(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                this.vm.set_focus(FocusTarget::Composer);
+                this.sync_after_vm_change(window, cx);
+            });
+            window.render_frame(cx);
+            window.click("composer-dictate-btn", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            let dictation = shell.read(cx).vm.live_dictation().unwrap();
+            assert!(dictation.phase.is_active());
+            assert!(!dictation.in_thread);
+            window.render_frame(cx);
+            // The inline pill replaces the idle buttons inside the composer row.
+            assert!(window.try_find("dictation-mic-pill").is_some());
+            assert!(window.try_find("dictation-stop-btn").is_some());
+            assert!(window.try_find("dictation-elapsed").is_some());
+            assert!(window.try_find("dictation-wave-bar-0").is_some());
+            assert!(window.try_find("composer-dictate-btn").is_none());
+            assert!(window.try_find("composer-voice-btn").is_none());
+            assert!(window.try_find("dictation-cancel-btn").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn composer_voice_button_renders_the_inline_pill_and_send_finishes_it(cx: &mut TestAppContext) {
+        let (handle, shell) = open_shell(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("composer-voice-btn", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            assert!(shell.read(cx).vm.is_voice_recording());
+            window.render_frame(cx);
+            assert!(window.try_find("voice-recording-strip").is_some());
+            assert!(window.try_find("composer-voice-cancel-btn").is_some());
+            assert!(window.try_find("composer-dictate-btn").is_none());
+            assert!(window.try_find("composer-voice-btn").is_none());
+            window.click("composer-send-btn", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let commands = shell.update(cx, |this, _| this.vm.take_emitted_sync_commands());
+            assert!(
+                commands
+                    .iter()
+                    .any(|c| matches!(c, SyncCommand::VoiceRecordFinish))
+            );
         });
     }
 
@@ -7140,6 +7268,9 @@ mod desktop_tests {
         let (handle, shell) = open_shell_with_ctx(cx, seeded_launch_ctx());
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
+            // The emoji entry point lives inside the Beeper `+` menu (PORU-24).
+            window.click("composer-plus-btn", cx);
+            window.render_frame(cx);
             window.click("composer-emoji-btn", cx);
         })
         .unwrap();
@@ -7157,6 +7288,8 @@ mod desktop_tests {
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find("emoji-picker-overlay").is_none());
+            window.click("composer-plus-btn", cx);
+            window.render_frame(cx);
             window.click("composer-emoji-btn", cx);
         })
         .unwrap();
@@ -7220,6 +7353,9 @@ mod desktop_tests {
                 });
                 window.render_frame(cx);
                 while worker.cmd_rx.try_recv().is_ok() {}
+                // The GIF entry point lives inside the Beeper `+` menu (PORU-24).
+                window.click("composer-plus-btn", cx);
+                window.render_frame(cx);
                 window.click("composer-gif-btn", cx);
             })
             .unwrap();
@@ -10520,9 +10656,7 @@ mod desktop_tests {
     }
 
     #[gpui_kit::test]
-    fn thread_broadcast_row_sits_above_the_dock_seam_that_matches_the_composer(
-        cx: &mut TestAppContext,
-    ) {
+    fn thread_broadcast_row_sits_above_the_dock_seam(cx: &mut TestAppContext) {
         let (ctx, channel) = slack_thread_launch_ctx();
         let (handle, shell) = open_shell_with_ctx(cx, ctx);
         cx.update_window(handle.into(), |_, window, cx| {
@@ -10533,14 +10667,10 @@ mod desktop_tests {
             });
             window.render_frame(cx);
 
+            // PORU-24 floats the main composer over the timeline, so the thread panel's own
+            // docked footer is the only seam left; the broadcast row rides above it.
             let dock = window.find("thread-dock").bounds();
-            let composer = window.find("composer-dock").bounds();
             let dock_top: f32 = dock.top().into();
-            let composer_top: f32 = composer.top().into();
-            assert!(
-                (dock_top - composer_top).abs() <= 1.0,
-                "the thread dock top is {dock_top}px and the composer dock top is {composer_top}px"
-            );
 
             // The broadcast row rides above that seam, never inside the dock.
             let broadcast = window.find("thread-broadcast-wrap").bounds();

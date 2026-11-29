@@ -1,12 +1,12 @@
 //! Milestone 4 GPUI + `gpui-kit` desktop views:
 //! - Persistent top voice playback bar (`voice-playback-bar`, rendered ONLY while active -> 0% idle)
 //! - Voice-note waveform pill (play/pause zone, `1x`/`1.5x`/`2x` speed zone, clickable waveform scrubber, `m:ss` clock, `"✓ played"`, inline `Ctrl+T` transcript toggle & body)
-//! - `Ctrl+Shift+M` live 64-bar recording strip (`voice-recording-strip`, `PostboxVoiceRecording` key context)
+//! - `Ctrl+Shift+M` inline 16-bar recording pill (`voice-recording-strip`, `PostboxVoiceRecording` key context)
 
 use crate::desktop::{PostboxShell, RADIUS_BUBBLE_PX, RADIUS_CHIP_PX};
 use crate::geometry::TYPE_LABEL_PX;
 use crate::theme::ShadcnPalette;
-use crate::{BASE_FONT_PX, scaled_px};
+use crate::{BASE_FONT_PX, FONT_MONO, scaled_px};
 use gpui_kit::{
     AnyElement, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, TestSupportExt, div, px, rgb,
@@ -18,6 +18,8 @@ use postbox_core::voice::{
 
 const PILL_WAVE_BUCKETS: usize = 32;
 const TRANSCRIPT_PREVIEW_MAX_CHARS: usize = 400;
+/// Bars the compact inline voice-recording pill shows of the live waveform.
+const VOICE_PILL_BARS: usize = 16;
 
 fn safe_voice_bar_label(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -493,7 +495,9 @@ impl PostboxShell {
         container.into_any_element()
     }
 
-    /// Live `Ctrl+Shift+M` 64-bar recording strip rendered ONLY while recording or retained (0% idle).
+    /// Live compact voice-recording pill rendered inside the composer's action cluster only
+    /// while recording or retained (0% idle). The lit circular `composer-send-btn` next to
+    /// it finishes and sends the note.
     pub(crate) fn render_voice_recording_strip(
         &self,
         p: &ShadcnPalette,
@@ -506,32 +510,23 @@ impl PostboxShell {
                 elapsed_ms,
                 live_bars,
                 ..
-            } => (
-                format!(
-                    "REC {} \u{00B7} Enter sends \u{00B7} Esc cancels",
-                    format_voice_clock(*elapsed_ms)
-                ),
-                live_bars.as_slice(),
-            ),
+            } => (format_voice_clock(*elapsed_ms), live_bars.as_slice()),
             VoiceRecordState::Retained {
                 duration_secs,
                 waveform,
                 ..
             } => (
-                format!(
-                    "Voice note retained ({}) \u{00B7} Enter retries \u{00B7} Esc cancels",
-                    format_voice_clock(u64::from(*duration_secs) * 1000)
-                ),
+                format_voice_clock(u64::from(*duration_secs) * 1000),
                 waveform.as_slice(),
             ),
         };
 
         let scale = self.vm.font_scale().percent();
         let label_px = scaled_px(TYPE_LABEL_PX, scale);
-        let mut meter_bars = Vec::with_capacity(64);
-        for i in 0..64usize {
+        let mut meter_bars = Vec::with_capacity(VOICE_PILL_BARS);
+        for i in 0..VOICE_PILL_BARS {
             let level = bars.get(i).copied().unwrap_or(8);
-            let h = (3.0 + (f32::from(level) / 100.0) * 17.0).clamp(3.0, 20.0);
+            let h = (3.0 + (f32::from(level) / 100.0) * 13.0).clamp(3.0, 16.0);
             meter_bars.push(
                 div()
                     .w(px(2.0))
@@ -547,41 +542,35 @@ impl PostboxShell {
                 .test_support()
                 .track_focus(&self.voice_record_focus)
                 .key_context("PostboxVoiceRecording")
-                .w_full()
-                .px_3()
-                .py_2()
-                .rounded(px(RADIUS_BUBBLE_PX))
-                .bg(rgb(p.secondary))
-                .border_1()
-                .border_color(rgb(p.destructive))
                 .flex()
                 .flex_row()
                 .items_center()
-                .justify_between()
-                .gap_3()
+                .gap_1p5()
+                .px_2()
+                .py_0p5()
+                .rounded_full()
+                .bg(rgb(p.secondary))
+                .border_1()
+                .border_color(rgb(p.destructive))
                 .child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .w(px(8.0))
-                                .h(px(8.0))
-                                .rounded_full()
-                                .bg(rgb(p.destructive)),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(label_px))
-                                .text_color(rgb(p.foreground))
-                                .child(label),
-                        ),
+                        .w(px(8.0))
+                        .h(px(8.0))
+                        .rounded_full()
+                        .bg(rgb(p.destructive)),
                 )
                 .child(
                     div()
-                        .h(px(22.0))
+                        .id("voice-recording-elapsed")
+                        .test_support()
+                        .font_family(FONT_MONO)
+                        .text_size(px(label_px))
+                        .text_color(rgb(p.foreground))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .h(px(16.0))
                         .flex()
                         .flex_row()
                         .items_center()
@@ -590,46 +579,20 @@ impl PostboxShell {
                 )
                 .child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .id("voice-record-send")
-                                .test_support()
-                                .px_2()
-                                .py_1()
-                                .rounded(px(RADIUS_CHIP_PX))
-                                .bg(rgb(p.primary))
-                                .text_color(rgb(p.primary_foreground))
-                                .text_size(px(label_px))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.vm.finish_voice_recording();
-                                    this.sync_after_vm_change(window, cx);
-                                }))
-                                .child("Send"),
-                        )
-                        .child(
-                            div()
-                                .id("voice-record-cancel")
-                                .test_support()
-                                .px_2()
-                                .py_1()
-                                .rounded(px(RADIUS_CHIP_PX))
-                                .bg(rgb(p.card))
-                                .border_1()
-                                .border_color(rgb(p.border))
-                                .text_color(rgb(p.muted_foreground))
-                                .text_size(px(label_px))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.vm.cancel_voice_recording("Voice note cancelled");
-                                    this.sync_after_vm_change(window, cx);
-                                }))
-                                .child("Cancel"),
-                        ),
+                        .id("composer-voice-cancel-btn")
+                        .test_support()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(RADIUS_CHIP_PX))
+                        .bg(rgb(p.muted))
+                        .text_size(px(label_px))
+                        .text_color(rgb(p.foreground))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.vm.cancel_voice_recording("Voice note cancelled");
+                            this.sync_after_vm_change(window, cx);
+                        }))
+                        .child("Cancel"),
                 )
                 .into_any_element(),
         )

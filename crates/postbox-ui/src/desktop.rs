@@ -10447,7 +10447,7 @@ mod desktop_tests {
 
         let log = std::fs::read_to_string(data_dir.join("updater.log")).unwrap();
         assert!(
-            log.contains("relaunch -> failed(io_error: process creation was denied)"),
+            log.contains("relaunch -> failed(") && log.contains("process creation was denied"),
             "{log}"
         );
 

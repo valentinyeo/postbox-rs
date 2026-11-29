@@ -134,7 +134,10 @@ mod tests {
                     request.push(byte[0]);
                 }
                 let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
-                assert!(request.contains("\r\ncache-control: no-cache\r\n"), "{request}");
+                assert!(
+                    request.contains("\r\ncache-control: no-cache\r\n"),
+                    "{request}"
+                );
                 if redirect {
                     write!(
                         stream,
@@ -154,7 +157,10 @@ mod tests {
         });
         let source =
             GithubReleaseSource::with_manifest_url(format!("http://{address}/latest")).unwrap();
-        assert_eq!(source.fetch_manifest().unwrap().tag().as_deref(), Some("v0.2.0"));
+        assert_eq!(
+            source.fetch_manifest().unwrap().tag().as_deref(),
+            Some("v0.2.0")
+        );
         server.join().unwrap();
     }
 

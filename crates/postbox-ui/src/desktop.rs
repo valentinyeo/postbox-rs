@@ -3334,26 +3334,25 @@ impl PostboxShell {
             );
 
         let thread_open = self.vm.thread_panel().is_some();
-        let mut actions =
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .children(self.render_header_update_pill(p, cx))
-                .child(self.render_header_icon_button(
-                    p,
-                    HeaderButtonSpec {
-                        id: SharedString::from("chat-header-jump-btn"),
-                        label: "Jump to latest".to_owned(),
-                        glyph: None,
-                        icon: Some(gpui_kit::component::IconName::ArrowDown),
-                    },
-                    cx,
-                    |this, window, cx| {
-                        this.vm.jump_to_latest();
-                        this.sync_after_vm_change(window, cx);
-                    },
-                ));
+        let mut actions = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .children(self.render_header_update_pill(p, cx))
+            .child(self.render_header_icon_button(
+                p,
+                HeaderButtonSpec {
+                    id: SharedString::from("chat-header-jump-btn"),
+                    label: "Jump to latest".to_owned(),
+                    glyph: None,
+                    icon: Some(gpui_kit::component::IconName::ArrowDown),
+                },
+                cx,
+                |this, window, cx| {
+                    this.vm.jump_to_latest();
+                    this.sync_after_vm_change(window, cx);
+                },
+            ));
         actions = actions.child(self.render_header_icon_button(
             p,
             HeaderButtonSpec {
@@ -9198,13 +9197,22 @@ mod desktop_tests {
         cx.update(|cx| {
             shell.update(cx, |this, cx| {
                 this.started_at = Instant::now();
-                assert!(!this.maybe_check_updates_on_focus(cx), "cold start stays clear");
+                assert!(
+                    !this.maybe_check_updates_on_focus(cx),
+                    "cold start stays clear"
+                );
                 assert!(this.last_update_check.is_none());
                 this.started_at -= Duration::from_millis(UPDATE_FIRST_CHECK_DELAY_MS + 1);
                 let source = this.release_source.take();
-                assert!(!this.maybe_check_updates_on_focus(cx), "no source, no check");
+                assert!(
+                    !this.maybe_check_updates_on_focus(cx),
+                    "no source, no check"
+                );
                 this.release_source = source;
-                assert!(this.maybe_check_updates_on_focus(cx), "first eligible focus checks");
+                assert!(
+                    this.maybe_check_updates_on_focus(cx),
+                    "first eligible focus checks"
+                );
                 assert!(this.last_update_check.is_some());
                 // Even an expired cooldown cannot start a second in-flight check.
                 this.last_update_check =
@@ -9213,7 +9221,10 @@ mod desktop_tests {
             });
         });
         settle_update_cycle(cx, &shell);
-        assert_eq!(source.attempts.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(
+            source.attempts.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
 
         cx.update(|cx| {
             shell.update(cx, |this, cx| {
@@ -9225,10 +9236,16 @@ mod desktop_tests {
             });
         });
         settle_update_cycle(cx, &shell);
-        assert_eq!(source.attempts.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(
+            source.attempts.load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
         cx.update(|cx| {
             shell.update(cx, |this, cx| {
-                assert!(!this.maybe_check_updates_on_focus(cx), "the new check resets cooldown");
+                assert!(
+                    !this.maybe_check_updates_on_focus(cx),
+                    "the new check resets cooldown"
+                );
             });
         });
 
@@ -9256,14 +9273,20 @@ mod desktop_tests {
 
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            assert_eq!(window.find("header-update-pill").label(), Some("Update v0.2.0"));
+            assert_eq!(
+                window.find("header-update-pill").label(),
+                Some("Update v0.2.0")
+            );
             window.press("escape", cx);
         })
         .unwrap();
         cx.run_until_parked();
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            assert!(window.try_find("update-ready-card").is_some(), "Esc keeps the offer");
+            assert!(
+                window.try_find("update-ready-card").is_some(),
+                "Esc keeps the offer"
+            );
             assert!(window.try_find("header-update-pill").is_some());
             window.click("update-ready-later", cx);
         })
@@ -9272,7 +9295,10 @@ mod desktop_tests {
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find("update-ready-card").is_none());
-            assert!(window.try_find("header-update-pill").is_some(), "Later keeps the pill");
+            assert!(
+                window.try_find("header-update-pill").is_some(),
+                "Later keeps the pill"
+            );
             assert_eq!(std::fs::read(&live).unwrap(), b"installed build");
             window.click("header-update-pill", cx);
         })
@@ -9284,11 +9310,17 @@ mod desktop_tests {
         assert_eq!(calls[0].0, live);
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            assert!(window.try_find("header-update-pill").is_none(), "installed, no pill");
+            assert!(
+                window.try_find("header-update-pill").is_none(),
+                "installed, no pill"
+            );
         })
         .unwrap();
         let log = std::fs::read_to_string(data_dir.join("updater.log")).unwrap();
-        assert!(log.contains("check manual=false current=0.1.0 -> staged(v0.2.0)"), "{log}");
+        assert!(
+            log.contains("check manual=false current=0.1.0 -> staged(v0.2.0)"),
+            "{log}"
+        );
         assert!(log.contains("commit(v0.2.0) -> ok"), "{log}");
         assert!(log.contains("relaunch -> ok"), "{log}");
 
@@ -10233,7 +10265,10 @@ mod desktop_tests {
         .unwrap();
 
         let log = std::fs::read_to_string(data_dir.join("updater.log")).unwrap();
-        assert!(log.contains("check manual=false current=0.1.0 -> already_staged"), "{log}");
+        assert!(
+            log.contains("check manual=false current=0.1.0 -> already_staged"),
+            "{log}"
+        );
 
         let _ = std::fs::remove_dir_all(&install_dir);
         let _ = std::fs::remove_dir_all(&data_dir);
@@ -10288,7 +10323,10 @@ mod desktop_tests {
         });
 
         let log = std::fs::read_to_string(data_dir.join("updater.log")).unwrap();
-        assert!(log.contains("check manual=true current=0.1.0 -> failed(dns lookup failed)"), "{log}");
+        assert!(
+            log.contains("check manual=true current=0.1.0 -> failed(dns lookup failed)"),
+            "{log}"
+        );
 
         let _ = std::fs::remove_dir_all(&install_dir);
         let _ = std::fs::remove_dir_all(&data_dir);
@@ -10336,7 +10374,10 @@ mod desktop_tests {
         });
 
         let log = std::fs::read_to_string(data_dir.join("updater.log")).unwrap();
-        assert!(log.contains("check manual=true current=0.1.0 -> up_to_date"), "{log}");
+        assert!(
+            log.contains("check manual=true current=0.1.0 -> up_to_date"),
+            "{log}"
+        );
 
         let _ = std::fs::remove_dir_all(&install_dir);
         let _ = std::fs::remove_dir_all(&data_dir);
@@ -10405,7 +10446,10 @@ mod desktop_tests {
         });
 
         let log = std::fs::read_to_string(data_dir.join("updater.log")).unwrap();
-        assert!(log.contains("relaunch -> failed(process creation was denied)"), "{log}");
+        assert!(
+            log.contains("relaunch -> failed(process creation was denied)"),
+            "{log}"
+        );
 
         let _ = std::fs::remove_dir_all(&install_dir);
         let _ = std::fs::remove_dir_all(&data_dir);

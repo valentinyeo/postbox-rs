@@ -13,8 +13,8 @@ use crate::{FONT_MONO, FONT_SANS};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::{
     AsyncWindowContext, Context, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Task, WeakEntity,
-    Window, div, px, rgb,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Task,
+    WeakEntity, Window, div, px, rgb,
 };
 use postbox_core::control::{ControlRequest, ControlResponse, decode_request, encode_response};
 use postbox_core::crash::ExitKind;
@@ -431,7 +431,10 @@ impl PostboxShell {
         };
         append_updater_log(
             self.vm.data_dir(),
-            &format!("check manual={manual} current={} -> {result}", self.vm.version()),
+            &format!(
+                "check manual={manual} current={} -> {result}",
+                self.vm.version()
+            ),
         );
         let now_ms = now_millis();
         match outcome {

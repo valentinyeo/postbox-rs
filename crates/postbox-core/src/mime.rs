@@ -84,7 +84,10 @@ mod tests {
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             ),
             ("xls", "application/vnd.ms-excel"),
-            ("xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+            (
+                "xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ),
             ("ppt", "application/vnd.ms-powerpoint"),
             (
                 "pptx",
@@ -93,7 +96,10 @@ mod tests {
             ("bin", "application/octet-stream"),
         ] {
             assert_eq!(mime_type_for_filename(&format!("file.{ext}")), expected);
-            assert_eq!(mime_type_for_filename(&format!("file.{}", ext.to_uppercase())), expected);
+            assert_eq!(
+                mime_type_for_filename(&format!("file.{}", ext.to_uppercase())),
+                expected
+            );
         }
         for name in ["file", "file.", ".hidden", "file.unknown", ""] {
             assert_eq!(mime_type_for_filename(name), "application/octet-stream");

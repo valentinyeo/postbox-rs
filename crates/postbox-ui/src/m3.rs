@@ -478,7 +478,7 @@ impl PostboxViewModel {
                 "attach-error",
                 "Could not attach file",
                 "Select a chat first",
-                now_epoch_millis_public(),
+                now_epoch_millis_public().max(0) as u64,
             ));
             return 0;
         };
@@ -505,7 +505,10 @@ impl PostboxViewModel {
                         }
                         _ => format!("Could not read or save file: {error}"),
                     };
-                    let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+                    let name = path
+                        .file_name()
+                        .unwrap_or(path.as_os_str())
+                        .to_string_lossy();
                     failures.push(format!("{reason}: {name}"));
                 }
             }
@@ -521,9 +524,14 @@ impl PostboxViewModel {
                 "attach-error",
                 "Could not attach file",
                 reason,
-                now_epoch_millis_public(),
+                now_epoch_millis_public().max(0) as u64,
             ));
-        } else if self.m7.card.as_ref().is_some_and(|card| card.id == "attach-error") {
+        } else if self
+            .m7
+            .card
+            .as_ref()
+            .is_some_and(|card| card.id == "attach-error")
+        {
             self.m7.card = None;
         }
         staged

@@ -479,7 +479,10 @@ mod tests {
             )
             .unwrap();
             let body = String::from_utf8(body).unwrap();
-            assert!(body.contains(&format!("Content-Type: {expected}\r\n\r\n")), "{filename}");
+            assert!(
+                body.contains(&format!("Content-Type: {expected}\r\n\r\n")),
+                "{filename}"
+            );
             if ptt {
                 assert!(body.contains("filename=\"voice.ogg\""));
             }

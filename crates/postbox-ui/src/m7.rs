@@ -60,7 +60,10 @@ impl StatusCard {
     /// `true` when the card reports a failure, so the shell draws it in the destructive
     /// colour instead of the neutral border.
     pub fn is_error(&self) -> bool {
-        matches!(self.id.as_str(), "chat-not-found" | "update-error" | "attach-error")
+        matches!(
+            self.id.as_str(),
+            "chat-not-found" | "update-error" | "attach-error"
+        )
     }
 
     /// A failed update check or restart. The note carries the real reason.

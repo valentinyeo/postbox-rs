@@ -233,9 +233,7 @@ impl PostboxShell {
                 this.vm.stage_dropped_files(paths.paths());
                 this.sync_after_vm_change(window, cx);
             }))
-            .drag_over::<ExternalPaths>(move |style, _, _, _| {
-                style.border_color(rgb(drop_accent))
-            })
+            .drag_over::<ExternalPaths>(move |style, _, _, _| style.border_color(rgb(drop_accent)))
             // Clicks inside the menu belong to the menu, so they never reach the root's
             // outside-click handler that would close it.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

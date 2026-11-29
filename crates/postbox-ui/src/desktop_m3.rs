@@ -1547,7 +1547,10 @@ impl PostboxShell {
                         .and_then(|ext| ext.to_str())
                         .filter(|ext| !ext.is_empty())
                         .unwrap_or("FILE");
-                    (ext.chars().take(5).collect::<String>().to_uppercase(), rgb(p.muted).into())
+                    (
+                        ext.chars().take(5).collect::<String>().to_uppercase(),
+                        rgb(p.muted).into(),
+                    )
                 };
                 chip = chip
                     .h(px(36.0))
@@ -2203,6 +2206,15 @@ impl PostboxShell {
 #[cfg(test)]
 mod ram_diet_tests {
     use super::*;
+
+    #[test]
+    fn attachment_sizes_are_readable() {
+        assert_eq!(format_byte_size(0), "0 B");
+        assert_eq!(format_byte_size(512), "512 B");
+        assert_eq!(format_byte_size(184 * 1024), "184 KB");
+        assert_eq!(format_byte_size(2_516_582), "2.4 MB");
+        assert_eq!(format_byte_size(64 * 1024 * 1024), "64.0 MB");
+    }
 
     #[test]
     fn transient_and_persistent_texture_keys_partition_by_prefix() {

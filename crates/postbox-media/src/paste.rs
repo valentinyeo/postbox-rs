@@ -750,7 +750,9 @@ mod tests {
         ] {
             let path = dir.join(name);
             std::fs::write(&path, bytes).unwrap();
-            let item = staged.stage_disk_file(&chat, &dir.join("paste"), &path).unwrap();
+            let item = staged
+                .stage_disk_file(&chat, &dir.join("paste"), &path)
+                .unwrap();
             assert_eq!(item.is_image, is_image, "{name}");
             assert_eq!(item.thumb.is_some(), is_image, "{name}");
             assert_eq!(item.filename, name);
@@ -773,11 +775,13 @@ mod tests {
         let chat = ChatKey::new(Provider::Whatsapp, "main", "a@s.whatsapp.net");
         let mut staged = StagedAttachments::new();
         for ext in [
-            "pdf", "mp4", "mov", "webm", "mkv", "mp3", "wav", "ogg", "docx", "xlsx", "pptx",
-            "txt", "csv", "json", "zip", "unknown",
+            "pdf", "mp4", "mov", "webm", "mkv", "mp3", "wav", "ogg", "docx", "xlsx", "pptx", "txt",
+            "csv", "json", "zip", "unknown",
         ] {
             let name = format!("attachment.{ext}");
-            let item = staged.stage_bytes(&chat, &dir, &name, ext, b"file-bytes").unwrap();
+            let item = staged
+                .stage_bytes(&chat, &dir, &name, ext, b"file-bytes")
+                .unwrap();
             assert!(!item.is_image, "{ext}");
             assert!(item.thumb.is_none());
             assert_eq!(item.path.extension().unwrap(), ext);

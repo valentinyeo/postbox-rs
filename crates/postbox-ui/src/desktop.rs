@@ -4407,10 +4407,14 @@ impl Render for PostboxShell {
                 this.sync_after_vm_change(window, cx);
             }))
             .drag_over::<ExternalPaths>(move |style, _, _, _| {
-                style.border_color(rgb(drop_accent)).bg(rgb(drop_background))
+                style
+                    .border_color(rgb(drop_accent))
+                    .bg(rgb(drop_background))
             })
             .group_drag_over::<ExternalPaths>("file-drop-target", move |style| {
-                style.border_color(rgb(drop_accent)).bg(rgb(drop_background))
+                style
+                    .border_color(rgb(drop_accent))
+                    .bg(rgb(drop_background))
             })
             // The `+` button and the `+` menu stop propagation, so a left click that lands
             // anywhere else on the card closes an open menu.
@@ -8011,7 +8015,7 @@ mod desktop_tests {
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             let pos = window.find("composer-container").bounds().center();
-            window.dispatch_event(
+            let _ = window.dispatch_event(
                 gpui_kit::PlatformInput::FileDrop(gpui_kit::FileDropEvent::Entered {
                     position: pos,
                     paths: ExternalPaths(smallvec::smallvec![pdf.clone(), video.clone()]),
@@ -8019,13 +8023,14 @@ mod desktop_tests {
                 cx,
             );
             window.render_frame(cx);
-            window.dispatch_event(
+            let _ = window.dispatch_event(
                 gpui_kit::PlatformInput::FileDrop(gpui_kit::FileDropEvent::Submit {
                     position: pos,
                 }),
                 cx,
             );
-        }).unwrap();
+        })
+        .unwrap();
         cx.run_until_parked();
 
         cx.update_window(handle.into(), |_, window, cx| {
@@ -8033,7 +8038,10 @@ mod desktop_tests {
             assert_eq!(shell.read(cx).vm.staged_attachments().len(), 2);
             for id in ["staged-chip-0", "staged-chip-1"] {
                 let bounds = window.find(id).bounds();
-                assert!(bounds.size.width > px(100.0), "{id} must show a readable filename");
+                assert!(
+                    bounds.size.width > px(100.0),
+                    "{id} must show a readable filename"
+                );
                 assert!(bounds.size.width <= px(260.0));
                 assert_eq!(bounds.size.height, px(36.0));
             }
@@ -8046,15 +8054,19 @@ mod desktop_tests {
             assert!(texts.iter().any(|text| text == "PDF"));
             assert!(texts.iter().any(|text| text == "VID"));
             window.click("staged-remove-0", cx);
-        }).unwrap();
+        })
+        .unwrap();
         cx.run_until_parked();
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             assert_eq!(shell.read(cx).vm.staged_attachments().len(), 1);
-            assert_eq!(shell.read(cx).vm.staged_attachments().items()[0].filename, "demo.mp4");
+            assert_eq!(
+                shell.read(cx).vm.staged_attachments().items()[0].filename,
+                "demo.mp4"
+            );
             assert!(window.try_find("staged-chip-1").is_none());
             let pos = window.find("composer-container").bounds().center();
-            window.dispatch_event(
+            let _ = window.dispatch_event(
                 gpui_kit::PlatformInput::FileDrop(gpui_kit::FileDropEvent::Entered {
                     position: pos,
                     paths: ExternalPaths(smallvec::smallvec![pdf.clone()]),
@@ -8062,19 +8074,21 @@ mod desktop_tests {
                 cx,
             );
             window.render_frame(cx);
-            window.dispatch_event(
+            let _ = window.dispatch_event(
                 gpui_kit::PlatformInput::FileDrop(gpui_kit::FileDropEvent::Submit {
                     position: pos,
                 }),
                 cx,
             );
-        }).unwrap();
+        })
+        .unwrap();
         cx.run_until_parked();
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             assert_eq!(shell.read(cx).vm.staged_attachments().len(), 2);
             window.click("composer-send-btn", cx);
-        }).unwrap();
+        })
+        .unwrap();
         cx.run_until_parked();
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -8083,14 +8097,23 @@ mod desktop_tests {
             assert!(window.try_find("staged-attachments-strip").is_none());
             assert_eq!(vm.store().list_outbox().unwrap().len(), 2);
             for (name, kind, mime) in [
-                ("Quarterly_Report.pdf", postbox_core::MediaKind::Document, "application/pdf"),
+                (
+                    "Quarterly_Report.pdf",
+                    postbox_core::MediaKind::Document,
+                    "application/pdf",
+                ),
                 ("demo.mp4", postbox_core::MediaKind::Video, "video/mp4"),
             ] {
-                let msg = vm.messages().iter().find(|msg| msg.filename.as_deref() == Some(name)).unwrap();
+                let msg = vm
+                    .messages()
+                    .iter()
+                    .find(|msg| msg.filename.as_deref() == Some(name))
+                    .unwrap();
                 assert_eq!(msg.media_kind, Some(kind));
                 assert_eq!(msg.mime_type.as_deref(), Some(mime));
             }
-        }).unwrap();
+        })
+        .unwrap();
         std::fs::remove_dir_all(data_dir).unwrap();
     }
 
@@ -8103,7 +8126,10 @@ mod desktop_tests {
         let mut ctx = seeded_launch_ctx();
         ctx.data_dir = data_dir.clone();
         let (handle, shell) = open_shell_with_ctx(cx, ctx);
-        for (index, target) in ["chat-row-0", "msg-bubble-1", "composer-plus-menu"].iter().enumerate() {
+        for (index, target) in ["chat-row-0", "msg-bubble-1", "composer-plus-menu"]
+            .iter()
+            .enumerate()
+        {
             cx.update_window(handle.into(), |_, window, cx| {
                 window.render_frame(cx);
                 if *target == "composer-plus-menu" {
@@ -8111,7 +8137,7 @@ mod desktop_tests {
                     window.render_frame(cx);
                 }
                 let pos = window.find(*target).bounds().center();
-                window.dispatch_event(
+                let _ = window.dispatch_event(
                     gpui_kit::PlatformInput::FileDrop(gpui_kit::FileDropEvent::Entered {
                         position: pos,
                         paths: ExternalPaths(smallvec::smallvec![pdf.clone()]),
@@ -8119,13 +8145,14 @@ mod desktop_tests {
                     cx,
                 );
                 window.render_frame(cx);
-                window.dispatch_event(
+                let _ = window.dispatch_event(
                     gpui_kit::PlatformInput::FileDrop(gpui_kit::FileDropEvent::Submit {
                         position: pos,
                     }),
                     cx,
                 );
-            }).unwrap();
+            })
+            .unwrap();
             cx.run_until_parked();
             cx.update(|cx| {
                 assert_eq!(shell.read(cx).vm.staged_attachments().len(), index + 1);
@@ -8144,7 +8171,7 @@ mod desktop_tests {
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             let pos = window.find("composer-container").bounds().center();
-            window.dispatch_event(
+            let _ = window.dispatch_event(
                 gpui_kit::PlatformInput::FileDrop(gpui_kit::FileDropEvent::Entered {
                     position: pos,
                     paths: ExternalPaths(smallvec::smallvec![data_dir.clone()]),
@@ -8152,26 +8179,37 @@ mod desktop_tests {
                 cx,
             );
             window.render_frame(cx);
-            window.dispatch_event(
+            let _ = window.dispatch_event(
                 gpui_kit::PlatformInput::FileDrop(gpui_kit::FileDropEvent::Submit {
                     position: pos,
                 }),
                 cx,
             );
-        }).unwrap();
+        })
+        .unwrap();
         cx.run_until_parked();
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             assert!(shell.read(cx).vm.staged_attachments().is_empty());
             assert!(window.try_find("status-card-attach-error").is_some());
-            assert!(shell.read(cx).vm.status_card().unwrap().note.contains("Folders cannot be attached"));
+            assert!(
+                shell
+                    .read(cx)
+                    .vm
+                    .status_card()
+                    .unwrap()
+                    .note
+                    .contains("Folders cannot be attached")
+            );
             window.click("status-card-close", cx);
-        }).unwrap();
+        })
+        .unwrap();
         cx.run_until_parked();
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find("status-card-attach-error").is_none());
-        }).unwrap();
+        })
+        .unwrap();
         std::fs::remove_dir_all(data_dir).unwrap();
     }
 

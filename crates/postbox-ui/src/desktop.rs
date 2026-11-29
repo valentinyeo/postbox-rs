@@ -8049,7 +8049,10 @@ mod desktop_tests {
                 .into_iter()
                 .map(|text| text.text().to_owned())
                 .collect();
-            assert!(texts.iter().any(|text| text == "Quarterly_Report.pdf"));
+            assert!(
+                texts.iter().any(|text| text == "Quarterly_Report.pdf"),
+                "rendered pill text: {texts:?}"
+            );
             assert!(texts.iter().any(|text| text == "demo.mp4"));
             assert!(texts.iter().any(|text| text == "PDF"));
             assert!(texts.iter().any(|text| text == "VID"));

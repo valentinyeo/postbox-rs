@@ -2283,7 +2283,9 @@ impl PostboxShell {
                     .pb(px(4.0))
                     // The date divider sits on the same centred column as the rows, so its
                     // label and its hairline never disagree with the messages below it.
-                    .when(!narrow, |el| el.max_w(px(CHAT_COLUMN_MAX_WIDTH_PX)).mx_auto());
+                    .when(!narrow, |el| {
+                        el.max_w(px(CHAT_COLUMN_MAX_WIDTH_PX)).mx_auto()
+                    });
                 divider = if narrow {
                     if slack_style {
                         divider
@@ -2296,9 +2298,7 @@ impl PostboxShell {
                 } else if slack_style {
                     // Land the label on the message text column inside the centred 920px row:
                     // 16px of row padding plus the avatar and its gap.
-                    divider
-                        .pl(px(16.0 + SLACK_AVATAR_GUTTER_PX))
-                        .pr_4()
+                    divider.pl(px(16.0 + SLACK_AVATAR_GUTTER_PX)).pr_4()
                 } else {
                     divider.px_4()
                 };
@@ -2946,7 +2946,9 @@ impl PostboxShell {
                             .top(px(top_pt))
                             // Flush with the bubble, which sits on the row's own 16px padding
                             // in the centred column and on the 20px gutter in the thread panel.
-                            .when(slack_style && narrow, |el| el.right(px(TIMELINE_ROW_INSET_PX)))
+                            .when(slack_style && narrow, |el| {
+                                el.right(px(TIMELINE_ROW_INSET_PX))
+                            })
                             .when(slack_style && !narrow, |el| el.right(px(16.0)))
                             .when(!slack_style && message.from_me, |el| el.left(px(16.0)))
                             .when(!slack_style && !message.from_me, |el| el.right(px(16.0))),

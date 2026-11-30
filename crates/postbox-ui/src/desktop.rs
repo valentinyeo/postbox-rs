@@ -2280,14 +2280,27 @@ impl PostboxShell {
                     .items_center()
                     .gap_2p5()
                     .pt(px(if slack_style { 8.0 } else { 6.0 }))
-                    .pb(px(4.0));
-                divider = if slack_style {
+                    .pb(px(4.0))
+                    // The date divider sits on the same centred column as the rows, so its
+                    // label and its hairline never disagree with the messages below it.
+                    .when(!narrow, |el| el.max_w(px(CHAT_COLUMN_MAX_WIDTH_PX)).mx_auto());
+                divider = if narrow {
+                    if slack_style {
+                        divider
+                            // The scroller row already insets every child by 12px.
+                            .pl(px(SLACK_TEXT_INSET_PX - MESSAGE_SCROLLER_ROW_INSET_PX))
+                            .pr(px(TIMELINE_ROW_INSET_PX))
+                    } else {
+                        divider.px(px(TIMELINE_ROW_INSET_PX))
+                    }
+                } else if slack_style {
+                    // Land the label on the message text column inside the centred 920px row:
+                    // 16px of row padding plus the avatar and its gap.
                     divider
-                        // The scroller row already insets every child by 12px.
-                        .pl(px(SLACK_TEXT_INSET_PX - MESSAGE_SCROLLER_ROW_INSET_PX))
-                        .pr(px(TIMELINE_ROW_INSET_PX))
+                        .pl(px(16.0 + SLACK_AVATAR_GUTTER_PX))
+                        .pr_4()
                 } else {
-                    divider.px(px(TIMELINE_ROW_INSET_PX))
+                    divider.px_4()
                 };
                 divider
                     .child(
@@ -2893,10 +2906,11 @@ impl PostboxShell {
                     .when(!message.deleted, |el| el.group(group_name.clone()))
                     .w_full()
                     .min_w_0()
-                    // The Slack timeline fills the pane on one 20px gutter; chat bubbles keep
-                    // their centred column so a wide window never stretches them.
-                    .when(slack_style, |el| el.px(px(TIMELINE_ROW_INSET_PX)))
-                    .when(!slack_style, |el| {
+                    // A Slack main-timeline row shares the composer's centred column, so a wide
+                    // window never stretches it. Only the narrow thread panel keeps the 20px
+                    // gutter, because it is already a column of its own.
+                    .when(narrow, |el| el.px(px(TIMELINE_ROW_INSET_PX)))
+                    .when(!narrow, |el| {
                         el.max_w(px(CHAT_COLUMN_MAX_WIDTH_PX)).mx_auto().px_4()
                     })
                     .pt(px(top_pt))
@@ -2930,7 +2944,10 @@ impl PostboxShell {
                         reaction_bar
                             .absolute()
                             .top(px(top_pt))
-                            .when(slack_style, |el| el.right(px(TIMELINE_ROW_INSET_PX)))
+                            // Flush with the bubble, which sits on the row's own 16px padding
+                            // in the centred column and on the 20px gutter in the thread panel.
+                            .when(slack_style && narrow, |el| el.right(px(TIMELINE_ROW_INSET_PX)))
+                            .when(slack_style && !narrow, |el| el.right(px(16.0)))
                             .when(!slack_style && message.from_me, |el| el.left(px(16.0)))
                             .when(!slack_style && !message.from_me, |el| el.right(px(16.0))),
                     );
@@ -10933,7 +10950,9 @@ mod desktop_tests {
     #[gpui_kit::test]
     fn slack_rows_render_flat_on_one_gutter_with_a_readable_date(cx: &mut TestAppContext) {
         let (ctx, channel, _dm) = slack_message_launch_ctx();
-        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+        // A wide window, so the main pane is wider than the chat column and the row can show
+        // whether it centres or stretches.
+        let (handle, shell) = open_shell_with_ctx_at_width(cx, ctx, 1600.0);
         cx.update_window(handle.into(), |_, window, cx| {
             shell.update(cx, |this, cx| {
                 this.vm.select_chat_key(&channel);
@@ -10950,22 +10969,33 @@ mod desktop_tests {
             assert!(label.contains("Nov 2"), "{label}");
             assert!(window.try_find("msg-date-0").is_some());
 
-            // The row lands on the chat header's own 20px gridline and runs to the trailing one,
-            // with no black side gutters.
+            // A Slack row shares the composer's centred 920px column instead of running the
+            // full pane width.
             let (pane_left, pane_right, _) = edges(window, "chat-main-column");
-            let (header_left, _, _) = edges(window, "chat-header-title");
+            assert!(
+                pane_right - pane_left > CHAT_COLUMN_MAX_WIDTH_PX,
+                "the pane is {}px wide, too narrow to tell a centred row from a full one",
+                pane_right - pane_left
+            );
             let (row_left, row_right, _) = edges(window, "msg-bubble-1");
+            let (composer_left, composer_right, _) = edges(window, "composer-container");
             assert!(
-                (row_left - header_left).abs() < 1.5,
-                "row starts at {row_left}px, the header text at {header_left}px"
+                (row_left - composer_left).abs() < 1.5,
+                "row starts at {row_left}px, the composer at {composer_left}px"
             );
             assert!(
-                (row_left - (pane_left + TIMELINE_PADDING_PX)).abs() < 4.0,
-                "row starts at {row_left}px, near the {TIMELINE_PADDING_PX}px gutter"
+                (row_right - composer_right).abs() < 1.5,
+                "row ends at {row_right}px, the composer at {composer_right}px"
             );
             assert!(
-                (pane_right - row_right - TIMELINE_PADDING_PX).abs() < 4.0,
-                "row ends at {row_right}px, which is not the 20px trailing gutter"
+                (row_right - row_left - (CHAT_COLUMN_MAX_WIDTH_PX - 32.0)).abs() < 2.0,
+                "row is {}px wide, expected {}",
+                row_right - row_left,
+                CHAT_COLUMN_MAX_WIDTH_PX - 32.0
+            );
+            assert!(
+                row_right < pane_right - 100.0,
+                "row ends at {row_right}px, near the {pane_right}px pane edge"
             );
             let (avatar_left, avatar_right, avatar_height) = edges(window, "msg-sender-avatar-1");
             assert!(
@@ -11145,7 +11175,8 @@ mod desktop_tests {
     #[gpui_kit::test]
     fn slack_grouped_and_strip_rows_share_the_text_column(cx: &mut TestAppContext) {
         let (ctx, channel) = slack_grouped_launch_ctx();
-        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+        // A wide window, so the rows sit inside the centred column rather than the pane.
+        let (handle, shell) = open_shell_with_ctx_at_width(cx, ctx, 1600.0);
         cx.update_window(handle.into(), |_, window, cx| {
             shell.update(cx, |this, cx| {
                 this.vm.select_chat_key(&channel);
@@ -11153,9 +11184,14 @@ mod desktop_tests {
             });
             window.render_frame(cx);
 
-            let (pane_left, _, _) = edges(window, "chat-main-column");
-            // Every Slack line hangs off one text column, 58px in from the pane edge.
-            let column = pane_left + SLACK_TEXT_INSET_PX;
+            // Every Slack line hangs off the bubble's own text column inside the centred row.
+            let (row_left, row_right, _) = edges(window, "msg-bubble-1");
+            let (composer_left, composer_right, _) = edges(window, "composer-container");
+            assert!(
+                (row_left - composer_left).abs() < 1.5,
+                "row starts at {row_left}px, the composer at {composer_left}px"
+            );
+            let column = row_left + SLACK_AVATAR_GUTTER_PX;
             let on_column = |left: f32, what: &str| {
                 assert!(
                     (left - column).abs() < 1.5,
@@ -11185,9 +11221,28 @@ mod desktop_tests {
             let (quote_left, _, _) = edges(window, "msg-quote-3");
             on_column(quote_left, "the quoted-reply strip");
 
-            // The date label sits on the message text column, not 12px further in.
-            let (date_left, _, _) = edges(window, "msg-date-label-0");
+            // The date label sits on the message text column, not 12px further in, and its
+            // hairline stops at the right edge of the centred column.
+            let (date_left, date_right, _) = edges(window, "msg-date-label-0");
             on_column(date_left, "the date label");
+            assert!(
+                date_right <= row_right + 1.5 && date_right <= composer_right + 1.5,
+                "the date label ends at {date_right}px, past the {row_right}px column"
+            );
+            let (divider_left, divider_right, _) = edges(window, "msg-date-0");
+            assert!(
+                (divider_left - (row_left - 16.0)).abs() < 1.5,
+                "the date divider starts at {divider_left}px, the column edge at {}px",
+                row_left - 16.0
+            );
+            // The hairline runs the full width of the centred column, so it stops at the
+            // column's trailing edge rather than the bubble's inner padding.
+            let column_right = row_left - 16.0 + CHAT_COLUMN_MAX_WIDTH_PX;
+            assert!(
+                (divider_right - column_right).abs() < 1.5,
+                "the date divider ends at {divider_right}px, the column at {column_right}px"
+            );
+            assert!(composer_right < column_right);
         })
         .unwrap();
     }

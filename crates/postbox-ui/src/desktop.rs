@@ -10990,10 +10990,17 @@ mod desktop_tests {
                 "row ends at {row_right}px, the composer at {composer_right}px"
             );
             assert!(
-                (row_right - row_left - (CHAT_COLUMN_MAX_WIDTH_PX - 32.0)).abs() < 2.0,
-                "row is {}px wide, expected {}",
+                (row_right - row_left - (composer_right - composer_left)).abs() < 1.5,
+                "row is {}px wide, the composer is {}px wide",
                 row_right - row_left,
-                CHAT_COLUMN_MAX_WIDTH_PX - 32.0
+                composer_right - composer_left
+            );
+            assert!(
+                row_right - row_left <= CHAT_COLUMN_MAX_WIDTH_PX
+                    && row_right - row_left >= CHAT_COLUMN_MAX_WIDTH_PX - 40.0,
+                "row is {}px wide, expected between {} and {CHAT_COLUMN_MAX_WIDTH_PX}",
+                row_right - row_left,
+                CHAT_COLUMN_MAX_WIDTH_PX - 40.0
             );
             assert!(
                 row_right < pane_right - 100.0,

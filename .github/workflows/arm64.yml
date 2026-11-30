@@ -1,0 +1,91 @@
+name: arm64
+
+# Adds a native Windows ARM64 build (for the Snapdragon ThinkPads) to every release
+# that `ci` publishes. It runs after `ci` and never touches the x64 assets or update.json.
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to add the ARM64 build to (e.g. v0.1.145)
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: arm64-${{ github.event.workflow_run.run_number || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  release-windows-arm64:
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: windows-latest
+    env:
+      TARGET: aarch64-pc-windows-msvc
+    steps:
+      - name: Resolve tag and commit
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          RUN_NUMBER: ${{ github.event.workflow_run.run_number }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:EVENT_NAME -eq 'workflow_dispatch') {
+            if ($env:INPUT_TAG -notmatch '^v\d+\.\d+\.\d+$') { throw "Invalid tag: $env:INPUT_TAG" }
+            $tag = $env:INPUT_TAG; $ref = $tag
+          } else {
+            $tag = "v0.1.$env:RUN_NUMBER"; $ref = $env:HEAD_SHA
+          }
+          $version = $tag.TrimStart('v')
+          "RELEASE_TAG=$tag" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "RELEASE_VERSION=$version" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "POSTBOX_VERSION=$version" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "CHECKOUT_REF=$ref" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: arm64
+      - name: Put clang on PATH (ring / sqlite need it for ARM64)
+        shell: pwsh
+        run: '"C:\Program Files\LLVM\bin" | Out-File $env:GITHUB_PATH -Encoding utf8 -Append'
+      - name: Build ARM64 release binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --release --target $env:TARGET -p postbox-app --features desktop
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --target $env:TARGET -p postbox-ctl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package, verify ARM64 and upload to the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Get-PEMachine($p) { $b = [IO.File]::ReadAllBytes($p); $o = [BitConverter]::ToInt32($b, 0x3C); [BitConverter]::ToUInt16($b, $o + 4) }
+          $out = "target/$env:TARGET/release"
+          $stage = "dist/postbox-windows-arm64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "$out/postbox.exe", "$out/postboxctl.exe" $stage
+          Copy-Item "assets/IBMPlex*.ttf", "assets/IBM-Plex-LICENSE.txt" $stage
+          foreach ($exe in 'postbox.exe', 'postboxctl.exe') {
+            $m = Get-PEMachine "$stage/$exe"
+            if ($m -ne 0xAA64) { throw "$exe is not ARM64 (machine 0x$('{0:X}' -f $m))" }
+          }
+          $zip = "dist/postbox-windows-arm64.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zip -Force
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText((Join-Path (Get-Location) "dist/SHA256SUMS-arm64.txt"), "$hash  postbox-windows-arm64.zip`n", (New-Object Text.UTF8Encoding($false)))
+          gh release upload $env:RELEASE_TAG $zip "dist/SHA256SUMS-arm64.txt" --repo $env:GITHUB_REPOSITORY --clobber
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

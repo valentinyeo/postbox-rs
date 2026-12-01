@@ -1579,7 +1579,13 @@ mod desktop_tests {
                 assert_eq!(player.position_ms, 30_000);
                 assert_eq!(player.frame_pts_ms, 30_000);
                 assert!(player.frames_presented > before);
-                let key = this.video_runtime.as_ref().unwrap().resident_key.as_ref().unwrap();
+                let key = this
+                    .video_runtime
+                    .as_ref()
+                    .unwrap()
+                    .resident_key
+                    .as_ref()
+                    .unwrap();
                 assert_eq!(key, &video_player_tex_key("vid1", 30_000));
                 assert!(this.gpu_textures.peek(key).is_some());
                 assert!(this.video_timer_task.is_none());
@@ -1619,31 +1625,35 @@ mod desktop_tests {
     #[gpui_kit::test]
     fn refocus_reloads_video_thumbnail_after_idle_trim(cx: &mut TestAppContext) {
         let h = open_harness(cx);
-        let key = cx.update_window(h.handle.into(), |_, window, cx| {
-            h.shell.update(cx, |this, cx| {
-                let Some(crate::m6::VideoThumbState::Ready(thumb)) =
-                    this.vm.video_thumb_state(&h.chat, "vid1")
-                else {
-                    panic!("cached thumbnail must be ready");
-                };
-                let key = video_thumb_tex_key(&h.chat.id, "vid1", &thumb.path);
-                let decoded = postbox_media::decode::decode_file_sync(
-                    &thumb.path,
-                    PREVIEW_MAX_W,
-                    PREVIEW_MAX_H,
-                    false,
-                )
-                .unwrap();
-                this.gpu_textures.ensure_decoded_inserted(&key, &decoded, window, cx);
-                assert!(this.gpu_textures.peek(&key).is_some());
-                key
+        let key = cx
+            .update_window(h.handle.into(), |_, window, cx| {
+                h.shell.update(cx, |this, cx| {
+                    let Some(crate::m6::VideoThumbState::Ready(thumb)) =
+                        this.vm.video_thumb_state(&h.chat, "vid1")
+                    else {
+                        panic!("cached thumbnail must be ready");
+                    };
+                    let key = video_thumb_tex_key(&h.chat.id, "vid1", &thumb.path);
+                    let decoded = postbox_media::decode::decode_file_sync(
+                        &thumb.path,
+                        PREVIEW_MAX_W,
+                        PREVIEW_MAX_H,
+                        false,
+                    )
+                    .unwrap();
+                    this.gpu_textures
+                        .ensure_decoded_inserted(&key, &decoded, window, cx);
+                    assert!(this.gpu_textures.peek(&key).is_some());
+                    key
+                })
             })
-        }).unwrap();
+            .unwrap();
         let mut visual = gpui_kit::VisualTestContext::from_window(h.handle.into(), cx);
         visual.deactivate_window();
         cx.run_until_parked();
         cx.update(|cx| assert!(h.shell.read(cx).gpu_textures.peek(&key).is_none()));
-        cx.update_window(h.handle.into(), |_, window, _| window.activate_window()).unwrap();
+        cx.update_window(h.handle.into(), |_, window, _| window.activate_window())
+            .unwrap();
         cx.run_until_parked();
         cx.update(|cx| assert!(h.shell.read(cx).gpu_textures.peek(&key).is_some()));
         assert_eq!(h.mock.extract_count(), 1);
@@ -1664,8 +1674,9 @@ mod desktop_tests {
         // Pump a few ticks: PCM reaches the render stream and the audio clock drives the clock.
         for step in 1..=4u64 {
             cx.update_window(h.handle.into(), |_, window, cx| {
-                h.shell
-                    .update(cx, |this, cx| this.pump_video_player(step * 20, false, window, cx));
+                h.shell.update(cx, |this, cx| {
+                    this.pump_video_player(step * 20, false, window, cx)
+                });
             })
             .unwrap();
             cx.run_until_parked();

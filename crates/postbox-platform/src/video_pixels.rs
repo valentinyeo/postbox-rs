@@ -20,7 +20,12 @@ impl Aperture {
 }
 
 /// Contiguous buffers start at the lowest address, unlike Lock2D's top-row pointer.
-pub(crate) fn rgb32_to_rgba(buffer: &[u8], stride: i32, width: u32, height: u32) -> Option<Vec<u8>> {
+pub(crate) fn rgb32_to_rgba(
+    buffer: &[u8],
+    stride: i32,
+    width: u32,
+    height: u32,
+) -> Option<Vec<u8>> {
     let rows = usize::try_from(height).ok()?;
     let row_bytes = usize::try_from(width).ok()?.checked_mul(4)?;
     let pitch = stride.unsigned_abs() as usize;
@@ -41,7 +46,7 @@ pub(crate) fn rgb32_to_rgba(buffer: &[u8], stride: i32, width: u32, height: u32)
 }
 
 pub(crate) fn copy_bgrx_row(src: &[u8], dst: &mut [u8]) {
-    for (src, dst) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+    for (src, dst) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<4>().0) {
         dst.copy_from_slice(&[src[2], src[1], src[0], 255]);
     }
 }
@@ -136,7 +141,7 @@ mod tests {
     }
 
     fn red(frame: &VideoFrame) -> Vec<u8> {
-        frame.rgba.chunks_exact(4).map(|p| p[0]).collect()
+        frame.rgba.as_chunks::<4>().0.iter().map(|p| p[0]).collect()
     }
 
     #[test]
@@ -170,10 +175,7 @@ mod tests {
         );
         for invalid in [
             Aperture { x: 2, ..crop },
-            Aperture {
-                width: 0,
-                ..crop
-            },
+            Aperture { width: 0, ..crop },
             Aperture {
                 x: u32::MAX,
                 ..crop

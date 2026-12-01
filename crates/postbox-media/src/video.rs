@@ -321,7 +321,10 @@ mod tests {
     #[test]
     fn cache_keys_and_paths_are_content_addressed() {
         let sha = "abcd1234ef567890";
-        assert_eq!(video_thumbnail_cache_key(sha), format!("{VIDEO_THUMB_CACHE_PREFIX}{sha}"));
+        assert_eq!(
+            video_thumbnail_cache_key(sha),
+            format!("{VIDEO_THUMB_CACHE_PREFIX}{sha}")
+        );
         assert_eq!(
             video_thumbnail_rel_path(sha),
             format!("{VIDEO_THUMB_DIR}/ab/{sha}.png")

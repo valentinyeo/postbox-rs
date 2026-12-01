@@ -295,7 +295,10 @@ impl PostboxShell {
         } else if let Some((pos, dur)) = saved_pos.filter(|&(_, d)| d > 0) {
             (pos, dur)
         } else {
-            (saved_pos.map_or(0, |(pos, _)| pos), probed_dur_ms.unwrap_or(0))
+            (
+                saved_pos.map_or(0, |(pos, _)| pos),
+                probed_dur_ms.unwrap_or(0),
+            )
         };
         let progress = if dur_ms > 0 {
             (pos_ms as f32 / dur_ms as f32).clamp(0.0, 1.0)

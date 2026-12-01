@@ -270,6 +270,9 @@ pub enum SyncEvent {
         prepended: usize,
         exhausted: bool,
     },
+    MessagesFetchFailed {
+        chat: ChatKey,
+    },
     OutboxUpdated {
         chat: ChatKey,
         notice: Option<String>,
@@ -435,8 +438,8 @@ pub struct SyncWorkerHandle {
 }
 
 pub fn create_sync_bridge() -> (SyncBridge, SyncWorkerHandle) {
-    let (cmd_tx, cmd_rx) = async_channel::bounded(256);
-    let (event_tx, event_rx) = async_channel::bounded(512);
+    let (cmd_tx, cmd_rx) = async_channel::bounded(1024);
+    let (event_tx, event_rx) = async_channel::bounded(1024);
     (
         SyncBridge { cmd_tx, event_rx },
         SyncWorkerHandle { cmd_rx, event_tx },

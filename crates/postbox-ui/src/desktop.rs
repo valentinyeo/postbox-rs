@@ -1360,9 +1360,13 @@ impl PostboxShell {
         let current_len = self.timeline_state.read(cx).item_count();
         if current_len != new_timeline_len || scroll_latest {
             self.timeline_state.update(cx, |state, cx| {
+                let follow_tail = scroll_latest || !state.is_scrolled_up();
+                let anchor = state.logical_scroll_top();
                 state.reset(new_timeline_len, cx);
-                if scroll_latest {
+                if follow_tail {
                     state.scroll_to_end(cx);
+                } else {
+                    state.scroll_to_offset(anchor, cx);
                 }
             });
         }
@@ -5616,6 +5620,83 @@ mod desktop_tests {
             .expect("open Postbox test window");
             (window.downcast::<Root>().expect("Base Root"), shell)
         })
+    }
+
+    #[gpui_kit::test]
+    fn live_appends_follow_the_tail_without_moving_a_history_reader(cx: &mut TestAppContext) {
+        for (reading_history, jump_latest) in [(false, false), (true, false), (true, true)] {
+            let mut ctx = seeded_launch_ctx();
+            let chat = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
+            let template = ctx.store.get_message(&chat, "m1").unwrap().unwrap();
+            for index in 1..120 {
+                let mut message = template.clone();
+                message.msg_id = format!("history-{index}");
+                message.ts = format!("2025-01-15T12:{:02}:{:02}Z", index / 60, index % 60);
+                message.body = format!("Message {index} for the scroll regression");
+                ctx.store.upsert_message(&message).unwrap();
+            }
+            let (handle, shell) = open_shell_with_ctx(cx, ctx);
+            cx.run_until_parked();
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                if reading_history {
+                    let timeline_state = shell.read(cx).timeline_state.clone();
+                    timeline_state.update(cx, |state, cx| {
+                        state.scroll_to_offset(
+                            gpui_kit::ListOffset {
+                                item_ix: 3,
+                                offset_in_item: px(9.0),
+                            },
+                            cx,
+                        );
+                    });
+                    window.render_frame(cx);
+                }
+                let anchor = shell.read(cx).timeline_state.read(cx).logical_scroll_top();
+                shell.update(cx, |this, cx| {
+                    assert_eq!(
+                        this.timeline_state.read(cx).is_scrolled_up(),
+                        reading_history
+                    );
+                    let mut message = template.clone();
+                    message.msg_id = "live-append".into();
+                    message.ts = "2025-01-15T12:03:00Z".into();
+                    message.body = "The incoming message must be visible immediately".into();
+                    this.vm.store_mut().upsert_message(&message).unwrap();
+                    if jump_latest {
+                        this.vm.jump_to_latest();
+                    }
+                    this.apply_sync_events(
+                        vec![SyncEvent::MessagesUpdated {
+                            chat: chat.clone(),
+                            prepended: 0,
+                            exhausted: false,
+                        }],
+                        window,
+                        cx,
+                    );
+                });
+                window.render_frame(cx);
+                let this = shell.read(cx);
+                let state = this.timeline_state.read(cx);
+                if reading_history && !jump_latest {
+                    assert!(state.is_scrolled_up());
+                    let position = state.logical_scroll_top();
+                    assert_eq!(
+                        (position.item_ix, position.offset_in_item),
+                        (anchor.item_ix, anchor.offset_in_item)
+                    );
+                } else {
+                    assert!(state.is_following_tail());
+                    let index = this.vm.timeline_items().len() - 1;
+                    let bubble = window.find(format!("msg-bubble-{index}")).bounds();
+                    let composer = window.find("composer-container").bounds();
+                    assert!(bubble.bottom() <= composer.top());
+                    assert!(bubble.top() >= px(HEADER_HEIGHT_PX));
+                }
+            })
+            .unwrap();
+        }
     }
 
     /// A copy of the seeded workspace where Alice's chat carries real links.

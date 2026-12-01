@@ -428,14 +428,16 @@ impl PostboxViewModel {
         std::mem::take(&mut self.emitted_sync_commands)
     }
 
-    pub(crate) fn emit_sync_command(&mut self, cmd: SyncCommand) {
-        if let Some(tx) = &self.sync_cmd_tx {
-            let _ = tx.try_send(cmd.clone());
-        }
+    pub(crate) fn emit_sync_command(&mut self, cmd: SyncCommand) -> bool {
+        let sent = self
+            .sync_cmd_tx
+            .as_ref()
+            .is_none_or(|tx| tx.try_send(cmd.clone()).is_ok());
         if self.emitted_sync_commands.len() >= 128 {
             self.emitted_sync_commands.remove(0);
         }
         self.emitted_sync_commands.push(cmd);
+        sent
     }
 
     pub fn hub_status(&self) -> &HubConnectionStatus {
@@ -509,6 +511,10 @@ impl PostboxViewModel {
                     self.refresh_thread_panel_messages();
                 }
                 timeline_prepended
+            }
+            SyncEvent::MessagesFetchFailed { chat } => {
+                self.last_fetched_chat_ts.remove(&chat);
+                0
             }
             SyncEvent::OutboxUpdated { chat, notice } => {
                 if let Some(n) = notice {
@@ -1308,19 +1314,6 @@ impl PostboxViewModel {
 
         self.chats = chats;
 
-        let avatar_targets: Vec<ChatKey> = self
-            .chats
-            .iter()
-            .take(256)
-            .filter(|c| postbox_media::avatar::chat_avatar_enabled(c.key.provider))
-            .map(|c| c.key.clone())
-            .collect();
-        for chat_key in avatar_targets {
-            if self.m3.avatar_requested.insert(chat_key.clone()) {
-                self.emit_sync_command(SyncCommand::FetchAvatar { chat: chat_key });
-            }
-        }
-
         let view_key = view.view_key();
         let remembered = self
             .view_selected_chat
@@ -1364,21 +1357,41 @@ impl PostboxViewModel {
             }
             self.load_active_draft();
         }
-        self.refresh_messages();
         if let Some(selected) = self.selected_chat().cloned()
-            && (chat_changed || self.chat_has_unfetched_newer_messages(&selected))
+            && (chat_changed
+                || !self.last_fetched_chat_ts.contains_key(&selected.key)
+                || self.chat_has_unfetched_newer_messages(&selected))
         {
             self.emit_fetch_chat_messages(&selected);
+        }
+        self.refresh_messages();
+
+        let avatar_targets: Vec<ChatKey> = self
+            .chats
+            .iter()
+            .filter(|c| postbox_media::avatar::chat_avatar_enabled(c.key.provider))
+            .filter(|c| !self.m3.avatar_requested.contains(&c.key))
+            .take(32)
+            .map(|c| c.key.clone())
+            .collect();
+        for chat in avatar_targets {
+            if self.sync_cmd_tx.as_ref().is_some_and(|tx| tx.len() >= 128) {
+                break;
+            }
+            if self.emit_sync_command(SyncCommand::FetchAvatar { chat: chat.clone() }) {
+                self.m3.avatar_requested.insert(chat);
+            }
         }
     }
 
     fn emit_fetch_chat_messages(&mut self, chat: &Chat) {
-        self.last_fetched_chat_ts
-            .insert(chat.key.clone(), chat.last_msg_ts.clone());
-        self.emit_sync_command(SyncCommand::FetchChatMessages {
+        if self.emit_sync_command(SyncCommand::FetchChatMessages {
             chat: chat.key.clone(),
             limit: OLDER_PAGE_LIMIT,
-        });
+        }) {
+            self.last_fetched_chat_ts
+                .insert(chat.key.clone(), chat.last_msg_ts.clone());
+        }
     }
 
     fn chat_has_unfetched_newer_messages(&self, chat: &Chat) -> bool {
@@ -1389,6 +1402,9 @@ impl PostboxViewModel {
                 .is_some_and(|ts| ts == &chat.last_msg_ts)
         {
             return false;
+        }
+        if chat.unread_count > 0 {
+            return true;
         }
         let Some(newest) = self.messages.last() else {
             return true;
@@ -1587,13 +1603,13 @@ impl PostboxViewModel {
         }
         self.user_viewed = true;
         if self.selected_chat_idx == Some(idx) {
-            self.maybe_mark_selected_chat_read();
             if let Some(chat) = self.chats.get(idx).cloned()
                 && (!self.last_fetched_chat_ts.contains_key(&chat.key)
                     || self.chat_has_unfetched_newer_messages(&chat))
             {
                 self.emit_fetch_chat_messages(&chat);
             }
+            self.maybe_mark_selected_chat_read();
             return true;
         }
         self.persist_active_draft();
@@ -1616,10 +1632,10 @@ impl PostboxViewModel {
         self.close_composer_popup();
         self.m3.staged_attachments.guard_chat_match(&key);
         self.load_active_draft();
-        self.refresh_messages();
-        self.maybe_mark_selected_chat_read();
         let chat = self.chats[idx].clone();
         self.emit_fetch_chat_messages(&chat);
+        self.refresh_messages();
+        self.maybe_mark_selected_chat_read();
         self.scroll_to_latest_pending = true;
         self.observe_dictation_context();
         true
@@ -4371,6 +4387,113 @@ mod tests {
     }
 
     #[test]
+    fn refresh_chats_prioritizes_messages_over_a_large_avatar_burst() {
+        let store = seeded_store();
+        let template = store
+            .get_chat(&ChatKey::new(
+                Provider::Whatsapp,
+                "main",
+                "alice@s.whatsapp.net",
+            ))
+            .unwrap()
+            .unwrap();
+        for index in 0..300 {
+            let mut chat = template.clone();
+            chat.key.id = format!("contact-{index}@s.whatsapp.net");
+            store.upsert_chat(&chat, 100).unwrap();
+        }
+        let mut vm =
+            PostboxViewModel::new_uninitialized(store, Keymap::postbox_defaults(), "0.1.0");
+        let (tx, rx) = async_channel::bounded(256);
+        vm.attach_sync_sender(tx);
+
+        vm.refresh_chats();
+
+        assert!(vm.chats.len() > 256);
+        let selected = vm.selected_chat().unwrap().key.clone();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            SyncCommand::FetchChatMessages { chat, .. } if chat == selected
+        ));
+        let commands: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let avatars = commands
+            .iter()
+            .filter(|command| matches!(command, SyncCommand::FetchAvatar { .. }))
+            .count();
+        assert!((1..=33).contains(&avatars));
+    }
+
+    #[test]
+    fn failed_message_fetch_retries_on_refresh_or_reselect() {
+        for reselect in [false, true] {
+            let mut vm = PostboxViewModel::new(seeded_store(), Keymap::postbox_defaults(), "0.1.0");
+            let chat = vm.selected_chat().unwrap().key.clone();
+            assert!(vm.last_fetched_chat_ts.contains_key(&chat));
+            vm.take_emitted_sync_commands();
+
+            vm.apply_sync_event(SyncEvent::MessagesFetchFailed { chat: chat.clone() });
+
+            assert!(!vm.last_fetched_chat_ts.contains_key(&chat));
+            if reselect {
+                vm.select_chat_index(vm.selected_chat_idx.unwrap());
+            } else {
+                vm.apply_sync_event(SyncEvent::ChatsUpdated { reset: false });
+            }
+            assert!(
+                vm.take_emitted_sync_commands()
+                    .iter()
+                    .any(|command| matches!(
+                        command,
+                        SyncCommand::FetchChatMessages { chat: key, .. } if key == &chat
+                    ))
+            );
+            vm.apply_sync_event(SyncEvent::ChatsUpdated { reset: false });
+            assert!(
+                !vm.take_emitted_sync_commands()
+                    .iter()
+                    .any(|command| matches!(command, SyncCommand::FetchChatMessages { .. }))
+            );
+        }
+    }
+
+    #[test]
+    fn full_command_channel_does_not_record_a_message_fetch_watermark() {
+        let mut vm = PostboxViewModel::new(seeded_store(), Keymap::postbox_defaults(), "0.1.0");
+        let chat = vm.selected_chat().unwrap().clone();
+        vm.last_fetched_chat_ts.clear();
+        let (tx, rx) = async_channel::bounded(1);
+        tx.try_send(SyncCommand::WakeOutbox).unwrap();
+        vm.attach_sync_sender(tx);
+
+        vm.emit_fetch_chat_messages(&chat);
+
+        assert!(!vm.last_fetched_chat_ts.contains_key(&chat.key));
+        rx.try_recv().unwrap();
+        vm.select_chat_index(vm.selected_chat_idx.unwrap());
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            SyncCommand::FetchChatMessages { chat: key, .. } if key == chat.key
+        ));
+        assert!(vm.last_fetched_chat_ts.contains_key(&chat.key));
+    }
+
+    #[test]
+    fn unread_same_timestamp_fetches_once_until_failure() {
+        let mut vm = PostboxViewModel::new(seeded_store(), Keymap::postbox_defaults(), "0.1.0");
+        let chat = vm.selected_chat().unwrap().clone();
+        assert!(chat.unread_count > 0);
+        assert_eq!(vm.messages.last().unwrap().ts, chat.last_msg_ts);
+        vm.last_fetched_chat_ts.clear();
+        assert!(vm.chat_has_unfetched_newer_messages(&chat));
+        vm.emit_fetch_chat_messages(&chat);
+        assert!(!vm.chat_has_unfetched_newer_messages(&chat));
+        vm.apply_sync_event(SyncEvent::MessagesFetchFailed {
+            chat: chat.key.clone(),
+        });
+        assert!(vm.chat_has_unfetched_newer_messages(&chat));
+    }
+
+    #[test]
     fn chats_updated_fetches_newer_selected_chat_once() {
         let mut vm = PostboxViewModel::new(seeded_store(), Keymap::postbox_defaults(), "0.1.0");
         vm.take_emitted_sync_commands();
@@ -4433,6 +4556,7 @@ mod tests {
     fn selected_chat_refetch_uses_newest_message_and_handles_empty_history() {
         let mut vm = PostboxViewModel::new(seeded_store(), Keymap::postbox_defaults(), "0.1.0");
         let mut chat = vm.selected_chat().unwrap().clone();
+        chat.unread_count = 0;
         vm.last_fetched_chat_ts.clear();
         assert_eq!(vm.messages.last().unwrap().ts, chat.last_msg_ts);
         assert!(!vm.chat_has_unfetched_newer_messages(&chat));

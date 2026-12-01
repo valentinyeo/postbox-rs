@@ -12,10 +12,10 @@ use postbox_core::read::select_read_message_id;
 use postbox_core::views::{format_account_label, resolve_slack_workspace_name};
 use postbox_core::{Account, ChatKey, MediaKind, Message, Provider, ReadStatus};
 use postbox_hub::{
-    ArchiveOutcome, AvatarFetchState, Endpoint, EventStream, HubClient, HubError, HubMessage,
-    MAX_ROWS, OLDER_PAGE_LIMIT, SendFileRequest, SseEvent, SseParser, SseReconnectState,
-    classify_signal_send_failure, classify_telegram_send_failure, is_real_message, read_message_id,
-    should_run_safety_poll,
+    ArchiveOutcome, AvatarFetchState, Endpoint, EventStream, HubChat, HubClient, HubError,
+    HubMessage, MAX_ROWS, OLDER_PAGE_LIMIT, SendFileRequest, SseEvent, SseParser,
+    SseReconnectState, classify_signal_send_failure, classify_telegram_send_failure,
+    is_real_message, read_message_id, should_run_safety_poll,
 };
 use postbox_media::MEDIA_EVICTION_DAYS;
 use postbox_media::age::{evict_expired_media_cache, format_utc_rfc3339};
@@ -39,7 +39,7 @@ use postbox_store::{MediaCacheEntry, Store};
 use postbox_ui::{
     HubConnectionStatus, MediaDownloadTarget, SyncCommand, SyncEvent, SyncWorkerHandle,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -175,10 +175,17 @@ pub(crate) fn sse_batch_target_provider(events: &[SseEvent]) -> Option<Provider>
 }
 
 pub(crate) fn sse_batch_hits_open_chat(events: &[SseEvent], open_chat: &ChatKey) -> bool {
-    events
-        .iter()
-        .any(|e| e.kind != "reset" && !e.chat.is_empty() && e.chat == open_chat.id)
+    events.iter().any(|e| {
+        e.kind != "reset"
+            && !e.chat.is_empty()
+            && (e.chat == open_chat.id
+                || (open_chat.provider == Provider::Whatsapp
+                    && (e.account.is_empty() || e.account == open_chat.account)
+                    && postbox_hub::lid_alias(&e.chat, &open_chat.id)))
+    })
 }
+
+const MAX_PREFETCH_CHATS: usize = 4;
 
 #[derive(Debug, Clone)]
 pub enum StoreLocation {
@@ -316,6 +323,21 @@ pub fn spawn_sync_engine(
 }
 
 enum BackgroundTaskResult {
+    MessagesFetched {
+        chat: ChatKey,
+        limit: usize,
+        before: Option<String>,
+        result: Result<Vec<HubMessage>, HubError>,
+    },
+    ChatsFetched {
+        reset: bool,
+        result: Result<Vec<HubChat>, HubError>,
+    },
+    ArchiveProbed {
+        chat: ChatKey,
+        row_ts: String,
+        result: Result<Vec<HubMessage>, HubError>,
+    },
     AvatarFetched {
         chat: ChatKey,
         outcome: Result<AvatarFetchState, HubError>,
@@ -361,6 +383,14 @@ struct SyncEngine {
     slack_emoji_cache: HashMap<String, SlackEmojiIndex>,
     avatar_sem: Arc<tokio::sync::Semaphore>,
     avatar_in_flight: HashSet<ChatKey>,
+    messages_in_flight: HashSet<(ChatKey, Option<String>)>,
+    messages_refetch_queued: HashMap<(ChatKey, Option<String>), usize>,
+    messages_prefetch_pending: VecDeque<ChatKey>,
+    pending_sse_messages: Vec<SseEvent>,
+    chats_in_flight: bool,
+    chats_refresh_queued: Option<bool>,
+    probes_in_flight: HashSet<ChatKey>,
+    probe_sem: Arc<tokio::sync::Semaphore>,
     background_swept_chats: HashMap<ChatKey, String>,
     bg_tx: mpsc::UnboundedSender<BackgroundTaskResult>,
     bg_rx: mpsc::UnboundedReceiver<BackgroundTaskResult>,
@@ -469,6 +499,14 @@ impl SyncEngine {
             slack_emoji_cache: HashMap::new(),
             avatar_sem: Arc::new(tokio::sync::Semaphore::new(4)),
             avatar_in_flight: HashSet::new(),
+            messages_in_flight: HashSet::new(),
+            messages_refetch_queued: HashMap::new(),
+            messages_prefetch_pending: VecDeque::new(),
+            pending_sse_messages: Vec::new(),
+            chats_in_flight: false,
+            chats_refresh_queued: None,
+            probes_in_flight: HashSet::new(),
+            probe_sem: Arc::new(tokio::sync::Semaphore::new(MAX_PREFETCH_CHATS)),
             background_swept_chats: HashMap::new(),
             bg_tx,
             bg_rx,
@@ -578,9 +616,9 @@ impl SyncEngine {
                         last_event_id: self.sse_parser.last_event_id_u64(),
                     }));
                     // Synthetic reset on connect (`main.zig:25085-25142`).
-                    let _ = self.sync_chats(true).await;
+                    self.spawn_chats_fetch(true, None);
                     if let Some(chat) = self.open_chat.clone() {
-                        let _ = self.sync_chat_messages(&chat, OLDER_PAGE_LIMIT, None).await;
+                        self.spawn_chat_messages_fetch(&chat, OLDER_PAGE_LIMIT, None, true);
                     }
 
                     let outcome = self.drive_sse_stream(resp).await;
@@ -751,20 +789,13 @@ impl SyncEngine {
                                 Ok(events) if !events.is_empty() => {
                                     let is_reset = events.iter().any(|e| e.kind == "reset");
                                     if is_reset {
-                                        let _ = self.sync_chats_for_provider(true, None, false).await;
                                         if let Some(chat) = self.open_chat.clone() {
-                                            let _ = self.sync_chat_messages(&chat, OLDER_PAGE_LIMIT, None).await;
+                                            self.spawn_chat_messages_fetch(&chat, OLDER_PAGE_LIMIT, None, true);
                                         }
+                                        self.spawn_chats_fetch(true, None);
                                     } else {
-                                        let target_provider = sse_batch_target_provider(&events);
-                                        let mut fetched_open_chat = false;
-                                        if let Some(chat) = self.open_chat.clone()
-                                            && sse_batch_hits_open_chat(&events, &chat)
-                                        {
-                                            let _ = self.sync_chat_messages(&chat, OLDER_PAGE_LIMIT, None).await;
-                                            fetched_open_chat = true;
-                                        }
-                                        let _ = self.sync_chats_for_provider(false, target_provider, fetched_open_chat).await;
+                                        self.prefetch_sse_messages(&events);
+                                        self.spawn_chats_fetch(false, sse_batch_target_provider(&events));
                                     }
                                     self.emit(SyncEvent::StatusChanged(HubConnectionStatus::Connected {
                                         url: self.client.endpoint().base_url(),
@@ -803,9 +834,9 @@ impl SyncEngine {
                     let mono_ms = self.last_sync_mono.elapsed().as_millis() as u64;
                     let wall_secs = now_epoch_secs().saturating_sub(self.last_sync_wall);
                     if should_run_safety_poll(mono_ms, wall_secs) {
-                        let _ = self.sync_chats(false).await;
+                        self.spawn_chats_fetch(false, None);
                         if let Some(chat) = self.open_chat.clone() {
-                            let _ = self.sync_chat_messages(&chat, OLDER_PAGE_LIMIT, None).await;
+                            self.spawn_chat_messages_fetch(&chat, OLDER_PAGE_LIMIT, None, true);
                         }
                         self.drain_outbox().await;
                         self.drain_pending_reads().await;
@@ -844,26 +875,24 @@ impl SyncEngine {
                 if let Some(c) = open_chat {
                     self.open_chat = Some(c);
                 }
-                let _ = self.sync_chats(true).await;
                 if let Some(chat) = self.open_chat.clone() {
-                    let _ = self.sync_chat_messages(&chat, OLDER_PAGE_LIMIT, None).await;
+                    self.spawn_chat_messages_fetch(&chat, OLDER_PAGE_LIMIT, None, true);
                 }
+                self.spawn_chats_fetch(true, None);
                 self.drain_outbox().await;
                 self.drain_pending_reads().await;
                 self.drain_pending_archives().await;
             }
             SyncCommand::FetchChatMessages { chat, limit } => {
                 self.open_chat = Some(chat.clone());
-                let _ = self.sync_chat_messages(&chat, limit, None).await;
+                self.spawn_chat_messages_fetch(&chat, limit, None, false);
             }
             SyncCommand::FetchOlderMessages {
                 chat,
                 before_cursor,
                 limit,
             } => {
-                let _ = self
-                    .sync_chat_messages(&chat, limit, Some(before_cursor.as_str()))
-                    .await;
+                self.spawn_chat_messages_fetch(&chat, limit, Some(before_cursor), false);
             }
             SyncCommand::WakeOutbox => {
                 self.drain_outbox().await;
@@ -885,7 +914,7 @@ impl SyncEngine {
                     .await
                 {
                     Ok(()) => {
-                        let _ = self.sync_chat_messages(&chat, OLDER_PAGE_LIMIT, None).await;
+                        self.spawn_chat_messages_fetch(&chat, OLDER_PAGE_LIMIT, None, true);
                         self.emit(SyncEvent::Notice("Message deleted".into()));
                     }
                     Err(err) => {
@@ -1447,8 +1476,200 @@ impl SyncEngine {
         }
     }
 
+    fn spawn_chat_messages_fetch(
+        &mut self,
+        chat: &ChatKey,
+        limit: usize,
+        before: Option<String>,
+        refetch_if_in_flight: bool,
+    ) {
+        let key = (chat.clone(), before.clone());
+        if !self.messages_in_flight.insert(key.clone()) {
+            if refetch_if_in_flight && before.is_none() {
+                let queued_limit = self.messages_refetch_queued.entry(key).or_default();
+                *queued_limit = (*queued_limit).max(limit);
+            }
+            return;
+        }
+        self.messages_prefetch_pending
+            .retain(|pending| pending != chat);
+        let client = Arc::clone(&self.client);
+        let bg_tx = self.bg_tx.clone();
+        let chat = chat.clone();
+        tokio::spawn(async move {
+            let result = client
+                .fetch_messages(&chat.id, limit, before.as_deref())
+                .await;
+            let _ = bg_tx.send(BackgroundTaskResult::MessagesFetched {
+                chat,
+                limit,
+                before,
+                result,
+            });
+        });
+    }
+
+    fn prefetch_chat_messages(&mut self, chat: &ChatKey) {
+        if self.messages_in_flight.contains(&(chat.clone(), None)) {
+            self.spawn_chat_messages_fetch(chat, OLDER_PAGE_LIMIT, None, true);
+        } else if !self.messages_prefetch_pending.contains(chat) {
+            self.messages_prefetch_pending.push_back(chat.clone());
+        }
+        self.start_pending_message_prefetches();
+    }
+
+    fn start_pending_message_prefetches(&mut self) {
+        while self
+            .messages_in_flight
+            .iter()
+            .filter(|(chat, before)| before.is_none() && Some(chat) != self.open_chat.as_ref())
+            .count()
+            < MAX_PREFETCH_CHATS
+        {
+            let Some(chat) = self.messages_prefetch_pending.pop_front() else {
+                break;
+            };
+            self.spawn_chat_messages_fetch(&chat, OLDER_PAGE_LIMIT, None, false);
+        }
+    }
+
+    fn prefetch_sse_messages(&mut self, events: &[SseEvent]) {
+        if let Some(chat) = self.open_chat.clone()
+            && sse_batch_hits_open_chat(events, &chat)
+        {
+            self.spawn_chat_messages_fetch(&chat, OLDER_PAGE_LIMIT, None, true);
+        }
+        let accounts = self.store.list_accounts().unwrap_or_default();
+        let mut seen = HashSet::new();
+        for event in events {
+            if !matches!(event.kind.as_str(), "msg" | "send")
+                || event.chat.is_empty()
+                || self
+                    .open_chat
+                    .as_ref()
+                    .is_some_and(|chat| sse_batch_hits_open_chat(std::slice::from_ref(event), chat))
+            {
+                continue;
+            }
+            let provider = sse_event_provider(event);
+            let chat = accounts.iter().find_map(|account| {
+                if provider.is_some_and(|provider| provider != account.provider)
+                    || (account.provider == Provider::Whatsapp
+                        && !event.account.is_empty()
+                        && event.account != account.account_id)
+                {
+                    return None;
+                }
+                let key = ChatKey::new(account.provider, &account.account_id, &event.chat);
+                self.store.get_chat(&key).ok().flatten()
+            });
+            if let Some(chat) = chat {
+                if seen.insert(chat.key.clone()) {
+                    self.prefetch_chat_messages(&chat.key);
+                }
+            } else if self.pending_sse_messages.len() < MAX_ROWS
+                && !self
+                    .pending_sse_messages
+                    .iter()
+                    .any(|pending| pending.chat == event.chat && pending.account == event.account)
+            {
+                self.pending_sse_messages.push(event.clone());
+            }
+        }
+    }
+
+    fn spawn_chats_fetch(&mut self, reset: bool, provider: Option<Provider>) {
+        if self.chats_in_flight {
+            self.chats_refresh_queued = Some(self.chats_refresh_queued.unwrap_or(false) || reset);
+            return;
+        }
+        self.chats_in_flight = true;
+        let client = Arc::clone(&self.client);
+        let bg_tx = self.bg_tx.clone();
+        tokio::spawn(async move {
+            let provider = if reset { None } else { provider };
+            let result = client
+                .fetch_archived_and_inbox_chats_for_provider(MAX_ROWS, provider)
+                .await;
+            let _ = bg_tx.send(BackgroundTaskResult::ChatsFetched { reset, result });
+        });
+    }
+
     fn handle_bg_result(&mut self, bg: BackgroundTaskResult) {
         match bg {
+            BackgroundTaskResult::MessagesFetched {
+                chat,
+                limit,
+                before,
+                result,
+            } => {
+                let key = (chat.clone(), before.clone());
+                self.messages_in_flight.remove(&key);
+                match result {
+                    Ok(hub_msgs) => {
+                        let is_group = self
+                            .store
+                            .get_chat(&chat)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|c| c.is_group);
+                        self.commit_fetched_messages(&chat, &hub_msgs, is_group, before.as_deref());
+                    }
+                    Err(_) => self.emit(SyncEvent::MessagesFetchFailed { chat: chat.clone() }),
+                }
+                if let Some(queued_limit) = self.messages_refetch_queued.remove(&key) {
+                    self.spawn_chat_messages_fetch(&chat, limit.max(queued_limit), before, false);
+                }
+                self.start_pending_message_prefetches();
+            }
+            BackgroundTaskResult::ChatsFetched { reset, result } => {
+                self.chats_in_flight = false;
+                match result {
+                    Ok(chats) => self.commit_fetched_chats(reset, &chats, false),
+                    Err(err) if Self::is_fatal_auth(&err) => {
+                        self.emit_auth_error(&self.client.endpoint().base_url());
+                    }
+                    Err(_) => {}
+                }
+                if let Some(reset) = self.chats_refresh_queued.take() {
+                    self.spawn_chats_fetch(reset, None);
+                }
+            }
+            BackgroundTaskResult::ArchiveProbed {
+                chat,
+                row_ts,
+                result,
+            } => {
+                self.probes_in_flight.remove(&chat);
+                if let Ok(messages) = result {
+                    let mut table = self.store.load_archive_table().unwrap_or_default();
+                    let probes: Vec<_> = messages
+                        .iter()
+                        .map(|message| IncomingProbeMessage {
+                            from_me: message.from_me,
+                            is_reaction: !message.reaction_to_id.is_empty(),
+                            ts: message.ts.as_str(),
+                        })
+                        .collect();
+                    let resurfaced = table.apply_incoming_probe(&chat, &row_ts, &probes);
+                    if resurfaced {
+                        if let Ok(Some(mut row)) = self.store.get_chat(&chat) {
+                            row.archived_local = false;
+                            row.archived_remote = false;
+                            let _ = self.store.upsert_chat(&row, now_epoch_secs());
+                        }
+                        let _ = self.store.enqueue_pending_archive(
+                            &chat,
+                            PendingArchiveIntent::UnarchivePending,
+                            now_epoch_millis(),
+                        );
+                    }
+                    let _ = self.store.save_archive_table(&table);
+                    if resurfaced {
+                        self.emit(SyncEvent::ChatsUpdated { reset: false });
+                    }
+                }
+            }
             BackgroundTaskResult::AvatarFetched { chat, outcome } => {
                 self.avatar_in_flight.remove(&chat);
                 if matches!(outcome, Ok(AvatarFetchState::Pending)) {
@@ -1574,22 +1795,8 @@ impl SyncEngine {
                 match result {
                     Ok(hub_msgs) => {
                         self.bg_read_failures.remove(&chat);
-                        let (core_msgs, reaction_row_ids, orphan_reactions) =
-                            fold_hub_messages_and_reactions(&hub_msgs, &chat, is_group);
-                        let _ = self.store.upsert_messages_batch(&core_msgs);
-                        if !reaction_row_ids.is_empty() {
-                            let _ = self.store.delete_messages_by_ids(&chat, &reaction_row_ids);
-                        }
-                        for (target_id, reactions) in orphan_reactions {
-                            if let Ok(Some(mut existing)) =
-                                self.store.get_message(&chat, &target_id)
-                            {
-                                existing.reactions = reactions;
-                                let _ = self.store.upsert_messages_batch(&[existing]);
-                            }
-                        }
-                        let _ = self.store.shrink_memory();
-                        if core_msgs.is_empty() {
+                        let added = self.commit_fetched_messages(&chat, &hub_msgs, is_group, None);
+                        if added == 0 {
                             self.background_swept_chats.insert(chat, last_msg_ts);
                         } else {
                             self.bg_drain_pending = true;
@@ -1810,6 +2017,16 @@ impl SyncEngine {
             .client
             .fetch_archived_and_inbox_chats_for_provider(MAX_ROWS, provider)
             .await?;
+        self.commit_fetched_chats(reset, &hub_chats, skip_open_chat_refetch);
+        Ok(())
+    }
+
+    fn commit_fetched_chats(
+        &mut self,
+        reset: bool,
+        hub_chats: &[HubChat],
+        skip_open_chat_refetch: bool,
+    ) {
         let now_s = now_epoch_secs();
         let now_ms = now_epoch_millis();
 
@@ -1828,7 +2045,7 @@ impl SyncEngine {
         let mut probe_candidates: Vec<(ChatKey, String)> = Vec::new();
         let mut rearchive_kept: Vec<ChatKey> = Vec::new();
 
-        for hc in &hub_chats {
+        for hc in hub_chats {
             let key = hc.chat_key();
             if hc.provider == Provider::Whatsapp {
                 if hc.archived {
@@ -1912,31 +2129,55 @@ impl SyncEngine {
         for acc in accounts_to_upsert.values() {
             let _ = self.store.upsert_account(acc);
         }
+        let mut prefetch_candidates = Vec::new();
         let mut open_chat_to_refetch = None;
-        if !skip_open_chat_refetch
-            && let Some(open_key) = self.open_chat.clone()
-            && let Some(chat) = core_chats.iter().find(|chat| chat.key == open_key)
-            && !chat.last_msg_ts.is_empty()
-        {
-            let previous_ts = self
-                .store
-                .get_chat(&open_key)
-                .ok()
-                .flatten()
-                .map(|chat| chat.last_msg_ts)
-                .unwrap_or_default();
-            if previous_ts.is_empty()
-                || postbox_core::views::compare_message_order(
-                    &chat.last_msg_ts,
-                    "",
-                    &previous_ts,
-                    "",
-                ) == std::cmp::Ordering::Greater
-            {
-                open_chat_to_refetch = Some(open_key);
+        for chat in &core_chats {
+            if chat.last_msg_ts.is_empty() {
+                continue;
+            }
+            let previous = self.store.get_chat(&chat.key).ok().flatten();
+            let advanced = previous.as_ref().is_none_or(|previous| {
+                previous.last_msg_ts.is_empty()
+                    || postbox_core::views::compare_message_order(
+                        &chat.last_msg_ts,
+                        "",
+                        &previous.last_msg_ts,
+                        "",
+                    ) == std::cmp::Ordering::Greater
+            });
+            if Some(&chat.key) == self.open_chat.as_ref() {
+                if advanced && !skip_open_chat_refetch {
+                    open_chat_to_refetch = Some(chat.key.clone());
+                }
+            } else if advanced && (previous.is_some() || chat.unread_count > 0) {
+                let cached = self
+                    .store
+                    .list_messages(&chat.key, 1, None)
+                    .unwrap_or_default();
+                if cached.last().is_none_or(|newest| {
+                    postbox_core::views::compare_message_order(
+                        &chat.last_msg_ts,
+                        "",
+                        &newest.ts,
+                        "",
+                    ) == std::cmp::Ordering::Greater
+                }) {
+                    prefetch_candidates.push(chat);
+                }
             }
         }
         let _ = self.store.upsert_chats_batch(&core_chats, now_s);
+        if let Some(chat) = open_chat_to_refetch {
+            self.spawn_chat_messages_fetch(&chat, OLDER_PAGE_LIMIT, None, true);
+        }
+        prefetch_candidates.sort_by(|a, b| {
+            postbox_core::views::compare_message_order(&b.last_msg_ts, "", &a.last_msg_ts, "")
+        });
+        for chat in prefetch_candidates {
+            self.prefetch_chat_messages(&chat.key);
+        }
+        let pending = std::mem::take(&mut self.pending_sse_messages);
+        self.prefetch_sse_messages(&pending);
         let _ = self.store.save_archive_table(&archive_table);
         if read_state.dirty {
             let _ = self.store.save_read_state(&read_state);
@@ -1950,67 +2191,64 @@ impl SyncEngine {
             );
         }
 
-        // Run IGSH-902 WhatsApp resurface probes.
-        let mut probed_any = false;
-        let mut resurfaced_any = false;
-        for (key, row_ts) in probe_candidates {
-            if let Ok(msgs) = self.client.fetch_messages(&key.id, 20, None).await {
-                probed_any = true;
-                let probes: Vec<IncomingProbeMessage<'_>> = msgs
-                    .iter()
-                    .map(|m| IncomingProbeMessage {
-                        from_me: m.from_me,
-                        is_reaction: !m.reaction_to_id.is_empty(),
-                        ts: m.ts.as_str(),
-                    })
-                    .collect();
-                if archive_table.apply_incoming_probe(&key, &row_ts, &probes) {
-                    resurfaced_any = true;
-                    if let Ok(Some(mut chat)) = self.store.get_chat(&key) {
-                        chat.archived_local = false;
-                        chat.archived_remote = false;
-                        let _ = self.store.upsert_chat(&chat, now_s);
-                    }
-                    let _ = self.store.enqueue_pending_archive(
-                        &key,
-                        PendingArchiveIntent::UnarchivePending,
-                        now_ms,
-                    );
-                }
-            }
-        }
-        if probed_any || resurfaced_any {
-            let _ = self.store.save_archive_table(&archive_table);
-        }
-
         self.last_sync_mono = Instant::now();
         self.last_sync_wall = now_epoch_secs();
-        // M5.5 RAM diet: bulk chat sync touched thousands of pages; hand them back.
         let _ = self.store.shrink_memory();
         self.emit(SyncEvent::ChatsUpdated { reset });
-        if let Some(open_key) = open_chat_to_refetch {
-            let _ = self
-                .sync_chat_messages(&open_key, OLDER_PAGE_LIMIT, None)
-                .await;
+
+        for (chat, row_ts) in probe_candidates {
+            if !self.probes_in_flight.insert(chat.clone()) {
+                continue;
+            }
+            let client = Arc::clone(&self.client);
+            let bg_tx = self.bg_tx.clone();
+            let sem = Arc::clone(&self.probe_sem);
+            tokio::spawn(async move {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return;
+                };
+                let result = client.fetch_messages(&chat.id, 20, None).await;
+                let _ = bg_tx.send(BackgroundTaskResult::ArchiveProbed {
+                    chat,
+                    row_ts,
+                    result,
+                });
+            });
         }
-        Ok(())
     }
 
+    #[cfg(test)]
     async fn sync_chat_messages(
         &mut self,
         chat: &ChatKey,
         limit: usize,
         before: Option<&str>,
     ) -> Result<usize, HubError> {
-        let hub_msgs = self.client.fetch_messages(&chat.id, limit, before).await?;
+        let hub_msgs = match self.client.fetch_messages(&chat.id, limit, before).await {
+            Ok(messages) => messages,
+            Err(err) => {
+                self.emit(SyncEvent::MessagesFetchFailed { chat: chat.clone() });
+                return Err(err);
+            }
+        };
         let is_group = self
             .store
             .get_chat(chat)
             .ok()
             .flatten()
             .is_some_and(|c| c.is_group);
+        Ok(self.commit_fetched_messages(chat, &hub_msgs, is_group, before))
+    }
+
+    fn commit_fetched_messages(
+        &mut self,
+        chat: &ChatKey,
+        hub_msgs: &[HubMessage],
+        is_group: bool,
+        before: Option<&str>,
+    ) -> usize {
         let (core_msgs, reaction_row_ids, orphan_reactions) =
-            fold_hub_messages_and_reactions(&hub_msgs, chat, is_group);
+            fold_hub_messages_and_reactions(hub_msgs, chat, is_group);
         let added = core_msgs.len();
         let _ = self.store.upsert_messages_batch(&core_msgs);
         if !reaction_row_ids.is_empty() {
@@ -2031,7 +2269,7 @@ impl SyncEngine {
             prepended,
             exhausted,
         });
-        Ok(added)
+        added
     }
 
     async fn drain_outbox(&mut self) {
@@ -3119,6 +3357,57 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn sse_open_chat_matches_only_same_account_whatsapp_lid_aliases() {
+        let chat = ChatKey::new(
+            Provider::Whatsapp,
+            "personal",
+            "personal:123@s.whatsapp.net",
+        );
+        for (id, account, expected) in [
+            ("personal:123@s.whatsapp.net", "personal", true),
+            ("personal:999@lid", "personal", true),
+            ("personal:999@lid", "", true),
+            ("work:999@lid", "work", false),
+            ("personal:999@lid", "work", false),
+            ("personal:999@s.whatsapp.net", "personal", false),
+        ] {
+            assert_eq!(
+                sse_batch_hits_open_chat(&[sse_event("msg", id, account)], &chat),
+                expected,
+                "id={id}, account={account}"
+            );
+        }
+        let telegram = ChatKey::new(Provider::Telegram, "personal", &chat.id);
+        assert!(!sse_batch_hits_open_chat(
+            &[sse_event("msg", "personal:999@lid", "personal")],
+            &telegram
+        ));
+    }
+
+    /// Drains queued bridge events and returns the first one that is not the
+    /// audio worker's startup `MicrophonesUpdated`, which arrives whenever it
+    /// runs, so the tests cannot rely on it being first in the channel.
+    fn next_non_mic_event(event_rx: &async_channel::Receiver<SyncEvent>) -> SyncEvent {
+        std::iter::from_fn(|| event_rx.try_recv().ok())
+            .find(|event| !matches!(event, SyncEvent::MicrophonesUpdated(_)))
+            .expect("bridge must emit an event other than MicrophonesUpdated")
+    }
+
+    async fn finish_message_and_chat_fetches(engine: &mut SyncEngine) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !engine.messages_in_flight.is_empty()
+                || !engine.probes_in_flight.is_empty()
+                || engine.chats_in_flight
+            {
+                let result = engine.bg_rx.recv().await.unwrap();
+                engine.handle_bg_result(result);
+            }
+        })
+        .await
+        .expect("background sync must complete");
+    }
+
     #[derive(Default)]
     struct MockState {
         chat_fetches: Vec<String>,
@@ -3126,6 +3415,10 @@ mod tests {
         chats_inbox: String,
         messages_by_chat: HashMap<String, String>,
         message_fetches: Vec<String>,
+        message_statuses: HashMap<String, u16>,
+        response_gates: HashMap<String, Arc<tokio::sync::Semaphore>>,
+        request_tx: Option<mpsc::UnboundedSender<String>>,
+        events_body: String,
         mark_read_bodies: Vec<String>,
         send_count: usize,
         /// Reply body for `/v1/wazig/send`; `{cid}` is replaced with the request's client id.
@@ -3211,7 +3504,9 @@ mod tests {
                             .get(&chat)
                             .cloned()
                             .unwrap_or_else(|| "[]".to_owned());
-                        (200, payload)
+                        (*g.message_statuses.get(&chat).unwrap_or(&200), payload)
+                    } else if method == "GET" && target == "/v1/wazig/events" {
+                        (200, st.lock().unwrap().events_body.clone())
                     } else if method == "POST" && target == "/v1/wazig/mark-read" {
                         st.lock().unwrap().mark_read_bodies.push(body);
                         (200, "{}".to_owned())
@@ -3245,6 +3540,40 @@ mod tests {
                         (404, "{}".to_owned())
                     };
 
+                    let gate = {
+                        let state = st.lock().unwrap();
+                        if let Some(tx) = &state.request_tx {
+                            let _ = tx.send(target.to_owned());
+                        }
+                        let key = if target.starts_with("/v1/wazig/messages?") {
+                            target
+                                .split_once('?')
+                                .and_then(|(_, query)| {
+                                    query.split('&').find_map(|kv| kv.strip_prefix("chat="))
+                                })
+                                .unwrap_or("")
+                                .replace("%3A", ":")
+                                .replace("%40", "@")
+                        } else if target.starts_with("/v1/wazig/chats?") {
+                            "chats".to_owned()
+                        } else {
+                            target.to_owned()
+                        };
+                        state.response_gates.get(&key).cloned()
+                    };
+                    if let Some(gate) = gate {
+                        let permit = gate.acquire().await.unwrap();
+                        permit.forget();
+                    }
+                    if target == "/v1/wazig/events" {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{resp_body}\r\n",
+                            resp_body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.read(&mut tmp).await;
+                        return;
+                    }
                     let resp = format!(
                         "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
                         resp_body.len()
@@ -3254,6 +3583,403 @@ mod tests {
             }
         });
         (endpoint, handle)
+    }
+
+    #[tokio::test]
+    async fn sse_prefetches_non_open_messages_while_chat_list_is_blocked() {
+        for known_chat in [false, true] {
+            let chat = ChatKey::new(Provider::Telegram, "telegram", "telegram:live");
+            let state = Arc::new(Mutex::new(MockState {
+                chats_archived: "[]".into(),
+                chats_inbox: serde_json::json!([{
+                    "jid": chat.id,
+                    "provider": "telegram",
+                    "name": "Live",
+                    "last_message_ts": "2026-11-28T12:00:00Z",
+                }])
+                .to_string(),
+                messages_by_chat: HashMap::from([(
+                    chat.id.clone(),
+                    r#"[{"MsgID":"live1","ChatJID":"telegram:live","Text":"arrived before clicking","Timestamp":"2026-11-28T12:00:00Z"}]"#.into(),
+                )]),
+                events_body: format!(
+                    "id: 1\ndata: {{\"id\":1,\"kind\":\"msg\",\"chat\":\"{}\"}}\n\n",
+                    chat.id
+                ),
+                ..Default::default()
+            }));
+            let (endpoint, server) = start_mock_server(state.clone()).await;
+            let client = HubClient::new(endpoint, "test-token").unwrap();
+            let (bridge, worker) = create_sync_bridge();
+            let mut engine = SyncEngine::new(client, Store::open_in_memory().unwrap(), worker);
+            if known_chat {
+                engine.sync_chats(true).await.unwrap();
+                state
+                    .lock()
+                    .unwrap()
+                    .response_gates
+                    .insert("chats".into(), Arc::new(tokio::sync::Semaphore::new(0)));
+            }
+            while bridge.event_rx.try_recv().is_ok() {}
+            let other_chat = ChatKey::new(Provider::Telegram, "telegram", "telegram:other");
+            engine.open_chat = Some(other_chat.clone());
+            let stream = engine.client.connect_events(None).await.unwrap();
+            let observer = async {
+                loop {
+                    let event = bridge.event_rx.recv().await.unwrap();
+                    if let SyncEvent::MessagesUpdated { chat: key, .. } = event {
+                        if key == chat {
+                            bridge
+                                .cmd_tx
+                                .send(SyncCommand::FetchChatMessages {
+                                    chat: other_chat.clone(),
+                                    limit: 80,
+                                })
+                                .await
+                                .unwrap();
+                        } else if key == other_chat {
+                            bridge.cmd_tx.send(SyncCommand::Shutdown).await.unwrap();
+                            break;
+                        }
+                    }
+                }
+            };
+            let (exit, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(engine.drive_sse_stream(stream), observer)
+            })
+            .await
+            .expect("SSE must populate a non-open chat without a UI fetch command");
+            assert!(matches!(exit, StreamExit::Shutdown));
+            let messages = engine.store.list_messages(&chat, 10, None).unwrap();
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].body, "arrived before clicking");
+            assert_eq!(
+                state.lock().unwrap().message_fetches,
+                vec![chat.id, other_chat.id]
+            );
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn inbox_timestamp_advances_prefetch_with_a_cap_and_an_interactive_exemption() {
+        let chats: Vec<_> = (0..6)
+            .map(|index| ChatKey::new(Provider::Telegram, "telegram", format!("telegram:{index}")))
+            .collect();
+        let rows: Vec<_> = chats
+            .iter()
+            .map(|chat| {
+                serde_json::json!({
+                    "jid": chat.id,
+                    "provider": "telegram",
+                    "name": chat.id,
+                    "last_message_ts": "2026-11-28T11:00:00Z",
+                })
+            })
+            .collect();
+        let state = Arc::new(Mutex::new(MockState {
+            chats_archived: "[]".into(),
+            chats_inbox: serde_json::to_string(&rows).unwrap(),
+            ..Default::default()
+        }));
+        let (endpoint, server) = start_mock_server(state.clone()).await;
+        let client = HubClient::new(endpoint, "test-token").unwrap();
+        let (bridge, worker) = create_sync_bridge();
+        let mut engine = SyncEngine::new(client, Store::open_in_memory().unwrap(), worker);
+        engine.sync_chats(true).await.unwrap();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let (request_tx, mut request_rx) = mpsc::unbounded_channel();
+        let open_chat = ChatKey::new(Provider::Telegram, "telegram", "telegram:clicked");
+        {
+            let mut state = state.lock().unwrap();
+            state.chats_inbox = state.chats_inbox.replace("11:00:00Z", "12:00:00Z");
+            for chat in chats.iter().chain(std::iter::once(&open_chat)) {
+                state
+                    .response_gates
+                    .insert(chat.id.clone(), Arc::clone(&gate));
+                state.messages_by_chat.insert(
+                    chat.id.clone(),
+                    serde_json::json!([{
+                        "MsgID": "new1",
+                        "ChatJID": chat.id,
+                        "Text": "prefetched notification",
+                        "Timestamp": "2026-11-28T12:00:00Z",
+                    }])
+                    .to_string(),
+                );
+            }
+        }
+        engine.sync_chats(false).await.unwrap();
+        state.lock().unwrap().request_tx = Some(request_tx);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for _ in 0..MAX_PREFETCH_CHATS {
+                request_rx.recv().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            state.lock().unwrap().message_fetches.len(),
+            MAX_PREFETCH_CHATS
+        );
+        engine
+            .handle_command(SyncCommand::FetchChatMessages {
+                chat: open_chat.clone(),
+                limit: 80,
+            })
+            .await;
+        tokio::time::timeout(Duration::from_secs(3), request_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            state.lock().unwrap().message_fetches.len(),
+            MAX_PREFETCH_CHATS + 1
+        );
+        gate.add_permits(chats.len() + 1);
+        finish_message_and_chat_fetches(&mut engine).await;
+        for chat in chats.iter().chain(std::iter::once(&open_chat)) {
+            let messages = engine.store.list_messages(chat, 10, None).unwrap();
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].body, "prefetched notification");
+        }
+        let updates = std::iter::from_fn(|| bridge.event_rx.try_recv().ok())
+            .filter(|event| matches!(event, SyncEvent::MessagesUpdated { .. }))
+            .count();
+        assert_eq!(updates, chats.len() + 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn newer_open_chat_fetch_does_not_wait_for_archive_probes() {
+        let chat = ChatKey::new(Provider::Whatsapp, "p", "p:open@s.whatsapp.net");
+        let probe = ChatKey::new(Provider::Whatsapp, "p", "p:probe@s.whatsapp.net");
+        let state = Arc::new(Mutex::new(MockState {
+            chats_archived: "[]".into(),
+            chats_inbox: serde_json::json!([{
+                "jid": chat.id,
+                "provider": "whatsapp",
+                "account": "p",
+                "name": "Open",
+                "last_message_ts": "2026-11-28T11:00:00Z",
+            }])
+            .to_string(),
+            messages_by_chat: HashMap::from([(
+                chat.id.clone(),
+                r#"[{"MsgID":"new1","ChatJID":"p:open@s.whatsapp.net","Text":"live update","Timestamp":"2026-11-28T12:00:00Z"}]"#.into(),
+            )]),
+            ..Default::default()
+        }));
+        let (endpoint, server) = start_mock_server(state.clone()).await;
+        let client = HubClient::new(endpoint, "test-token").unwrap();
+        let (bridge, worker) = create_sync_bridge();
+        let mut engine = SyncEngine::new(client, Store::open_in_memory().unwrap(), worker);
+        engine.sync_chats(true).await.unwrap();
+        engine.open_chat = Some(chat.clone());
+        let mut table = ArchiveTable::new();
+        table.archive(&probe, "2026-11-28T10:00:00Z", false);
+        engine.store.save_archive_table(&table).unwrap();
+        {
+            let mut state = state.lock().unwrap();
+            state.chats_inbox = state.chats_inbox.replace("11:00:00Z", "12:00:00Z");
+            state.chats_archived = serde_json::json!([{
+                "jid": probe.id,
+                "provider": "whatsapp",
+                "account": "p",
+                "name": "Archived",
+                "archived": true,
+                "last_message_ts": "2026-11-28T11:00:00Z",
+            }])
+            .to_string();
+        }
+        let permits = Arc::clone(&engine.probe_sem)
+            .acquire_many_owned(MAX_PREFETCH_CHATS as u32)
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            engine.sync_chats_for_provider(false, Some(Provider::Whatsapp), false),
+        )
+        .await
+        .expect("chat refresh must not wait for archive probes")
+        .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(3), engine.bg_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            result,
+            BackgroundTaskResult::MessagesFetched { .. }
+        ));
+        engine.handle_bg_result(result);
+        let messages = engine.store.list_messages(&chat, 10, None).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].body, "live update");
+        assert!(
+            std::iter::from_fn(|| bridge.event_rx.try_recv().ok()).any(|event| matches!(
+                event,
+                SyncEvent::MessagesUpdated { chat: key, .. } if key == chat
+            ))
+        );
+        assert!(!engine.probes_in_flight.is_empty());
+        drop(permits);
+        finish_message_and_chat_fetches(&mut engine).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_message_fetch_notifies_ui_and_can_retry() {
+        let chat = ChatKey::new(Provider::Telegram, "telegram", "telegram:retry");
+        let state = Arc::new(Mutex::new(MockState {
+            message_statuses: HashMap::from([(chat.id.clone(), 503)]),
+            ..Default::default()
+        }));
+        let (endpoint, server) = start_mock_server(state.clone()).await;
+        let client = HubClient::new(endpoint, "test-token").unwrap();
+        let (bridge, worker) = create_sync_bridge();
+        let mut engine = SyncEngine::new(client, Store::open_in_memory().unwrap(), worker);
+        let command = SyncCommand::FetchChatMessages {
+            chat: chat.clone(),
+            limit: 80,
+        };
+        engine.handle_command(command.clone()).await;
+        finish_message_and_chat_fetches(&mut engine).await;
+        let event = next_non_mic_event(&bridge.event_rx);
+        assert_eq!(event, SyncEvent::MessagesFetchFailed { chat: chat.clone() });
+        state.lock().unwrap().message_statuses.clear();
+        engine.handle_command(command).await;
+        finish_message_and_chat_fetches(&mut engine).await;
+        let event = next_non_mic_event(&bridge.event_rx);
+        assert_eq!(
+            event,
+            SyncEvent::MessagesUpdated {
+                chat: chat.clone(),
+                prepended: 0,
+                exhausted: false,
+            }
+        );
+        assert_eq!(state.lock().unwrap().message_fetches.len(), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn sse_during_in_flight_fetch_queues_one_followup_for_new_messages() {
+        let chat = ChatKey::new(Provider::Telegram, "telegram", "telegram:live");
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let (request_tx, mut request_rx) = mpsc::unbounded_channel();
+        let state = Arc::new(Mutex::new(MockState {
+            messages_by_chat: HashMap::from([(
+                chat.id.clone(),
+                r#"[{"MsgID":"first","ChatJID":"telegram:live","Text":"first response snapshot"}]"#
+                    .into(),
+            )]),
+            response_gates: HashMap::from([(chat.id.clone(), Arc::clone(&gate))]),
+            request_tx: Some(request_tx),
+            ..Default::default()
+        }));
+        let (endpoint, server) = start_mock_server(state.clone()).await;
+        let client = HubClient::new(endpoint, "test-token").unwrap();
+        let (bridge, worker) = create_sync_bridge();
+        let mut engine = SyncEngine::new(client, Store::open_in_memory().unwrap(), worker);
+        engine
+            .handle_command(SyncCommand::FetchChatMessages {
+                chat: chat.clone(),
+                limit: 80,
+            })
+            .await;
+        tokio::time::timeout(Duration::from_secs(3), request_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        state.lock().unwrap().messages_by_chat.insert(
+            chat.id.clone(),
+            r#"[{"MsgID":"first","ChatJID":"telegram:live","Text":"first response snapshot"},{"MsgID":"second","ChatJID":"telegram:live","Text":"arrived mid-flight"}]"#.into(),
+        );
+        let events = [sse_event("msg", &chat.id, "")];
+        engine.prefetch_sse_messages(&events);
+        engine.prefetch_sse_messages(&events);
+        engine
+            .handle_command(SyncCommand::FetchChatMessages {
+                chat: chat.clone(),
+                limit: 80,
+            })
+            .await;
+        gate.add_permits(2);
+        finish_message_and_chat_fetches(&mut engine).await;
+        assert_eq!(state.lock().unwrap().message_fetches.len(), 2);
+        let messages = engine.store.list_messages(&chat, 10, None).unwrap();
+        assert_eq!(messages.len(), 2);
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.body == "arrived mid-flight")
+        );
+        let updates = std::iter::from_fn(|| bridge.event_rx.try_recv().ok())
+            .filter(|event| matches!(event, SyncEvent::MessagesUpdated { .. }))
+            .count();
+        assert_eq!(updates, 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn history_fetch_does_not_wait_for_a_live_fetch_of_the_same_chat() {
+        let chat = ChatKey::new(Provider::Telegram, "telegram", "telegram:history");
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let (request_tx, mut request_rx) = mpsc::unbounded_channel();
+        let state = Arc::new(Mutex::new(MockState {
+            response_gates: HashMap::from([(chat.id.clone(), Arc::clone(&gate))]),
+            request_tx: Some(request_tx),
+            ..Default::default()
+        }));
+        let (endpoint, server) = start_mock_server(state.clone()).await;
+        let client = HubClient::new(endpoint, "test-token").unwrap();
+        let (bridge, worker) = create_sync_bridge();
+        let mut engine = SyncEngine::new(client, Store::open_in_memory().unwrap(), worker);
+        engine
+            .handle_command(SyncCommand::FetchChatMessages {
+                chat: chat.clone(),
+                limit: 80,
+            })
+            .await;
+        tokio::time::timeout(Duration::from_secs(3), request_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        state.lock().unwrap().response_gates.clear();
+        engine
+            .handle_command(SyncCommand::FetchOlderMessages {
+                chat: chat.clone(),
+                before_cursor: "oldest:2026-11-28T12:00:00Z".into(),
+                limit: 80,
+            })
+            .await;
+        let result = tokio::time::timeout(Duration::from_secs(3), engine.bg_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        engine.handle_bg_result(result);
+        let event = next_non_mic_event(&bridge.event_rx);
+        assert_eq!(
+            event,
+            SyncEvent::MessagesUpdated {
+                chat: chat.clone(),
+                prepended: 0,
+                exhausted: true,
+            }
+        );
+        assert_eq!(state.lock().unwrap().message_fetches.len(), 2);
+        gate.add_permits(1);
+        finish_message_and_chat_fetches(&mut engine).await;
+        let event = next_non_mic_event(&bridge.event_rx);
+        assert_eq!(
+            event,
+            SyncEvent::MessagesUpdated {
+                chat,
+                prepended: 0,
+                exhausted: false,
+            }
+        );
+        server.abort();
     }
 
     #[tokio::test]
@@ -3424,6 +4150,7 @@ mod tests {
                 .sync_chats_for_provider(false, Some(Provider::Whatsapp), skip_refetch)
                 .await
                 .unwrap();
+            finish_message_and_chat_fetches(&mut engine).await;
 
             assert_eq!(
                 state.lock().unwrap().message_fetches.len() - before_fetches,
@@ -3500,6 +4227,7 @@ mod tests {
         let mut engine = SyncEngine::new(client, store, worker);
 
         engine.sync_chats(true).await.unwrap();
+        finish_message_and_chat_fetches(&mut engine).await;
 
         // 1. Stale Hub `unread: true` suppressed because local read_ts >= last_message_ts!
         let stale_chat = engine.store.get_chat(&stale_key).unwrap().unwrap();
@@ -3526,6 +4254,7 @@ mod tests {
         );
 
         engine.sync_chats(false).await.unwrap();
+        finish_message_and_chat_fetches(&mut engine).await;
         assert_eq!(
             state.lock().unwrap().message_fetches.len(),
             1,
@@ -3703,6 +4432,7 @@ mod tests {
         )
         .await
         .expect("message sync must run while avatars wait");
+        finish_message_and_chat_fetches(&mut engine).await;
         assert_eq!(state.lock().unwrap().message_fetches.len(), 1);
 
         drop(permits);

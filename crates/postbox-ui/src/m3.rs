@@ -32,7 +32,10 @@ use postbox_media::giphy::{
     GIPHY_MSG_ATTACH_FAILED, GIPHY_MSG_DOWNLOADING, GIPHY_MSG_NEEDS_KEY, GIPHY_MSG_SAVE_FAILED,
     GiphyPickerState, GiphyStatus, GiphyTarget,
 };
-use postbox_media::lightbox::{LightboxState, external_preview_allowed, is_viewer_image};
+use postbox_media::lightbox::{
+    LightboxState, default_downloads_dir, external_preview_allowed, is_viewer_image,
+    save_lightbox_image_to_dir,
+};
 use postbox_media::mention::{
     MAX_MENTION_POPUP_ROWS, MentionCandidate, MentionMatch, MentionSpan, detect_mention_at_caret,
     format_mention_insertion, format_mention_status, rank_mentions, replace_mention_token,
@@ -130,6 +133,14 @@ impl M3State {
 
     pub fn hub_media_dir(&self) -> PathBuf {
         self.data_dir.join("hub-media")
+    }
+}
+
+/// Last path component for a status line, e.g. `photo (1).jpg` or `Downloads`.
+fn display_file_name(path: &Path) -> String {
+    match path.file_name() {
+        Some(name) => name.to_string_lossy().into_owned(),
+        None => path.display().to_string(),
     }
 }
 
@@ -746,6 +757,71 @@ impl PostboxViewModel {
         } else {
             false
         }
+    }
+
+    fn with_lightbox(&mut self, f: impl FnOnce(&mut LightboxState) -> bool) -> bool {
+        self.m3.lightbox.as_mut().is_some_and(f)
+    }
+
+    pub fn lightbox_zoom_in(&mut self) -> bool {
+        self.with_lightbox(LightboxState::zoom_in)
+    }
+
+    pub fn lightbox_zoom_out(&mut self) -> bool {
+        self.with_lightbox(LightboxState::zoom_out)
+    }
+
+    pub fn lightbox_reset_zoom(&mut self) -> bool {
+        self.with_lightbox(LightboxState::reset_zoom)
+    }
+
+    pub fn lightbox_toggle_zoom(&mut self) -> bool {
+        self.with_lightbox(LightboxState::toggle_zoom)
+    }
+
+    pub fn lightbox_pan_by(&mut self, dx: i32, dy: i32, max_x: i32, max_y: i32) -> bool {
+        self.with_lightbox(|lb| lb.pan_by(dx, dy, max_x, max_y))
+    }
+
+    /// Hides the save confirmation chip in the lightbox control bar.
+    pub fn clear_lightbox_notice(&mut self) -> bool {
+        self.with_lightbox(|lb| lb.notice.take().is_some())
+    }
+
+    /// Copies the photo open in the lightbox into the user's `Downloads` folder.
+    pub fn download_current_lightbox_image(&mut self) -> Result<PathBuf, String> {
+        self.download_current_lightbox_image_to(&default_downloads_dir())
+    }
+
+    /// Copies the original bytes of the open photo into `dir` without overwriting anything,
+    /// then reports the outcome in the status line and in a chip in the lightbox control bar.
+    pub fn download_current_lightbox_image_to(&mut self, dir: &Path) -> Result<PathBuf, String> {
+        let item = self.m3.lightbox.as_ref().and_then(|lb| lb.current());
+        let Some(item) = item.cloned() else {
+            return Err("No photo open".to_owned());
+        };
+        let outcome = match &item.local_path {
+            Some(src) => {
+                let name = item.filename.as_deref();
+                save_lightbox_image_to_dir(src, name, &item.msg_id, dir)
+                    .map_err(|err| format!("Could not save photo: {err}"))
+            }
+            None => Err("Image still downloading...".to_owned()),
+        };
+        let folder = display_file_name(dir);
+        let status = match &outcome {
+            Ok(path) => format!("Saved {} to {folder}", display_file_name(path)),
+            Err(err) => err.clone(),
+        };
+        let chip = match &outcome {
+            Ok(_) => format!("Saved to {folder}"),
+            Err(err) => err.clone(),
+        };
+        self.set_status_notice(status);
+        if let Some(lb) = self.m3.lightbox.as_mut() {
+            lb.notice = Some(chip);
+        }
+        outcome
     }
 
     pub fn open_selected_image_externally(&mut self) -> bool {

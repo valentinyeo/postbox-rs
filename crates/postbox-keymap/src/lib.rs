@@ -98,6 +98,10 @@ pub enum Action {
     CloseLightbox,
     PrevLightboxImage,
     NextLightboxImage,
+    ZoomInLightbox,
+    ZoomOutLightbox,
+    ResetLightboxZoom,
+    DownloadLightboxImage,
     PaletteNext,
     PalettePrev,
     PaletteActivate,
@@ -782,6 +786,52 @@ impl Keymap {
                 "right",
                 Action::NextLightboxImage,
                 "Next image in chat gallery",
+            ),
+            // The viewer's own zoom keys shadow the Workspace font-size keys while a photo is
+            // open, the way Ctrl+=/Ctrl+-/Ctrl+0 zoom the photo in macOS Preview.
+            b(KeyContext::Lightbox, "=", Action::ZoomInLightbox, "Zoom in"),
+            b(KeyContext::Lightbox, "+", Action::ZoomInLightbox, "Zoom in"),
+            b(
+                KeyContext::Lightbox,
+                "ctrl-=",
+                Action::ZoomInLightbox,
+                "Zoom in",
+            ),
+            b(
+                KeyContext::Lightbox,
+                "ctrl-+",
+                Action::ZoomInLightbox,
+                "Zoom in",
+            ),
+            b(
+                KeyContext::Lightbox,
+                "-",
+                Action::ZoomOutLightbox,
+                "Zoom out",
+            ),
+            b(
+                KeyContext::Lightbox,
+                "ctrl--",
+                Action::ZoomOutLightbox,
+                "Zoom out",
+            ),
+            b(
+                KeyContext::Lightbox,
+                "0",
+                Action::ResetLightboxZoom,
+                "Fit photo to window",
+            ),
+            b(
+                KeyContext::Lightbox,
+                "ctrl-0",
+                Action::ResetLightboxZoom,
+                "Fit photo to window",
+            ),
+            b(
+                KeyContext::Lightbox,
+                "ctrl-s",
+                Action::DownloadLightboxImage,
+                "Save photo to Downloads",
             ),
             b(
                 KeyContext::Dictating,
@@ -1651,6 +1701,26 @@ mod tests {
         assert_eq!(
             map.resolve(KeyContext::Lightbox, "right"),
             Some(Action::NextLightboxImage)
+        );
+        for stroke in ["=", "+", "ctrl-=", "ctrl-+"] {
+            let action = map.resolve(KeyContext::Lightbox, stroke);
+            assert_eq!(action, Some(Action::ZoomInLightbox), "{stroke}");
+        }
+        for stroke in ["-", "ctrl--"] {
+            let action = map.resolve(KeyContext::Lightbox, stroke);
+            assert_eq!(action, Some(Action::ZoomOutLightbox), "{stroke}");
+        }
+        for stroke in ["0", "ctrl-0"] {
+            let action = map.resolve(KeyContext::Lightbox, stroke);
+            assert_eq!(action, Some(Action::ResetLightboxZoom), "{stroke}");
+        }
+        assert_eq!(
+            map.resolve(KeyContext::Lightbox, "ctrl-s"),
+            Some(Action::DownloadLightboxImage)
+        );
+        assert_eq!(
+            map.resolve(KeyContext::Workspace, "ctrl-="),
+            Some(Action::FontLarger)
         );
         assert_eq!(
             map.resolve(KeyContext::VideoPlayer, "escape"),

@@ -7,21 +7,25 @@ use crate::desktop::{
 use crate::geometry::{TYPE_LABEL_PX, TYPE_TIME_PX};
 use crate::theme::ShadcnPalette;
 use crate::timeline::{TextSegment, is_safe_link_target, split_text_and_links};
+use gpui_kit::assets::IconName;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement, MouseButton,
-    ObjectFit, ParentElement as _, RenderImage, SharedString, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, Window, div, hsla, img, px, rgb,
+    AnyElement, ClickEvent, Context, Div, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement as _, Pixels, Point,
+    RenderImage, ScrollDelta, ScrollEvent, SharedString, Stateful, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, Window, div, hsla, img, point, px, relative, rgb,
 };
 use postbox_core::{ChatKey, Message, Provider};
+use postbox_keymap::Action as PbAction;
 use postbox_media::decode::{
     BitmapLru, DecodedImage, decode_circle_avatar_file, decode_file_sync,
     decode_workspace_icon_file, recommended_decode_workers,
 };
 use postbox_media::emoji::{EMOJI_GRID_COLUMNS, EmojiCatalog, EmojiPickerMode};
 use postbox_media::giphy::{GIPHY_GRID_COLUMNS, GiphyStatus};
+use postbox_media::lightbox::LightboxState;
 use postbox_media::unfurl::{
     UNFURL_THUMB_MAX_WIDTH_PX, UNFURL_VIDEO_CARD_HEIGHT_PX, UnfurlCard, UnfurlProvider,
     is_page_fetch_allowed,
@@ -31,6 +35,7 @@ use smallvec::smallvec;
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 fn format_byte_size(bytes: u64) -> String {
     if bytes < 1024 {
@@ -542,12 +547,14 @@ impl PostboxShell {
         self.queue_video_thumb_textures();
         self.pump_video_thumbnails(window, cx);
 
-        // 1. Inline message images/GIFs/stickers
+        // 1. Inline message images/GIFs/stickers. While the lightbox covers the chat they are
+        //    hidden, so they leave the texture budget to the full-size photo.
+        let inline_visible = self.vm.lightbox().is_none();
         let msgs: Vec<(String, String, PathBuf)> = self
             .vm
             .messages()
             .iter()
-            .filter(|m| postbox_media::lightbox::is_viewer_image(m))
+            .filter(|m| inline_visible && postbox_media::lightbox::is_viewer_image(m))
             .filter_map(|m| {
                 let p = self.vm.media_path_for(&m.chat, &m.msg_id)?;
                 Some((m.chat.id.clone(), m.msg_id.clone(), p.clone()))
@@ -571,12 +578,17 @@ impl PostboxShell {
             && let Some(path) = &cur.local_path
         {
             let key = lightbox_tex_key(&cur.msg_id, path);
+            let max_dims = if cur.is_animated_gif {
+                LIGHTBOX_GIF_DECODE_MAX
+            } else {
+                (LIGHTBOX_DECODE_MAX_PX, LIGHTBOX_DECODE_MAX_PX)
+            };
             self.gpu_textures.enqueue(DecodeJob {
                 key,
                 path: path.clone(),
                 kind: DecodeKind::Standard {
-                    max_dims: (1120, 740),
-                    allow_upscale_2x: true,
+                    max_dims,
+                    allow_upscale_2x: false,
                 },
             });
         }
@@ -1782,44 +1794,315 @@ impl PostboxShell {
         None
     }
 
+    /// Decoded frame and size of the photo the lightbox shows, once its texture is resident.
+    fn lightbox_frame(&self) -> Option<(Arc<RenderImage>, u32, u32)> {
+        let item = self.vm.lightbox()?.current()?;
+        let path = item.local_path.as_ref()?;
+        let key = lightbox_tex_key(&item.msg_id, path);
+        let entry = self.gpu_textures.peek(&key)?;
+        Some((entry.frame_at(self.gif_tick)?, entry.width, entry.height))
+    }
+
+    /// How far the zoomed photo may move each way in the current window.
+    fn lightbox_pan_limits(&self, window: &Window) -> (i32, i32) {
+        let Some(lb) = self.vm.lightbox() else {
+            return (0, 0);
+        };
+        let Some((_, img_w, img_h)) = self.lightbox_frame() else {
+            return (0, 0);
+        };
+        let (vp_w, vp_h) = viewport_px(window);
+        lb.pan_limits_for_viewport(img_w, img_h, vp_w, vp_h)
+    }
+
+    /// Pulls the pan back inside the limits, which shrink when the photo zooms out.
+    pub(crate) fn clamp_lightbox_pan(&mut self, window: &Window) {
+        let (max_x, max_y) = self.lightbox_pan_limits(window);
+        self.vm.lightbox_pan_by(0, 0, max_x, max_y);
+    }
+
+    /// Runs one lightbox zoom action from a key, a button or the wheel.
+    pub(crate) fn apply_lightbox_zoom(
+        &mut self,
+        action: PbAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now = self.now_ms();
+        self.vm.handle_action(action, now);
+        self.clamp_lightbox_pan(window);
+        cx.notify();
+    }
+
+    /// Saves the open photo to Downloads and hides the confirmation chip a few seconds later.
+    pub(crate) fn download_lightbox_image_ui(&mut self, cx: &mut Context<Self>) {
+        let _ = self.vm.download_current_lightbox_image();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(LIGHTBOX_NOTICE_MS))
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.vm.clear_lightbox_notice() {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn run_lightbox_control(
+        &mut self,
+        control: LightboxControl,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match control {
+            LightboxControl::Prev => {
+                self.end_lightbox_drag();
+                self.vm.lightbox_prev();
+                self.sync_after_vm_change(window, cx);
+            }
+            LightboxControl::Next => {
+                self.end_lightbox_drag();
+                self.vm.lightbox_next();
+                self.sync_after_vm_change(window, cx);
+            }
+            LightboxControl::Close => {
+                self.end_lightbox_drag();
+                self.vm.close_lightbox();
+                self.sync_after_vm_change(window, cx);
+            }
+            LightboxControl::ZoomOut => {
+                self.apply_lightbox_zoom(PbAction::ZoomOutLightbox, window, cx);
+            }
+            LightboxControl::ResetZoom => {
+                self.apply_lightbox_zoom(PbAction::ResetLightboxZoom, window, cx);
+            }
+            LightboxControl::ZoomIn => {
+                self.apply_lightbox_zoom(PbAction::ZoomInLightbox, window, cx);
+            }
+            LightboxControl::Download => self.download_lightbox_image_ui(cx),
+        }
+    }
+
+    fn end_lightbox_drag(&mut self) {
+        self.lightbox_drag_origin = None;
+        self.lightbox_dragged = false;
+        self.lightbox_wheel_px = 0.0;
+    }
+
+    /// A press on a zoomed photo starts a pan; a press at fit-to-window is only a click.
+    fn start_lightbox_drag(&mut self, position: Point<Pixels>) {
+        self.lightbox_dragged = false;
+        let zoomed = self.vm.lightbox().is_some_and(LightboxState::is_zoomed);
+        self.lightbox_drag_origin = zoomed.then_some(position);
+    }
+
+    fn on_lightbox_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(origin) = self.lightbox_drag_origin else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            // The button came up somewhere this overlay never heard about.
+            self.lightbox_drag_origin = None;
+            cx.notify();
+            return;
+        }
+        let dx = f32::from(event.position.x - origin.x).round();
+        let dy = f32::from(event.position.y - origin.y).round();
+        if !self.lightbox_dragged && dx.abs().max(dy.abs()) < LIGHTBOX_DRAG_SLOP_PX {
+            return;
+        }
+        self.lightbox_dragged = true;
+        // Advance by whole pixels only, so a slow drag keeps its sub-pixel remainder.
+        self.lightbox_drag_origin = Some(point(origin.x + px(dx), origin.y + px(dy)));
+        let (max_x, max_y) = self.lightbox_pan_limits(window);
+        self.vm.lightbox_pan_by(dx as i32, dy as i32, max_x, max_y);
+        cx.notify();
+    }
+
+    /// Wheel up zooms in and wheel down zooms out, one 25% step per notch.
+    fn on_lightbox_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The chat behind the backdrop must not scroll.
+        cx.stop_propagation();
+        let dy = match event.delta {
+            ScrollDelta::Lines(lines) => lines.y * LIGHTBOX_WHEEL_STEP_PX,
+            ScrollDelta::Pixels(delta) => f32::from(delta.y),
+        };
+        self.lightbox_wheel_px += dy;
+        if self.lightbox_wheel_px.abs() < LIGHTBOX_WHEEL_STEP_PX {
+            return;
+        }
+        let action = if self.lightbox_wheel_px > 0.0 {
+            PbAction::ZoomInLightbox
+        } else {
+            PbAction::ZoomOutLightbox
+        };
+        self.lightbox_wheel_px = 0.0;
+        self.apply_lightbox_zoom(action, window, cx);
+    }
+
+    /// The photo at its zoomed size, centred in the stage and offset by the pan.
+    fn render_lightbox_photo(
+        &self,
+        lb: &LightboxState,
+        (frame, img_w, img_h): (Arc<RenderImage>, u32, u32),
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (vp_w, vp_h) = viewport_px(window);
+        let (w, h) = lb.display_size_for_viewport(img_w, img_h, vp_w, vp_h);
+        let (max_x, max_y) = lb.pan_limits_for_viewport(img_w, img_h, vp_w, vp_h);
+        let (w, h) = (w as f32, h as f32);
+        let pan_x = lb.pan_x.clamp(-max_x, max_x) as f32;
+        let pan_y = lb.pan_y.clamp(-max_y, max_y) as f32;
+        let photo = div()
+            .id("lightbox-image")
+            .test_support()
+            .absolute()
+            .left(relative(0.5))
+            .top(relative(0.5))
+            .ml(px(pan_x - w / 2.0))
+            .mt(px(pan_y - h / 2.0))
+            .w(px(w))
+            .h(px(h))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, _| {
+                    this.start_lightbox_drag(event.position);
+                }),
+            )
+            // A click on the photo never closes the viewer; a double-click toggles 100%/200%.
+            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                if std::mem::take(&mut this.lightbox_dragged) {
+                    return;
+                }
+                if event.click_count() == 2 && this.vm.lightbox_toggle_zoom() {
+                    this.clamp_lightbox_pan(window);
+                    cx.notify();
+                }
+            }))
+            .child(
+                img(frame)
+                    .size_full()
+                    .object_fit(ObjectFit::Contain)
+                    .rounded(px(RADIUS_BUBBLE_PX)),
+            );
+        if !lb.is_zoomed() {
+            photo.into_any_element()
+        } else if self.lightbox_drag_origin.is_some() {
+            photo.cursor_grabbing().into_any_element()
+        } else {
+            photo.cursor_grab().into_any_element()
+        }
+    }
+
+    /// Bottom pill with the counter, zoom controls and Download, as in Slack and WhatsApp.
+    fn render_lightbox_controls(
+        &self,
+        lb: &LightboxState,
+        p: &ShadcnPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let hover_bg = rgb(p.muted);
+        let divider = || div().w(px(1.0)).h(px(20.0)).mx_1().bg(rgb(p.border));
+        let zoom_out = lightbox_control(LightboxControl::ZoomOut, cx)
+            .text_color(rgb(lightbox_control_fg(lb.is_zoomed(), p)))
+            .hover(move |style| style.bg(hover_bg))
+            .child(lightbox_icon(IconName::ZoomOut));
+        let zoom_reset = lightbox_control(LightboxControl::ResetZoom, cx)
+            .min_w(px(56.0))
+            .px_2()
+            .hover(move |style| style.bg(hover_bg))
+            .child(lb.zoom_label());
+        let zoom_in = lightbox_control(LightboxControl::ZoomIn, cx)
+            .text_color(rgb(lightbox_control_fg(lb.can_zoom_in(), p)))
+            .hover(move |style| style.bg(hover_bg))
+            .child(lightbox_icon(IconName::ZoomIn));
+        let download = lightbox_control(LightboxControl::Download, cx)
+            .px_3()
+            .gap_1p5()
+            .hover(move |style| style.bg(hover_bg))
+            .child(lightbox_icon(IconName::Download))
+            .child("Download");
+        let mut bar = div()
+            .id("lightbox-controls")
+            .test_support()
+            .occlude()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .rounded(px(RADIUS_CHIP_PX))
+            .bg(rgb(p.card))
+            .border_1()
+            .border_color(rgb(p.border))
+            .text_size(px(TYPE_LABEL_PX))
+            .text_color(rgb(p.foreground))
+            .child(
+                div()
+                    .id("lightbox-counter")
+                    .test_support()
+                    .px_2()
+                    .child(lb.position_label()),
+            )
+            .child(divider())
+            .child(zoom_out)
+            .child(zoom_reset)
+            .child(zoom_in)
+            .child(divider())
+            .child(download);
+        if let Some(notice) = lb.notice.clone() {
+            bar = bar.child(
+                div()
+                    .id("lightbox-notice")
+                    .test_support()
+                    .px_2()
+                    .text_color(rgb(p.muted_foreground))
+                    .child(notice),
+            );
+        }
+        bar.into_any_element()
+    }
+
     pub(crate) fn render_lightbox_overlay(
         &self,
         p: &ShadcnPalette,
         focus: &FocusHandle,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let lb = self.vm.lightbox()?;
-        let cur = lb.current();
-        let counter = lb.position_label();
-        let has_prev = lb.has_prev();
-        let has_next = lb.has_next();
-
-        let center_content = if let Some(item) = cur
-            && let Some(path) = &item.local_path
-            && let Some(entry) = self
-                .gpu_textures
-                .peek(&lightbox_tex_key(&item.msg_id, path))
-            && let Some(frame) = entry.frame_at(self.gif_tick)
-        {
-            img(frame)
-                .max_w(px(entry.width as f32))
-                .max_h(px(entry.height as f32))
-                .object_fit(ObjectFit::Contain)
-                .rounded(px(RADIUS_BUBBLE_PX))
-                .into_any_element()
-        } else {
-            div()
-                .px_4()
-                .py_3()
-                .rounded(px(RADIUS_BUBBLE_PX))
-                .bg(rgb(p.card))
-                .border_1()
-                .border_color(rgb(p.border))
-                .text_size(px(TYPE_LABEL_PX))
-                .text_color(rgb(p.foreground))
-                .child(lb.fallback_status_label())
-                .into_any_element()
+        let photo = match self.lightbox_frame() {
+            Some(frame) => self.render_lightbox_photo(lb, frame, window, cx),
+            None => lightbox_status_card(lb.fallback_status_label(), p),
         };
+        let mut edge_button = |control, enabled, icon| {
+            lightbox_control(control, cx)
+                .w(px(40.0))
+                .h(px(48.0))
+                .bg(rgb(p.card))
+                .text_color(rgb(lightbox_control_fg(enabled, p)))
+                .child(lightbox_icon(icon))
+        };
+        let (has_prev, has_next) = (lb.has_prev(), lb.has_next());
+        let prev = edge_button(LightboxControl::Prev, has_prev, IconName::ChevronLeft);
+        let next = edge_button(LightboxControl::Next, has_next, IconName::ChevronRight);
+        let close = edge_button(LightboxControl::Close, true, IconName::X).h(px(40.0));
+        let controls = self.render_lightbox_controls(lb, p, cx);
 
         Some(
             div()
@@ -1830,90 +2113,75 @@ impl PostboxShell {
                 .absolute()
                 .inset_0()
                 .bg(hsla(0.0, 0.0, 0.0, 0.85))
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, _| {
+                        this.lightbox_dragged = false;
+                    }),
+                )
+                .on_mouse_move(cx.listener(Self::on_lightbox_mouse_move))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        if this.lightbox_drag_origin.take().is_some() {
+                            cx.notify();
+                        }
+                    }),
+                )
+                .on_scroll(cx.listener(Self::on_lightbox_scroll))
+                // Only the dark backdrop closes the viewer, and never as the end of a pan.
                 .on_click(cx.listener(|this, _, window, cx| {
+                    if std::mem::take(&mut this.lightbox_dragged) {
+                        return;
+                    }
                     let now = this.now_ms();
                     if this.vm.close_lightbox_on_click(now) {
+                        this.end_lightbox_drag();
                         this.sync_after_vm_change(window, cx);
                     }
                 }))
                 .child(
                     div()
-                        .w_full()
-                        .flex_1()
-                        .px_4()
+                        .id("lightbox-stage")
+                        .test_support()
+                        .absolute()
+                        .inset_0()
+                        .overflow_hidden()
                         .flex()
-                        .flex_row()
                         .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .id("lightbox-prev")
-                                .test_support()
-                                .w(px(40.0))
-                                .h(px(48.0))
-                                .rounded(px(RADIUS_CHIP_PX))
-                                .bg(rgb(p.card))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_color(rgb(if has_prev {
-                                    p.foreground
-                                } else {
-                                    p.muted_foreground
-                                }))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.vm.lightbox_prev();
-                                    this.sync_after_vm_change(window, cx);
-                                }))
-                                .child("<"),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(center_content),
-                        )
-                        .child(
-                            div()
-                                .id("lightbox-next")
-                                .test_support()
-                                .w(px(40.0))
-                                .h(px(48.0))
-                                .rounded(px(RADIUS_CHIP_PX))
-                                .bg(rgb(p.card))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_color(rgb(if has_next {
-                                    p.foreground
-                                } else {
-                                    p.muted_foreground
-                                }))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.vm.lightbox_next();
-                                    this.sync_after_vm_change(window, cx);
-                                }))
-                                .child(">"),
-                        ),
+                        .justify_center()
+                        .child(photo),
                 )
                 .child(
                     div()
-                        .id("lightbox-counter")
-                        .test_support()
-                        .pb_3()
-                        .text_size(px(TYPE_LABEL_PX))
-                        .text_color(rgb(p.foreground))
-                        .child(counter),
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(px(16.0))
+                        .flex()
+                        .items_center()
+                        .child(prev),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right(px(16.0))
+                        .flex()
+                        .items_center()
+                        .child(next),
+                )
+                .child(div().absolute().top(px(16.0)).right(px(16.0)).child(close))
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom(px(20.0))
+                        .flex()
+                        .justify_center()
+                        .child(controls),
                 )
                 .into_any_element(),
         )
@@ -2264,6 +2532,117 @@ impl PostboxShell {
                 .into_any_element(),
         )
     }
+}
+
+/// Lightbox decode box: at most `1792 x 1792 x 4 B` = 12.25 MiB, so the photo fits the 16 MiB
+/// texture budget with room to spare and stays sharp well past fit-to-window. A bigger texture
+/// would evict itself and re-decode forever.
+const LIGHTBOX_DECODE_MAX_PX: u32 = 1792;
+/// Animated GIFs share an 8 MiB frame budget, so bigger frames would cut the animation short.
+const LIGHTBOX_GIF_DECODE_MAX: (u32, u32) = (1120, 740);
+/// One mouse-wheel notch, or this much trackpad travel, is one 25% zoom step.
+const LIGHTBOX_WHEEL_STEP_PX: f32 = 40.0;
+/// Pointer travel before a press on a zoomed photo counts as a pan rather than a click.
+const LIGHTBOX_DRAG_SLOP_PX: f32 = 3.0;
+/// How long the save confirmation stays in the lightbox control bar.
+const LIGHTBOX_NOTICE_MS: u64 = 3000;
+const LIGHTBOX_BUTTON_PX: f32 = 36.0;
+const LIGHTBOX_ICON_PX: f32 = 18.0;
+
+/// A button in the lightbox chrome.
+#[derive(Clone, Copy)]
+enum LightboxControl {
+    Prev,
+    Next,
+    Close,
+    ZoomOut,
+    ResetZoom,
+    ZoomIn,
+    Download,
+}
+
+impl LightboxControl {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Prev => "lightbox-prev",
+            Self::Next => "lightbox-next",
+            Self::Close => "lightbox-close",
+            Self::ZoomOut => "lightbox-zoom-out",
+            Self::ResetZoom => "lightbox-zoom-reset",
+            Self::ZoomIn => "lightbox-zoom-in",
+            Self::Download => "lightbox-download",
+        }
+    }
+
+    fn aria_label(self) -> &'static str {
+        match self {
+            Self::Prev => "Previous photo",
+            Self::Next => "Next photo",
+            Self::Close => "Close",
+            Self::ZoomOut => "Zoom out",
+            Self::ResetZoom => "Reset zoom",
+            Self::ZoomIn => "Zoom in",
+            Self::Download => "Download photo",
+        }
+    }
+}
+
+/// Clickable lightbox button. It hides the photo and backdrop under it from the mouse, so a
+/// click never starts a pan or closes the viewer.
+fn lightbox_control(control: LightboxControl, cx: &mut Context<PostboxShell>) -> Stateful<Div> {
+    div()
+        .id(control.id())
+        .test_support()
+        .aria_label(control.aria_label())
+        .occlude()
+        .h(px(LIGHTBOX_BUTTON_PX))
+        .min_w(px(LIGHTBOX_BUTTON_PX))
+        .flex_none()
+        .rounded(px(RADIUS_CHIP_PX))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, window, cx| {
+            cx.stop_propagation();
+            this.run_lightbox_control(control, window, cx);
+        }))
+}
+
+fn lightbox_control_fg(enabled: bool, p: &ShadcnPalette) -> u32 {
+    if enabled {
+        p.foreground
+    } else {
+        p.muted_foreground
+    }
+}
+
+fn lightbox_icon(name: IconName) -> gpui_kit::component::Icon {
+    gpui_kit::component::Icon::new(name)
+        .w(px(LIGHTBOX_ICON_PX))
+        .h(px(LIGHTBOX_ICON_PX))
+}
+
+/// "Loading...", "Could not load image" and friends, in place of the photo.
+fn lightbox_status_card(label: &'static str, p: &ShadcnPalette) -> AnyElement {
+    div()
+        .px_4()
+        .py_3()
+        .rounded(px(RADIUS_BUBBLE_PX))
+        .bg(rgb(p.card))
+        .border_1()
+        .border_color(rgb(p.border))
+        .text_size(px(TYPE_LABEL_PX))
+        .text_color(rgb(p.foreground))
+        .child(label)
+        .into_any_element()
+}
+
+fn viewport_px(window: &Window) -> (i32, i32) {
+    let size = window.viewport_size();
+    let width = f32::from(size.width) as i32;
+    let height = f32::from(size.height) as i32;
+    (width, height)
 }
 
 #[cfg(test)]

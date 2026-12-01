@@ -3859,6 +3859,18 @@ impl PostboxViewModel {
             Action::NextLightboxImage => {
                 self.lightbox_next();
             }
+            Action::ZoomInLightbox => {
+                self.lightbox_zoom_in();
+            }
+            Action::ZoomOutLightbox => {
+                self.lightbox_zoom_out();
+            }
+            Action::ResetLightboxZoom => {
+                self.lightbox_reset_zoom();
+            }
+            Action::DownloadLightboxImage => {
+                let _ = self.download_current_lightbox_image();
+            }
             Action::EmojiMoveUp => {
                 if self.m3.giphy_picker.is_open() {
                     self.move_giphy_picker(-1, 0);

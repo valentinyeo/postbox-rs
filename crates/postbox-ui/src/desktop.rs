@@ -2382,6 +2382,7 @@ impl PostboxShell {
                     })
                     .when(!slack_style, |el| {
                         el.max_w(px(620.0))
+                            .min_w_0()
                             .rounded(px(RADIUS_BUBBLE_PX))
                             .when(message.from_me && *grouped_with_prev, |el| {
                                 el.rounded_tr(px(RADIUS_GROUPED_INNER_PX))
@@ -10708,6 +10709,121 @@ mod desktop_tests {
 
         let _ = std::fs::remove_dir_all(&install_dir);
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    /// A WhatsApp chat holding one news digest: long paragraphs, blank lines and links, like
+    /// the PORU-42 screenshot.
+    fn whatsapp_long_links_launch_ctx() -> (PostboxLaunchContext, ChatKey) {
+        let mut ctx = seeded_launch_ctx();
+        let chat = Chat {
+            key: ChatKey::new(Provider::Whatsapp, "main", "news@s.whatsapp.net"),
+            title: "News digest".into(),
+            is_group: false,
+            archived_local: false,
+            archived_remote: false,
+            pinned: false,
+            unread_count: 0,
+            last_msg_ts: "2026-11-30T08:00:00Z".into(),
+            last_msg_preview: "Morning news".into(),
+            avatar_hash: None,
+        };
+        ctx.store.upsert_chat(&chat, 300).unwrap();
+        let body = "Morning news, 30 November\n\n\
+            1. The city council approved the new tram line through the old town after a long \
+            debate that ran well past midnight, with the final vote split along party lines and \
+            construction now due to start in spring \
+            https://news.example.com/2026/11/30/council-approves-tram-line and more details at \
+            https://news.example.com/live\n\n\
+            2. Weather: a cold front moves in from the north tonight, bringing snow to the hills \
+            and strong winds along the coast, so drivers should allow extra time tomorrow \
+            morning and check https://weather.example.com/alerts before setting off.\n\
+            3. Short item without a link.";
+        ctx.store
+            .upsert_message(&Message {
+                chat: chat.key.clone(),
+                msg_id: "news-1".into(),
+                sender_id: "news".into(),
+                sender_name: "News".into(),
+                from_me: false,
+                ts: "2026-11-30T08:00:00Z".into(),
+                body: body.into(),
+                reply_to_id: None,
+                reply_broadcast: false,
+                media_kind: None,
+                mime_type: None,
+                filename: None,
+                file_size: None,
+                reactions: vec![],
+                read_status: ReadStatus::Read,
+                deleted: false,
+            })
+            .unwrap();
+        (ctx, chat.key)
+    }
+
+    #[gpui_kit::test]
+    fn long_whatsapp_text_with_links_wraps_inside_the_bubble(cx: &mut TestAppContext) {
+        let (ctx, chat) = whatsapp_long_links_launch_ctx();
+        let (handle, shell) = open_shell_with_ctx_at_width(cx, ctx, 1600.0);
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                this.vm.select_chat_key(&chat);
+                this.sync_after_vm_change(window, cx);
+            });
+            window.render_frame(cx);
+
+            let (bubble_left, bubble_right, _) = edges(window, "msg-bubble-1");
+            assert!(
+                bubble_right - bubble_left <= 620.5,
+                "the bubble is {}px wide, past its 620px cap",
+                bubble_right - bubble_left
+            );
+            let (_, body_right, _) = edges(window, "msg-body-1");
+            assert!(
+                body_right <= bubble_right + 1.0,
+                "the body ends at {body_right}px, past the {bubble_right}px bubble edge"
+            );
+
+            let inside = window.within("msg-bubble-1").elements();
+            let texts = inside
+                .iter()
+                .filter(|el| format!("{:?}", el.path()).contains("msg-text-news-1-"))
+                .count();
+            let links = inside
+                .iter()
+                .filter(|el| format!("{:?}", el.path()).contains("msg-link-news-1-"))
+                .count();
+            assert!(
+                texts >= 4,
+                "expected the paragraph runs inside the bubble, got {texts}"
+            );
+            assert_eq!(links, 3, "every URL stays its own clickable span");
+            for el in &inside {
+                let left: f32 = el.bounds().origin.x.into();
+                let right = left + f32::from(el.bounds().size.width);
+                assert!(
+                    right <= bubble_right + 1.0,
+                    "{:?} ends at {right}px, past the {bubble_right}px bubble edge",
+                    el.path()
+                );
+                assert!(
+                    left >= bubble_left - 1.0,
+                    "{:?} starts at {left}px, before the {bubble_left}px bubble edge",
+                    el.path()
+                );
+            }
+        })
+        .unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("msg-link-news-1-1", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://news.example.com/2026/11/30/council-approves-tram-line"),
+            "a wrapped link still opens on click"
+        );
     }
 
     #[gpui_kit::test]

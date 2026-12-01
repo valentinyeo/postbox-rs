@@ -278,6 +278,23 @@ pub fn encode_png(frame: &VideoFrame) -> Result<Vec<u8>, MediaError> {
     Ok(out)
 }
 
+fn rename_with_retry(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    for attempt in 0..20 {
+        match std::fs::rename(tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if attempt < 19
+                    && (err.kind() == std::io::ErrorKind::PermissionDenied
+                        || err.raw_os_error() == Some(32)) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!()
+}
+
 /// Writes `bytes` to `path` through a sibling temp file + rename, so a crash never leaves a
 /// half-written PNG that the cache would serve forever.
 fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), MediaError> {
@@ -294,7 +311,7 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), MediaError> {
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
-    let result = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
+    let result = std::fs::write(&tmp, bytes).and_then(|()| rename_with_retry(&tmp, path));
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }

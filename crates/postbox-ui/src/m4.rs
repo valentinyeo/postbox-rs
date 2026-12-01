@@ -455,6 +455,7 @@ impl PostboxViewModel {
             return false;
         };
         if self.select_chat_key(&chat) {
+            self.set_focus(FocusTarget::Composer);
             self.status_notice = Some("Back to the chat that is playing".to_owned());
             true
         } else {

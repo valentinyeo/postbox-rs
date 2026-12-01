@@ -1538,6 +1538,9 @@ impl PostboxViewModel {
         } else {
             self.composer_text.clear();
         }
+        // The multi-line composer resets its caret to 0 on a new value; keep typing at the end.
+        let end = self.composer_text.len();
+        self.m5.pending_composer_selection = Some(end..end);
     }
 
     fn maybe_mark_selected_chat_read(&mut self) {

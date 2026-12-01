@@ -1872,6 +1872,9 @@ impl PostboxShell {
                 } else {
                     this.vm.switch_to_view_key(&key);
                 }
+                if this.vm.selected_chat().is_some() {
+                    this.vm.set_focus(FocusTarget::Composer);
+                }
                 this.sync_after_vm_change(window, cx);
             }));
 
@@ -2222,7 +2225,7 @@ impl PostboxShell {
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.vm.select_chat_index(ix);
-                        this.vm.set_focus(FocusTarget::ChatList);
+                        this.vm.set_focus(FocusTarget::Composer);
                         this.sync_after_vm_change(window, cx);
                     }))
                     .on_mouse_down(
@@ -11872,5 +11875,237 @@ mod desktop_tests {
             }
         })
         .unwrap();
+    }
+
+    // --- PORU-45: every chat switch leaves the caret in the composer ---------------------------
+
+    /// Clicks `id` on a fresh frame, then lets the focus and blur events settle.
+    fn click_and_settle(
+        cx: &mut TestAppContext,
+        handle: WindowHandle<Root>,
+        id: impl Into<SharedString>,
+    ) {
+        let id = id.into();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    /// The composer must hold real GPUI focus, not only `FocusTarget::Composer` in the vm.
+    fn assert_composer_has_focus(
+        shell: &Entity<PostboxShell>,
+        window: &Window,
+        cx: &App,
+        how: &str,
+    ) {
+        let this = shell.read(cx);
+        assert_eq!(
+            this.vm.focus(),
+            FocusTarget::Composer,
+            "{how}: the view model points focus at the composer"
+        );
+        assert!(
+            this.composer.read(cx).focus_handle(cx).is_focused(window),
+            "{how}: the composer holds GPUI focus"
+        );
+        assert!(
+            !this.sidebar_focus.is_focused(window),
+            "{how}: the sidebar must not keep focus"
+        );
+    }
+
+    fn open_active_shell(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<PostboxShell>) {
+        let (handle, shell) = open_shell(cx);
+        cx.update_window(handle.into(), |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        (handle, shell)
+    }
+
+    #[gpui_kit::test]
+    fn clicking_chat_rows_leaves_the_caret_at_the_end_of_each_draft(cx: &mut TestAppContext) {
+        let (handle, shell) = open_active_shell(cx);
+        cx.update(|cx| {
+            assert_eq!(
+                shell.read(cx).vm.focus(),
+                FocusTarget::ChatList,
+                "boot focus stays on the chat list"
+            );
+        });
+
+        click_and_settle(cx, handle, "chat-row-0");
+        let first = cx.update(|cx| shell.read(cx).vm.selected_chat().unwrap().key.clone());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_composer_has_focus(&shell, window, cx, "clicking chat-row-0");
+            window.input("draft", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| assert_eq!(shell.read(cx).vm.composer_text(), "draft"));
+
+        click_and_settle(cx, handle, "chat-row-1");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let selected = shell.read(cx).vm.selected_chat().unwrap().key.clone();
+            assert_ne!(selected, first, "chat-row-1 opens the other chat");
+            assert_composer_has_focus(&shell, window, cx, "clicking chat-row-1");
+            assert_eq!(shell.read(cx).composer.read(cx).value().as_ref(), "");
+        })
+        .unwrap();
+
+        let back = cx.update(|cx| {
+            let chats = shell.read(cx).vm.chats();
+            chats.iter().position(|c| c.key == first).unwrap()
+        });
+        click_and_settle(cx, handle, format!("chat-row-{back}"));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_composer_has_focus(&shell, window, cx, "clicking back to the first chat");
+            let composer = shell.read(cx).composer.read(cx);
+            assert_eq!(composer.value().as_ref(), "draft");
+            assert_eq!(
+                composer.selected_range(),
+                5..5,
+                "the caret sits after the draft"
+            );
+            window.input("X", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(
+                shell.read(cx).vm.composer_text(),
+                "draftX",
+                "typing right after the switch continues the draft"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn clicking_a_view_tab_leaves_the_caret_in_the_composer(cx: &mut TestAppContext) {
+        let (handle, shell) = open_active_shell(cx);
+        for tab in ["view-tab-2", "view-tab-inbox"] {
+            click_and_settle(cx, handle, tab);
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                assert!(
+                    shell.read(cx).vm.selected_chat().is_some(),
+                    "{tab} shows a chat"
+                );
+                assert_composer_has_focus(&shell, window, cx, tab);
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_k_chat_pick_leaves_the_caret_in_the_composer(cx: &mut TestAppContext) {
+        let (handle, shell) = open_active_shell(cx);
+        let target = cx.update(|cx| {
+            let vm = &shell.read(cx).vm;
+            let selected = vm.selected_chat().unwrap().key.clone();
+            let other = vm.chats().iter().find(|c| c.key != selected);
+            other.unwrap().clone()
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("ctrl-k", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.input(&target.title, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("command-palette-overlay").is_none());
+            let selected = shell.read(cx).vm.selected_chat().unwrap().key.clone();
+            assert_eq!(selected, target.key, "Ctrl+K opens the picked chat");
+            assert_composer_has_focus(&shell, window, cx, "picking a chat with Ctrl+K");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn voice_bar_jump_leaves_the_caret_in_the_composer(cx: &mut TestAppContext) {
+        let data_dir = unique_desktop_test_dir("poru45_voice_bar_jump");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let pcm: Vec<i16> = (0..48_000)
+            .map(|i| ((i as f32 / 48_000.0 * 2_640.0).sin() * 12_000.0) as i16)
+            .collect();
+        let ogg_bytes = postbox_audio::encode_voice_note(&pcm).unwrap().ogg_bytes;
+        let voice_path = data_dir.join("note_jump.ogg");
+        std::fs::write(&voice_path, &ogg_bytes).unwrap();
+
+        let mut ctx = seeded_launch_ctx();
+        ctx.data_dir = data_dir.clone();
+        let alice_key = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
+        let bob_key = ChatKey::new(Provider::Slack, "T1", "slack:T1:C-bob");
+        ctx.store
+            .upsert_message(&Message {
+                chat: alice_key.clone(),
+                msg_id: "voice_jump_m1".into(),
+                sender_id: "alice".into(),
+                sender_name: "Alice".into(),
+                from_me: false,
+                ts: "2026-11-27T11:00:00Z".into(),
+                body: String::new(),
+                reply_to_id: None,
+                reply_broadcast: false,
+                media_kind: Some(postbox_core::MediaKind::Voice),
+                mime_type: Some("audio/ogg".into()),
+                filename: Some("note_jump.ogg".into()),
+                file_size: Some(ogg_bytes.len() as u64),
+                reactions: vec![],
+                read_status: ReadStatus::None,
+                deleted: false,
+            })
+            .unwrap();
+
+        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            shell.update(cx, |this, cx| {
+                assert!(this.vm.select_chat_key(&alice_key));
+                this.vm.apply_sync_event(SyncEvent::MediaDownloaded {
+                    chat: alice_key.clone(),
+                    msg_id: "voice_jump_m1".into(),
+                    path: voice_path.clone(),
+                    mime_type: "audio/ogg".into(),
+                    sha256: "sha-voice-jump-m1".into(),
+                });
+                assert!(this.vm.start_voice_playback(&alice_key, "voice_jump_m1"));
+                assert!(this.vm.select_chat_key(&bob_key));
+                this.vm.set_focus(FocusTarget::ChatList);
+                this.sync_after_vm_change(window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        click_and_settle(cx, handle, "voice-bar-jump");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let selected = shell.read(cx).vm.selected_chat().unwrap().key.clone();
+            assert_eq!(selected, alice_key, "the bar jumps to the playing chat");
+            assert_composer_has_focus(&shell, window, cx, "jumping from the voice bar");
+        })
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

@@ -19,6 +19,7 @@ permissions:
 jobs:
   core-linux:
     runs-on: ubuntu-latest
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -31,9 +32,8 @@ jobs:
       - run: cargo test --workspace
 
   desktop-windows:
-    # A main push is covered by `release-windows`; skip the slow Windows debug job there.
-    if: github.event_name == 'pull_request' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -46,7 +46,9 @@ jobs:
 
   release-windows:
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    needs: [core-linux, desktop-windows]
     runs-on: windows-latest
+    timeout-minutes: 18
     permissions:
       contents: write
     steps:

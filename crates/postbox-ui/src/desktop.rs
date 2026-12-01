@@ -4852,13 +4852,15 @@ impl Render for PostboxShell {
                     cx.propagate();
                 }
             }))
-            .on_action(cx.listener(|this, _: &UndoArchiveFromComposer, window, cx| {
-                if this.composer_dirty_for_undo || !this.vm.can_undo_archive() {
-                    cx.propagate();
-                } else {
-                    this.dispatch_vm_action(PbAction::UndoArchive, window, cx);
-                }
-            }))
+            .on_action(
+                cx.listener(|this, _: &UndoArchiveFromComposer, window, cx| {
+                    if this.composer_dirty_for_undo || !this.vm.can_undo_archive() {
+                        cx.propagate();
+                    } else {
+                        this.dispatch_vm_action(PbAction::UndoArchive, window, cx);
+                    }
+                }),
+            )
             .on_action(cx.listener(|this, _: &SelectAllChats, window, cx| {
                 this.dispatch_vm_action(PbAction::SelectAllChats, window, cx);
             }))

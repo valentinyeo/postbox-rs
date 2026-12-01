@@ -13,10 +13,11 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, ClickEvent, Context, Div, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement as _, Pixels, Point,
-    RenderImage, ScrollDelta, ScrollEvent, SharedString, Stateful, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, Window, div, hsla, img, point, px, relative, rgb,
+    AnyElement, ClickEvent, Context, Div, Entity, FocusHandle, InteractiveElement as _,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement as _,
+    Pixels, Point, RenderImage, ScrollDelta, ScrollEvent, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div, hsla, img, point,
+    px, relative, rgb,
 };
 use postbox_core::{ChatKey, Message, Provider};
 use postbox_keymap::Action as PbAction;

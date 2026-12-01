@@ -8366,6 +8366,107 @@ mod desktop_tests {
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 
+    #[gpui_kit::test]
+    fn m4_voice_bar_controls_work_from_another_chat(cx: &mut TestAppContext) {
+        use postbox_core::voice::VoicePlaybackStatus;
+
+        let data_dir = unique_desktop_test_dir("m4_voice_bar_controls");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let pcm: Vec<i16> = (0..96_000)
+            .map(|i| {
+                ((2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 48_000.0).sin() * 12_000.0)
+                    as i16
+            })
+            .collect();
+        let ogg_bytes = postbox_audio::encode_voice_note(&pcm).unwrap().ogg_bytes;
+        let voice_path = data_dir.join("note_bar.ogg");
+        std::fs::write(&voice_path, &ogg_bytes).unwrap();
+
+        let mut ctx = seeded_launch_ctx();
+        ctx.data_dir = data_dir.clone();
+        let alice_key = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
+        let bob_key = ChatKey::new(Provider::Slack, "T1", "slack:T1:C-bob");
+        ctx.store
+            .upsert_message(&Message {
+                chat: alice_key.clone(),
+                msg_id: "voice_bar_m1".into(),
+                sender_id: "alice".into(),
+                sender_name: "Alice".into(),
+                from_me: false,
+                ts: "2026-11-27T11:00:00Z".into(),
+                body: String::new(),
+                reply_to_id: None,
+                reply_broadcast: false,
+                media_kind: Some(postbox_core::MediaKind::Voice),
+                mime_type: Some("audio/ogg".into()),
+                filename: Some("note_bar.ogg".into()),
+                file_size: Some(ogg_bytes.len() as u64),
+                reactions: vec![],
+                read_status: ReadStatus::None,
+                deleted: false,
+            })
+            .unwrap();
+
+        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            shell.update(cx, |this, cx| {
+                assert!(this.vm.select_chat_key(&alice_key));
+                this.vm.apply_sync_event(SyncEvent::MediaDownloaded {
+                    chat: alice_key.clone(),
+                    msg_id: "voice_bar_m1".into(),
+                    path: voice_path.clone(),
+                    mime_type: "audio/ogg".into(),
+                    sha256: "sha-voice-bar-m1".into(),
+                });
+                assert!(this.vm.start_voice_playback(&alice_key, "voice_bar_m1"));
+                // Leave Chat A: the bar must keep working from Chat B.
+                assert!(this.vm.select_chat_key(&bob_key));
+                this.sync_after_vm_change(window, cx);
+            });
+            window.render_frame(cx);
+            assert!(
+                window.try_find("voice-playback-bar").is_some(),
+                "voice-playback-bar must stay visible after switching chats"
+            );
+            assert!(window.try_find("voice-bar-scrubber").is_some());
+            assert_eq!(
+                shell.read(cx).vm.selected_chat().map(|c| c.key.clone()),
+                Some(bob_key.clone())
+            );
+            assert!(shell.read(cx).vm.is_voice_playing());
+
+            window.click("voice-bar-toggle", cx);
+            assert_eq!(
+                shell.read(cx).vm.voice_playback().map(|pb| pb.status),
+                Some(VoicePlaybackStatus::Paused)
+            );
+            window.render_frame(cx);
+            window.click("voice-bar-toggle", cx);
+            assert_eq!(
+                shell.read(cx).vm.voice_playback().map(|pb| pb.status),
+                Some(VoicePlaybackStatus::Playing)
+            );
+            window.render_frame(cx);
+
+            let dur_ms = shell.read(cx).vm.voice_playback().unwrap().dur_ms;
+            assert!(dur_ms > 0, "voice note duration must be known");
+            window.click("voice-bar-scrub-16", cx);
+            let pb = shell.read(cx).vm.voice_playback().unwrap().clone();
+            assert_eq!(pb.pos_ms, dur_ms * 16 / 32);
+            assert_eq!(pb.status, VoicePlaybackStatus::Playing);
+            window.render_frame(cx);
+
+            window.click("voice-bar-stop", cx);
+            assert!(shell.read(cx).vm.voice_playback().is_none());
+            window.render_frame(cx);
+            assert!(window.try_find("voice-playback-bar").is_none());
+        })
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
     /// `Ctrl+Shift+M` and `Ctrl+D` must stay off the GPUI action path.
     ///
     /// An action binding fires before the root `capture_key_down` guard, so it cannot see

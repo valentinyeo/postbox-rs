@@ -7,6 +7,8 @@ use crate::desktop::{PostboxShell, RADIUS_BUBBLE_PX, RADIUS_CHIP_PX};
 use crate::geometry::TYPE_LABEL_PX;
 use crate::theme::ShadcnPalette;
 use crate::{BASE_FONT_PX, FONT_MONO, scaled_px};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
 use gpui_kit::{
     AnyElement, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, TestSupportExt, div, px, rgb,
@@ -17,6 +19,8 @@ use postbox_core::voice::{
 };
 
 const PILL_WAVE_BUCKETS: usize = 32;
+/// Clickable seek segments in the persistent top voice playback bar.
+const VOICE_BAR_SCRUB_SEGMENTS: usize = 32;
 const TRANSCRIPT_PREVIEW_MAX_CHARS: usize = 400;
 /// Bars the compact inline voice-recording pill shows of the live waveform.
 const VOICE_PILL_BARS: usize = 16;
@@ -54,7 +58,11 @@ impl PostboxShell {
             .unwrap_or_else(|| "Voice message".to_owned());
 
         let is_playing = pb.status == VoicePlaybackStatus::Playing;
-        let toggle_glyph = if is_playing { "||" } else { ">" };
+        let toggle_icon = if is_playing {
+            IconName::Pause
+        } else {
+            IconName::Play
+        };
         let clock = if pb.dur_ms > 0 {
             format!(
                 "{} / {}",
@@ -67,19 +75,68 @@ impl PostboxShell {
         let speed_label = pb.speed.label();
         let scale = self.vm.font_scale().percent();
         let label_px = scaled_px(TYPE_LABEL_PX, scale);
+        let played_segments = if pb.dur_ms > 0 {
+            let pos = pb.pos_ms.min(pb.dur_ms);
+            (pos * VOICE_BAR_SCRUB_SEGMENTS as u64 / pb.dur_ms) as usize
+        } else {
+            0
+        };
+
+        let scrubber = div()
+            .id("voice-bar-scrubber")
+            .test_support()
+            .flex_1()
+            .min_w(px(80.0))
+            .max_w(px(360.0))
+            .h(px(24.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.0))
+            .cursor_pointer()
+            .children((0..VOICE_BAR_SCRUB_SEGMENTS).map(|seg| {
+                let color = if seg < played_segments {
+                    p.primary
+                } else {
+                    p.border
+                };
+                // The whole bar height is the hit area; the 4px line is only the visual.
+                div()
+                    .id(SharedString::from(format!("voice-bar-scrub-{seg}")))
+                    .test_support()
+                    .flex_1()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(0.6))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let Some(dur_ms) = this.vm.voice_playback().map(|pb| pb.dur_ms) else {
+                            return;
+                        };
+                        if dur_ms == 0 {
+                            return;
+                        }
+                        let target_ms = dur_ms * seg as u64 / VOICE_BAR_SCRUB_SEGMENTS as u64;
+                        this.vm.seek_voice_playback(target_ms);
+                        this.sync_after_vm_change(window, cx);
+                    }))
+                    .child(div().w_full().h(px(4.0)).rounded_full().bg(rgb(color)))
+            }));
 
         Some(
             div()
                 .id("voice-playback-bar")
                 .test_support()
                 .w_full()
-                .h(px(36.0))
+                .h(px(40.0))
                 .px_3()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap_2()
+                .gap_3()
                 .bg(rgb(p.card))
                 .border_b_1()
                 .border_color(rgb(p.border))
@@ -89,30 +146,43 @@ impl PostboxShell {
                         .flex_row()
                         .items_center()
                         .gap_2()
+                        .min_w(px(0.0))
                         .child(
                             div()
                                 .id("voice-bar-toggle")
                                 .test_support()
-                                .px_2()
-                                .py_0p5()
-                                .rounded(px(RADIUS_CHIP_PX))
+                                .w(px(26.0))
+                                .h(px(26.0))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
                                 .bg(rgb(p.primary))
                                 .text_color(rgb(p.primary_foreground))
-                                .text_size(px(label_px))
                                 .cursor_pointer()
+                                .hover(|s| s.opacity(0.88))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.vm.toggle_voice_playback();
                                     this.sync_after_vm_change(window, cx);
                                 }))
-                                .child(toggle_glyph),
+                                .child(Icon::new(toggle_icon).w(px(13.0)).h(px(13.0))),
                         )
                         .child(
                             div()
                                 .id("voice-bar-jump")
                                 .test_support()
+                                .min_w(px(0.0))
+                                .max_w(px(200.0))
+                                .px_1()
+                                .rounded(px(RADIUS_CHIP_PX))
+                                .truncate()
                                 .text_size(px(label_px))
                                 .text_color(rgb(p.foreground))
                                 .cursor_pointer()
+                                .hover(|s| s.bg(rgb(p.accent)))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.vm.jump_to_playing_chat();
                                     this.sync_after_vm_change(window, cx);
@@ -121,17 +191,20 @@ impl PostboxShell {
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .text_size(px(label_px))
                                 .text_color(rgb(p.muted_foreground))
                                 .child(clock),
                         ),
                 )
+                .child(scrubber)
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap_1p5()
+                        .flex_shrink_0()
                         .child(
                             div()
                                 .id("voice-bar-speed")
@@ -145,6 +218,8 @@ impl PostboxShell {
                                 .text_size(px(label_px))
                                 .text_color(rgb(p.foreground))
                                 .cursor_pointer()
+                                .hover(|s| s.bg(rgb(p.accent)))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.vm.cycle_playback_speed();
                                     this.sync_after_vm_change(window, cx);
@@ -155,20 +230,22 @@ impl PostboxShell {
                             div()
                                 .id("voice-bar-stop")
                                 .test_support()
-                                .px_2()
-                                .py_0p5()
-                                .rounded(px(RADIUS_CHIP_PX))
-                                .bg(rgb(p.secondary))
-                                .border_1()
-                                .border_color(rgb(p.border))
-                                .text_size(px(label_px))
+                                .w(px(24.0))
+                                .h(px(24.0))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
                                 .text_color(rgb(p.muted_foreground))
                                 .cursor_pointer()
+                                .hover(|s| s.bg(rgb(p.accent)).text_color(rgb(p.foreground)))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.vm.stop_voice_playback();
                                     this.sync_after_vm_change(window, cx);
                                 }))
-                                .child("x"),
+                                .child(Icon::new(IconName::X).w(px(13.0)).h(px(13.0))),
                         ),
                 )
                 .into_any_element(),

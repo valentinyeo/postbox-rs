@@ -17,8 +17,6 @@ use std::path::PathBuf;
 /// Frame presentation tick while the player is playing (`16 ms`, one 60 Hz frame). The timer is
 /// armed only while playing, never at idle (`0.0%` idle CPU/GPU).
 pub const VIDEO_PLAYER_TICK_MS: u64 = 16;
-/// How far the audio clock may lag the picture before the report is treated as stale.
-pub const AUDIO_CLOCK_LAG_TOLERANCE_MS: u64 = 250;
 /// Hard cap on one decoded frame held by the player (`PREVIEW_MAX_W` x `PREVIEW_MAX_H` x 4 is
 /// ~420 KiB; anything far beyond that is a decode bug, not a real frame).
 pub const MAX_VIDEO_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -461,6 +459,8 @@ impl PostboxViewModel {
         let Some(player) = self.m6.player.as_mut() else {
             return false;
         };
+        player.wall_clock_ms = player.position_ms;
+        player.last_tick_ms = now_ms;
         if player.playing && !player.is_at_end() {
             player.playing = false;
             return true;
@@ -472,7 +472,6 @@ impl PostboxViewModel {
         }
         player.playing = true;
         player.occluded = false;
-        player.last_tick_ms = now_ms;
         true
     }
 
@@ -566,19 +565,32 @@ impl PostboxViewModel {
     }
 
     /// Audio playback position reported by the render stream (`WASAPI` padding math).
-    ///
-    /// A report more than `AUDIO_CLOCK_LAG_TOLERANCE_MS` behind the picture is ignored: after a
-    /// mute/unmute or a device reset the stream clock can be stale, and the video must never
-    /// jump backwards.
+    /// Only an explicit seek may move the presentation clock backwards.
     pub fn set_video_audio_clock(&mut self, audio_ms: u64) {
         if let Some(player) = self.m6.player.as_mut() {
+            let audio_ms = audio_ms.max(player.position_ms);
             player.audio_clock_ms = Some(audio_ms);
-            if player.clock_follows_audio()
-                && audio_ms.saturating_add(AUDIO_CLOCK_LAG_TOLERANCE_MS) >= player.position_ms
-            {
+            if player.clock_follows_audio() {
                 player.position_ms = audio_ms.min(player.duration_ms);
                 player.wall_clock_ms = player.position_ms;
             }
+        }
+    }
+
+    /// Once the audio tail drains, trailing video follows the aligned wall clock.
+    pub fn finish_video_audio(&mut self) {
+        if let Some(player) = self.m6.player.as_mut() {
+            player.audio_clock_ms = None;
+            player.wall_clock_ms = player.position_ms;
+        }
+    }
+
+    pub fn pause_video_at_end(&mut self) {
+        if let Some(player) = self.m6.player.as_mut() {
+            player.playing = false;
+            player.position_ms = player.duration_ms;
+            player.wall_clock_ms = player.duration_ms;
+            player.audio_clock_ms = None;
         }
     }
 
@@ -888,9 +900,47 @@ mod tests {
             20_000,
             "stale audio clocks must not rewind the video"
         );
-        // A small lag inside the tolerance still realigns (normal drift correction).
+        // Small padding jitter must not rewind the next tick either.
         vm.set_video_audio_clock(19_900);
-        assert_eq!(vm.video_player().unwrap().position_ms, 19_900);
+        assert_eq!(vm.video_player().unwrap().position_ms, 20_000);
+        vm.tick_video_player(16);
+        assert_eq!(vm.video_player().unwrap().position_ms, 20_000);
+    }
+
+    #[test]
+    fn drained_audio_hands_off_to_wall_clock_and_eof_can_replay() {
+        let (mut vm, chat) = seeded_vm();
+        seed_media_path(&mut vm, &chat, PathBuf::from("/tmp/clip.mp4"));
+        assert!(open_player(&mut vm, 1_000));
+        vm.tick_video_player(500);
+        vm.set_video_audio_clock(500);
+        vm.finish_video_audio();
+        vm.tick_video_player(516);
+        assert_eq!(vm.video_player().unwrap().position_ms, 516);
+        vm.tick_video_player(1_000);
+        assert!(vm.video_player().unwrap().is_at_end());
+        vm.pause_video_at_end();
+        assert!(!vm.video_player().unwrap().playing);
+        assert!(vm.toggle_video_play_pause(5_000));
+        assert_eq!(vm.video_player().unwrap().position_ms, 0);
+        vm.tick_video_player(5_016);
+        assert_eq!(vm.video_player().unwrap().position_ms, 16);
+    }
+
+    #[test]
+    fn pause_and_resume_realign_the_wall_clock_without_a_time_jump() {
+        let (mut vm, chat) = seeded_vm();
+        seed_media_path(&mut vm, &chat, PathBuf::from("/tmp/clip.mp4"));
+        assert!(open_player(&mut vm, 10_000));
+        vm.tick_video_player(100);
+        vm.set_video_audio_clock(100);
+        assert!(vm.toggle_video_play_pause(100));
+        assert!(vm.toggle_video_play_pause(5_000));
+        vm.tick_video_player(5_016);
+        assert_eq!(vm.video_player().unwrap().position_ms, 100);
+        assert!(vm.toggle_video_mute());
+        vm.tick_video_player(5_032);
+        assert_eq!(vm.video_player().unwrap().position_ms, 116);
     }
 
     #[test]

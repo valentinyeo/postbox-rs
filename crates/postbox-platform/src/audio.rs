@@ -75,12 +75,14 @@ pub struct MockRenderSnapshot {
     pub paused: bool,
     pub stopped: bool,
     pub reset_count: usize,
+    pub padding_frames: usize,
 }
 
 #[derive(Debug)]
 struct MockAudioInner {
     devices: Vec<AudioDeviceInfo>,
     fail_render: bool,
+    render_buffer_frames: Option<usize>,
     fail_capture: bool,
     capture_format: CaptureFormat,
     capture_packets: VecDeque<CapturePacket>,
@@ -104,6 +106,7 @@ impl Default for MockAudioInner {
                 },
             ],
             fail_render: false,
+            render_buffer_frames: None,
             fail_capture: false,
             capture_format: CaptureFormat {
                 sample_rate: 48_000,
@@ -138,6 +141,29 @@ impl MockAudioBackend {
     pub fn set_fail_render(&self, fail: bool) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.fail_render = fail;
+        }
+    }
+
+    /// Enables a finite render buffer, drained only by `advance_render_ms`.
+    /// Without this setting, accepted samples are consumed immediately.
+    pub fn set_render_buffer_frames(&self, frames: usize) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.render_buffer_frames = Some(frames);
+        }
+    }
+
+    pub fn advance_render_ms(&self, elapsed_ms: u64) {
+        let Ok(guard) = self.inner.lock() else {
+            return;
+        };
+        for snapshot in &guard.render_history {
+            if let Ok(mut snapshot) = snapshot.lock()
+                && !snapshot.paused
+                && !snapshot.stopped
+            {
+                let played = u64::from(snapshot.sample_rate) * elapsed_ms / 1_000;
+                snapshot.padding_frames = snapshot.padding_frames.saturating_sub(played as usize);
+            }
         }
     }
 
@@ -226,6 +252,7 @@ struct MockRenderStream {
     sample_rate: u32,
     channels: u16,
     buffer_frames: usize,
+    buffered: bool,
 }
 
 impl AudioRenderStream for MockRenderStream {
@@ -242,7 +269,10 @@ impl AudioRenderStream for MockRenderStream {
     }
 
     fn padding_frames(&self) -> Result<usize, PlatformError> {
-        Ok(0)
+        self.snapshot
+            .lock()
+            .map(|snapshot| snapshot.padding_frames)
+            .map_err(|_| PlatformError::OsUnavailable)
     }
 
     fn write_frames(&mut self, interleaved_f32: &[f32]) -> Result<usize, PlatformError> {
@@ -258,10 +288,13 @@ impl AudioRenderStream for MockRenderStream {
         if guard.stopped {
             return Err(PlatformError::AudioError("render stream stopped".into()));
         }
-        let to_write = frames.min(self.buffer_frames);
+        let to_write = frames.min(self.buffer_frames.saturating_sub(guard.padding_frames));
         guard
             .samples
             .extend_from_slice(&interleaved_f32[..to_write * ch]);
+        if self.buffered {
+            guard.padding_frames += to_write;
+        }
         Ok(to_write)
     }
 
@@ -289,6 +322,8 @@ impl AudioRenderStream for MockRenderStream {
             .lock()
             .map_err(|_| PlatformError::OsUnavailable)?;
         guard.reset_count += 1;
+        guard.padding_frames = 0;
+        guard.paused = false;
         Ok(())
     }
 
@@ -358,14 +393,18 @@ impl AudioBackend for MockAudioBackend {
             paused: false,
             stopped: false,
             reset_count: 0,
+            padding_frames: 0,
         }));
         guard.render_history.push(Arc::clone(&snapshot));
-        let buffer_frames = (sample_rate as usize / 5).max(960);
+        let buffer_frames = guard
+            .render_buffer_frames
+            .unwrap_or_else(|| (sample_rate as usize / 5).max(960));
         Ok(Box::new(MockRenderStream {
             snapshot,
             sample_rate,
             channels,
             buffer_frames,
+            buffered: guard.render_buffer_frames.is_some(),
         }))
     }
 
@@ -396,6 +435,29 @@ impl AudioBackend for MockAudioBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buffered_render_tracks_padding_partial_writes_pause_and_reset() {
+        let mock = MockAudioBackend::new();
+        mock.set_render_buffer_frames(960);
+        let mut render = mock.open_render(48_000, 2).unwrap();
+        assert_eq!(render.write_frames(&[0.25; 2_880]).unwrap(), 960);
+        assert_eq!(render.padding_frames().unwrap(), 960);
+        assert_eq!(render.write_frames(&[0.5, -0.5]).unwrap(), 0);
+        mock.advance_render_ms(10);
+        assert_eq!(render.padding_frames().unwrap(), 480);
+        render.pause().unwrap();
+        mock.advance_render_ms(10);
+        assert_eq!(render.padding_frames().unwrap(), 480);
+        render.resume().unwrap();
+        mock.advance_render_ms(10);
+        assert_eq!(render.padding_frames().unwrap(), 0);
+        assert_eq!(render.write_frames(&[0.5, -0.5]).unwrap(), 1);
+        render.pause().unwrap();
+        render.reset().unwrap();
+        assert_eq!(render.padding_frames().unwrap(), 0);
+        assert!(!mock.render_snapshots()[0].paused, "WASAPI reset restarts playback");
+    }
 
     #[test]
     fn mock_audio_backend_records_render_and_delivers_capture_packets() {

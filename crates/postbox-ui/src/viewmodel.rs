@@ -4390,7 +4390,11 @@ mod tests {
     fn refresh_chats_prioritizes_messages_over_a_large_avatar_burst() {
         let store = seeded_store();
         let template = store
-            .get_chat(&ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net"))
+            .get_chat(&ChatKey::new(
+                Provider::Whatsapp,
+                "main",
+                "alice@s.whatsapp.net",
+            ))
             .unwrap()
             .unwrap();
         for index in 0..300 {
@@ -4435,10 +4439,14 @@ mod tests {
             } else {
                 vm.apply_sync_event(SyncEvent::ChatsUpdated { reset: false });
             }
-            assert!(vm.take_emitted_sync_commands().iter().any(|command| matches!(
-                command,
-                SyncCommand::FetchChatMessages { chat: key, .. } if key == &chat
-            )));
+            assert!(
+                vm.take_emitted_sync_commands()
+                    .iter()
+                    .any(|command| matches!(
+                        command,
+                        SyncCommand::FetchChatMessages { chat: key, .. } if key == &chat
+                    ))
+            );
             vm.apply_sync_event(SyncEvent::ChatsUpdated { reset: false });
             assert!(
                 !vm.take_emitted_sync_commands()

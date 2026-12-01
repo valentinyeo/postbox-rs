@@ -5654,7 +5654,10 @@ mod desktop_tests {
                 }
                 let anchor = shell.read(cx).timeline_state.read(cx).logical_scroll_top();
                 shell.update(cx, |this, cx| {
-                    assert_eq!(this.timeline_state.read(cx).is_scrolled_up(), reading_history);
+                    assert_eq!(
+                        this.timeline_state.read(cx).is_scrolled_up(),
+                        reading_history
+                    );
                     let mut message = template.clone();
                     message.msg_id = "live-append".into();
                     message.ts = "2025-01-15T12:03:00Z".into();

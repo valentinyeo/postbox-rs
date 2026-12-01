@@ -13,9 +13,9 @@ use postbox_core::views::{format_account_label, resolve_slack_workspace_name};
 use postbox_core::{Account, ChatKey, MediaKind, Message, Provider, ReadStatus};
 use postbox_hub::{
     ArchiveOutcome, AvatarFetchState, Endpoint, EventStream, HubChat, HubClient, HubError,
-    HubMessage, MAX_ROWS, OLDER_PAGE_LIMIT, SendFileRequest, SseEvent, SseParser, SseReconnectState,
-    classify_signal_send_failure, classify_telegram_send_failure, is_real_message, read_message_id,
-    should_run_safety_poll,
+    HubMessage, MAX_ROWS, OLDER_PAGE_LIMIT, SendFileRequest, SseEvent, SseParser,
+    SseReconnectState, classify_signal_send_failure, classify_telegram_send_failure,
+    is_real_message, read_message_id, should_run_safety_poll,
 };
 use postbox_media::MEDIA_EVICTION_DAYS;
 use postbox_media::age::{evict_expired_media_cache, format_utc_rfc3339};
@@ -1544,9 +1544,10 @@ impl SyncEngine {
         for event in events {
             if !matches!(event.kind.as_str(), "msg" | "send")
                 || event.chat.is_empty()
-                || self.open_chat.as_ref().is_some_and(|chat| {
-                    sse_batch_hits_open_chat(std::slice::from_ref(event), chat)
-                })
+                || self
+                    .open_chat
+                    .as_ref()
+                    .is_some_and(|chat| sse_batch_hits_open_chat(std::slice::from_ref(event), chat))
             {
                 continue;
             }
@@ -1567,9 +1568,10 @@ impl SyncEngine {
                     self.prefetch_chat_messages(&chat.key);
                 }
             } else if self.pending_sse_messages.len() < MAX_ROWS
-                && !self.pending_sse_messages.iter().any(|pending| {
-                    pending.chat == event.chat && pending.account == event.account
-                })
+                && !self
+                    .pending_sse_messages
+                    .iter()
+                    .any(|pending| pending.chat == event.chat && pending.account == event.account)
             {
                 self.pending_sse_messages.push(event.clone());
             }
@@ -1633,7 +1635,11 @@ impl SyncEngine {
                     self.spawn_chats_fetch(reset, None);
                 }
             }
-            BackgroundTaskResult::ArchiveProbed { chat, row_ts, result } => {
+            BackgroundTaskResult::ArchiveProbed {
+                chat,
+                row_ts,
+                result,
+            } => {
                 self.probes_in_flight.remove(&chat);
                 if let Ok(messages) = result {
                     let mut table = self.store.load_archive_table().unwrap_or_default();
@@ -1789,8 +1795,7 @@ impl SyncEngine {
                 match result {
                     Ok(hub_msgs) => {
                         self.bg_read_failures.remove(&chat);
-                        let added =
-                            self.commit_fetched_messages(&chat, &hub_msgs, is_group, None);
+                        let added = self.commit_fetched_messages(&chat, &hub_msgs, is_group, None);
                         if added == 0 {
                             self.background_swept_chats.insert(chat, last_msg_ts);
                         } else {
@@ -2145,7 +2150,10 @@ impl SyncEngine {
                     open_chat_to_refetch = Some(chat.key.clone());
                 }
             } else if advanced && (previous.is_some() || chat.unread_count > 0) {
-                let cached = self.store.list_messages(&chat.key, 1, None).unwrap_or_default();
+                let cached = self
+                    .store
+                    .list_messages(&chat.key, 1, None)
+                    .unwrap_or_default();
                 if cached.last().is_none_or(|newest| {
                     postbox_core::views::compare_message_order(
                         &chat.last_msg_ts,
@@ -3377,6 +3385,15 @@ mod tests {
         ));
     }
 
+    /// Drains queued bridge events and returns the first one that is not the
+    /// audio worker's startup `MicrophonesUpdated`, which arrives whenever it
+    /// runs, so the tests cannot rely on it being first in the channel.
+    fn next_non_mic_event(event_rx: &async_channel::Receiver<SyncEvent>) -> SyncEvent {
+        std::iter::from_fn(|| event_rx.try_recv().ok())
+            .find(|event| !matches!(event, SyncEvent::MicrophonesUpdated(_)))
+            .expect("bridge must emit an event other than MicrophonesUpdated")
+    }
+
     async fn finish_message_and_chat_fetches(engine: &mut SyncEngine) {
         tokio::time::timeout(Duration::from_secs(3), async {
             while !engine.messages_in_flight.is_empty()
@@ -3597,10 +3614,11 @@ mod tests {
             let mut engine = SyncEngine::new(client, Store::open_in_memory().unwrap(), worker);
             if known_chat {
                 engine.sync_chats(true).await.unwrap();
-                state.lock().unwrap().response_gates.insert(
-                    "chats".into(),
-                    Arc::new(tokio::sync::Semaphore::new(0)),
-                );
+                state
+                    .lock()
+                    .unwrap()
+                    .response_gates
+                    .insert("chats".into(), Arc::new(tokio::sync::Semaphore::new(0)));
             }
             while bridge.event_rx.try_recv().is_ok() {}
             let other_chat = ChatKey::new(Provider::Telegram, "telegram", "telegram:other");
@@ -3635,7 +3653,10 @@ mod tests {
             let messages = engine.store.list_messages(&chat, 10, None).unwrap();
             assert_eq!(messages.len(), 1);
             assert_eq!(messages[0].body, "arrived before clicking");
-            assert_eq!(state.lock().unwrap().message_fetches, vec![chat.id, other_chat.id]);
+            assert_eq!(
+                state.lock().unwrap().message_fetches,
+                vec![chat.id, other_chat.id]
+            );
             server.abort();
         }
     }
@@ -3647,12 +3668,14 @@ mod tests {
             .collect();
         let rows: Vec<_> = chats
             .iter()
-            .map(|chat| serde_json::json!({
-                "jid": chat.id,
-                "provider": "telegram",
-                "name": chat.id,
-                "last_message_ts": "2026-11-28T11:00:00Z",
-            }))
+            .map(|chat| {
+                serde_json::json!({
+                    "jid": chat.id,
+                    "provider": "telegram",
+                    "name": chat.id,
+                    "last_message_ts": "2026-11-28T11:00:00Z",
+                })
+            })
             .collect();
         let state = Arc::new(Mutex::new(MockState {
             chats_archived: "[]".into(),
@@ -3671,7 +3694,9 @@ mod tests {
             let mut state = state.lock().unwrap();
             state.chats_inbox = state.chats_inbox.replace("11:00:00Z", "12:00:00Z");
             for chat in chats.iter().chain(std::iter::once(&open_chat)) {
-                state.response_gates.insert(chat.id.clone(), Arc::clone(&gate));
+                state
+                    .response_gates
+                    .insert(chat.id.clone(), Arc::clone(&gate));
                 state.messages_by_chat.insert(
                     chat.id.clone(),
                     serde_json::json!([{
@@ -3693,7 +3718,10 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(state.lock().unwrap().message_fetches.len(), MAX_PREFETCH_CHATS);
+        assert_eq!(
+            state.lock().unwrap().message_fetches.len(),
+            MAX_PREFETCH_CHATS
+        );
         engine
             .handle_command(SyncCommand::FetchChatMessages {
                 chat: open_chat.clone(),
@@ -3704,7 +3732,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(state.lock().unwrap().message_fetches.len(), MAX_PREFETCH_CHATS + 1);
+        assert_eq!(
+            state.lock().unwrap().message_fetches.len(),
+            MAX_PREFETCH_CHATS + 1
+        );
         gate.add_permits(chats.len() + 1);
         finish_message_and_chat_fetches(&mut engine).await;
         for chat in chats.iter().chain(std::iter::once(&open_chat)) {
@@ -3776,15 +3807,20 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(matches!(result, BackgroundTaskResult::MessagesFetched { .. }));
+        assert!(matches!(
+            result,
+            BackgroundTaskResult::MessagesFetched { .. }
+        ));
         engine.handle_bg_result(result);
         let messages = engine.store.list_messages(&chat, 10, None).unwrap();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].body, "live update");
-        assert!(std::iter::from_fn(|| bridge.event_rx.try_recv().ok()).any(|event| matches!(
-            event,
-            SyncEvent::MessagesUpdated { chat: key, .. } if key == chat
-        )));
+        assert!(
+            std::iter::from_fn(|| bridge.event_rx.try_recv().ok()).any(|event| matches!(
+                event,
+                SyncEvent::MessagesUpdated { chat: key, .. } if key == chat
+            ))
+        );
         assert!(!engine.probes_in_flight.is_empty());
         drop(permits);
         finish_message_and_chat_fetches(&mut engine).await;
@@ -3808,17 +3844,20 @@ mod tests {
         };
         engine.handle_command(command.clone()).await;
         finish_message_and_chat_fetches(&mut engine).await;
-        assert_eq!(
-            bridge.event_rx.try_recv().unwrap(),
-            SyncEvent::MessagesFetchFailed { chat: chat.clone() }
-        );
+        let event = next_non_mic_event(&bridge.event_rx);
+        assert_eq!(event, SyncEvent::MessagesFetchFailed { chat: chat.clone() });
         state.lock().unwrap().message_statuses.clear();
         engine.handle_command(command).await;
         finish_message_and_chat_fetches(&mut engine).await;
-        assert!(matches!(
-            bridge.event_rx.try_recv().unwrap(),
-            SyncEvent::MessagesUpdated { chat: key, .. } if key == chat
-        ));
+        let event = next_non_mic_event(&bridge.event_rx);
+        assert_eq!(
+            event,
+            SyncEvent::MessagesUpdated {
+                chat: chat.clone(),
+                prepended: 0,
+                exhausted: false,
+            }
+        );
         assert_eq!(state.lock().unwrap().message_fetches.len(), 2);
         server.abort();
     }
@@ -3831,7 +3870,8 @@ mod tests {
         let state = Arc::new(Mutex::new(MockState {
             messages_by_chat: HashMap::from([(
                 chat.id.clone(),
-                r#"[{"MsgID":"first","ChatJID":"telegram:live","Text":"first response snapshot"}]"#.into(),
+                r#"[{"MsgID":"first","ChatJID":"telegram:live","Text":"first response snapshot"}]"#
+                    .into(),
             )]),
             response_gates: HashMap::from([(chat.id.clone(), Arc::clone(&gate))]),
             request_tx: Some(request_tx),
@@ -3869,7 +3909,11 @@ mod tests {
         assert_eq!(state.lock().unwrap().message_fetches.len(), 2);
         let messages = engine.store.list_messages(&chat, 10, None).unwrap();
         assert_eq!(messages.len(), 2);
-        assert!(messages.iter().any(|message| message.body == "arrived mid-flight"));
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.body == "arrived mid-flight")
+        );
         let updates = std::iter::from_fn(|| bridge.event_rx.try_recv().ok())
             .filter(|event| matches!(event, SyncEvent::MessagesUpdated { .. }))
             .count();
@@ -3914,8 +3958,9 @@ mod tests {
             .unwrap()
             .unwrap();
         engine.handle_bg_result(result);
+        let event = next_non_mic_event(&bridge.event_rx);
         assert_eq!(
-            bridge.event_rx.try_recv().unwrap(),
+            event,
             SyncEvent::MessagesUpdated {
                 chat: chat.clone(),
                 prepended: 0,
@@ -3925,8 +3970,9 @@ mod tests {
         assert_eq!(state.lock().unwrap().message_fetches.len(), 2);
         gate.add_permits(1);
         finish_message_and_chat_fetches(&mut engine).await;
+        let event = next_non_mic_event(&bridge.event_rx);
         assert_eq!(
-            bridge.event_rx.try_recv().unwrap(),
+            event,
             SyncEvent::MessagesUpdated {
                 chat,
                 prepended: 0,

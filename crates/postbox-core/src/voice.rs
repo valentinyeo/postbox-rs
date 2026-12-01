@@ -129,12 +129,10 @@ pub struct TranscriptRecord {
 }
 
 impl TranscriptRecord {
-    /// Text shown in the UI: prefers optional formatted summary when present, else raw text.
+    /// Text shown and copied in the UI: always the raw Deepgram transcript, verbatim. A
+    /// `formatted_text` cached by older builds is never displayed.
     pub fn display_text(&self) -> &str {
-        self.formatted_text
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&self.raw_text)
+        &self.raw_text
     }
 }
 
@@ -267,6 +265,22 @@ mod tests {
         assert_eq!(
             TranscriptError::ApiFailed.user_message(),
             "Transcription failed"
+        );
+    }
+
+    #[test]
+    fn display_text_is_raw_even_with_cached_formatted_text() {
+        let rec = TranscriptRecord {
+            media_sha256: "sha".into(),
+            language: "de".into(),
+            raw_text: "hallo also ich wollte nur kurz sagen".into(),
+            formatted_text: Some("1. Begrüßung".into()),
+            updated_at: 1,
+        };
+        assert_eq!(rec.display_text(), "hallo also ich wollte nur kurz sagen");
+        assert_eq!(
+            TranscriptStatus::Ready(rec).display_text(),
+            Some("hallo also ich wollte nur kurz sagen")
         );
     }
 

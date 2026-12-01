@@ -325,7 +325,8 @@ fn transcript_immutable_cache_retry_once_per_open_and_marked_raw_copy() {
     vm.store()
         .cache_raw_transcript("sha-v1", "en", "First cached raw transcript.", 100)
         .unwrap();
-    // v2 has ONLY a legacy formatted `.txt` sidecar (no `.raw.txt`) -> MUST be refused as raw!
+    // v2 has ONLY a legacy formatted `.txt` sidecar (no `.raw.txt`) -> MUST be refused as raw,
+    // so it is transcribed once to get raw text to show.
     std::fs::write(transcript_txt_path(&p2), "1. Legacy summary only").unwrap();
     // v3 has no cache yet -> triggers Deepgram TranscribeAudio once.
     vm.apply_sync_event(SyncEvent::MediaDownloaded {
@@ -351,7 +352,7 @@ fn transcript_immutable_cache_retry_once_per_open_and_marked_raw_copy() {
     });
 
     let cmds = vm.take_emitted_sync_commands();
-    // v1 and v2 are cached (zero Deepgram requests); ONLY v3 requests Deepgram!
+    // v1 is cached (zero Deepgram requests); legacy-only v2 and uncached v3 request Deepgram.
     let transcribed_ids: Vec<String> = cmds
         .iter()
         .filter_map(|c| match c {
@@ -359,7 +360,7 @@ fn transcript_immutable_cache_retry_once_per_open_and_marked_raw_copy() {
             _ => None,
         })
         .collect();
-    assert_eq!(transcribed_ids, vec!["v3".to_owned()]);
+    assert_eq!(transcribed_ids, vec!["v2".to_owned(), "v3".to_owned()]);
 
     // Simulate v3 failing -> 0 retries while staying in chat, then 1 retry upon next chat open!
     vm.apply_sync_event(SyncEvent::TranscriptFailed {
@@ -894,6 +895,70 @@ fn escape_closes_overlay_modals_before_cancelling_recording_and_thread_composer_
             .iter()
             .any(|c| matches!(c, SyncCommand::VoiceRecordFinish)),
         "Ctrl+Shift+M must still finish an already-active recording even if ThreadComposer is focused"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn transcripts_never_request_llm_formatting_and_always_show_raw_text() {
+    let dir = std::env::temp_dir().join(format!("postbox_m4_raw_{}", std::process::id()));
+    let (mut vm, chat1, _) = seeded_voice_vm(&dir);
+    vm.set_llm_format_key_available(true);
+    let ogg = sample_ogg_bytes();
+
+    // v1: raw transcript plus an LLM summary cached by an older build.
+    // v2: fresh Deepgram transcript. v3: cached raw transcript without a summary.
+    vm.store()
+        .cache_raw_transcript("sha-v1", "en", "um so the raw words", 100)
+        .unwrap();
+    vm.store()
+        .save_formatted_transcript("sha-v1", "1. Tidy summary", 101)
+        .unwrap();
+    vm.store()
+        .cache_raw_transcript("sha-v3", "en", "third raw note", 100)
+        .unwrap();
+    for id in ["v1", "v2", "v3"] {
+        let path = dir.join(format!("{id}.ogg"));
+        std::fs::write(&path, &ogg).unwrap();
+        vm.apply_sync_event(SyncEvent::MediaDownloaded {
+            chat: chat1.clone(),
+            msg_id: id.into(),
+            path,
+            mime_type: "audio/ogg".into(),
+            sha256: format!("sha-{id}"),
+        });
+    }
+    vm.apply_sync_event(SyncEvent::TranscriptReady {
+        chat: chat1.clone(),
+        msg_id: "v2".into(),
+        sha256: "sha-v2".into(),
+        raw_text: "fresh raw words".into(),
+        formatted_text: None,
+        language: "en".into(),
+    });
+    vm.select_chat_index(1);
+    vm.select_chat_index(0);
+
+    assert!(
+        !vm.take_emitted_sync_commands()
+            .iter()
+            .any(|c| matches!(c, SyncCommand::FormatTranscript { .. }))
+    );
+    for (id, raw) in [
+        ("v1", "um so the raw words"),
+        ("v2", "fresh raw words"),
+        ("v3", "third raw note"),
+    ] {
+        assert_eq!(vm.transcript_status(&chat1, id).display_text(), Some(raw));
+        assert!(vm.voice_duration_ms(&chat1, id).is_some_and(|ms| ms > 0));
+    }
+
+    vm.select_message_index(0);
+    assert!(vm.copy_selected_transcript());
+    assert_eq!(
+        vm.take_pending_clipboard_text().as_deref(),
+        Some("um so the raw words")
     );
 
     let _ = std::fs::remove_dir_all(&dir);

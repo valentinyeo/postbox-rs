@@ -1,7 +1,7 @@
 //! Milestone 4 view-model state and controller methods for `PostboxViewModel`:
 //! - #27 Ogg Opus playback, WSOLA `1x`/`1.5x`/`2x`, played set (2048), resume positions (64, 500 ms end clear), auto-advance, `Ctrl+P`
 //! - #28 Voice note recording (`Ctrl+Shift+M`), min/max bounds, durable outbox enqueue (`ptt: true`, `voice.ogg`), queue-full retention, `voice_sent` FIFO echo matching
-//! - #29 Deepgram Nova-3 REST cached transcription (immutable SQLite + `.raw.txt`/`.txt` sidecars), 1 retry per chat open, `Ctrl+T` toggle, `Copy transcript` / `Copy all transcripts` (raw oldest-first `\r\n\r\n`, legacy-formatted guard), optional ADHD formatting
+//! - #29 Deepgram Nova-3 REST cached transcription (immutable SQLite + `.raw.txt`/`.txt` sidecars), 1 retry per chat open, `Ctrl+T` toggle, `Copy transcript` / `Copy all transcripts` (raw oldest-first `\r\n\r\n`, legacy-formatted guard); transcripts always show the raw Deepgram text, never an LLM rewrite
 
 use crate::sync_bridge::SyncCommand;
 use crate::viewmodel::{
@@ -39,6 +39,9 @@ pub struct M4State {
     pub media_sha256: HashMap<(ChatKey, String), String>,
     pub waveforms: HashMap<(ChatKey, String), Vec<u8>>,
     pub transcripts: HashMap<(ChatKey, String), TranscriptStatus>,
+    /// Container-probed voice note durations (`0` when the file is not Ogg Opus), read at most
+    /// once per voice note so unplayed notes know their length before playback.
+    pub voice_durations: HashMap<(ChatKey, String), u64>,
     pub transcript_expanded: HashSet<(ChatKey, String)>,
     pub transcript_attempted_this_open: HashSet<(ChatKey, String)>,
     pub format_requests: FormatRequests,
@@ -212,6 +215,15 @@ impl PostboxViewModel {
             .unwrap_or(&NONE)
     }
 
+    /// Probed duration of a downloaded voice note, when its Ogg container could be read.
+    pub fn voice_duration_ms(&self, chat: &ChatKey, msg_id: &str) -> Option<u64> {
+        self.m4
+            .voice_durations
+            .get(&(chat.clone(), msg_id.to_owned()))
+            .copied()
+            .filter(|&ms| ms > 0)
+    }
+
     pub fn is_transcript_expanded(&self, chat: &ChatKey, msg_id: &str) -> bool {
         self.m4
             .transcript_expanded
@@ -312,19 +324,14 @@ impl PostboxViewModel {
             .get(&pair)
             .cloned()
             .unwrap_or_else(default_waveform);
+        // Lightweight O(pages) container-only scan (zero Opus frame decoding) on UI thread;
+        // the background audio worker supplies the decoded 64-bar waveform via progress event.
         let cached_dur_ms = self
             .voice_resume_position(chat, msg_id)
             .map(|(_, d)| d)
             .filter(|&d| d > 0)
-            .or_else(|| {
-                // Lightweight O(pages) container-only scan (zero Opus frame decoding) on UI thread;
-                // the background audio worker supplies the decoded 64-bar waveform via progress event.
-                std::fs::read(&path)
-                    .ok()
-                    .and_then(|bytes| parse_ogg_opus(&bytes).ok())
-                    .map(|parsed| parsed.duration_ms)
-            })
-            .unwrap_or(0);
+            .or_else(|| self.voice_duration_ms(chat, msg_id))
+            .unwrap_or_else(|| probe_voice_duration_ms(&path));
 
         self.mark_voice_played_internal(chat, msg_id);
         self.m4.auto_advance_enabled = true;
@@ -974,6 +981,15 @@ impl PostboxViewModel {
                 continue;
             }
             let pair = (chat.key.clone(), msg_id.clone());
+            let local_path = self.m3.media_paths.get(&pair).cloned();
+            if let Some(path) = local_path.as_deref()
+                && is_ogg_voice_file(path, mime_type.as_deref())
+                && !self.m4.voice_durations.contains_key(&pair)
+            {
+                self.m4
+                    .voice_durations
+                    .insert(pair.clone(), probe_voice_duration_ms(path));
+            }
             if matches!(
                 self.m4.transcripts.get(&pair),
                 Some(TranscriptStatus::Ready(_) | TranscriptStatus::Transcribing)
@@ -981,40 +997,25 @@ impl PostboxViewModel {
                 continue;
             }
 
-            let local_path = self.m3.media_paths.get(&pair).cloned();
             let sha256 = self.resolve_media_sha256(&chat.key, &msg_id, local_path.as_deref());
 
-            // Immutable cache check: SQLite `transcripts` + `.raw.txt`/`.txt` sidecars.
-            if let Some((raw_text, formatted_text, language)) =
-                load_cached_transcript(&self.store, sha256.as_deref(), local_path.as_deref())
+            // Immutable cache check: SQLite `transcripts` + `.raw.txt`/`.txt` sidecars. A legacy
+            // formatted-only `.txt` has no raw text to show, so it is transcribed once more.
+            let cached =
+                load_cached_transcript(&self.store, sha256.as_deref(), local_path.as_deref());
+            if let Some((raw_text, formatted_text, language)) = cached
+                && !raw_text.trim().is_empty()
             {
                 let record = TranscriptRecord {
-                    media_sha256: sha256.clone().unwrap_or_default(),
+                    media_sha256: sha256.unwrap_or_default(),
                     language,
-                    raw_text: raw_text.clone(),
-                    formatted_text: formatted_text.clone(),
+                    raw_text,
+                    formatted_text,
                     updated_at: now_epoch_secs_public(),
                 };
                 self.m4
                     .transcripts
-                    .insert(pair.clone(), TranscriptStatus::Ready(record));
-                // Optional ADHD formatting (only if user configured Anthropic/OpenRouter key).
-                if self.m4.llm_format_key_available
-                    && formatted_text.is_none()
-                    && !raw_text.is_empty()
-                    && let Some(sha) = sha256
-                    && self.m4.format_requests.claim(&msg_id, &raw_text)
-                {
-                    to_emit.push(SyncCommand::FormatTranscript {
-                        chat: chat.key.clone(),
-                        msg_id,
-                        sha256: sha,
-                        raw_text,
-                        from_me,
-                        contact_name: contact_name.clone(),
-                        local_path,
-                    });
-                }
+                    .insert(pair, TranscriptStatus::Ready(record));
                 continue;
             }
 
@@ -1131,51 +1132,22 @@ impl PostboxViewModel {
                 let _ = self.store.save_formatted_transcript(&sha256, fmt, now);
             }
         }
-        let pair = (chat.clone(), msg_id.clone());
-        let local_path = self.m3.media_paths.get(&pair).cloned();
-        if let Some(ref path) = local_path
+        let pair = (chat, msg_id);
+        if let Some(path) = self.m3.media_paths.get(&pair)
             && !raw_text.trim().is_empty()
         {
             let _ = write_transcript_sidecars(path, &raw_text);
         }
         let record = TranscriptRecord {
-            media_sha256: sha256.clone(),
+            media_sha256: sha256,
             language,
-            raw_text: raw_text.clone(),
-            formatted_text: formatted_text.clone(),
+            raw_text,
+            formatted_text,
             updated_at: now,
         };
         self.m4
             .transcripts
             .insert(pair, TranscriptStatus::Ready(record));
-
-        if self.m4.llm_format_key_available
-            && formatted_text.is_none()
-            && !sha256.is_empty()
-            && !raw_text.is_empty()
-            && self.m4.format_requests.claim(&msg_id, &raw_text)
-        {
-            let from_me = self
-                .messages
-                .iter()
-                .find(|m| m.chat == chat && m.msg_id == msg_id)
-                .is_some_and(|m| m.from_me);
-            let contact_name = self
-                .chats
-                .iter()
-                .find(|c| c.key == chat)
-                .map(|c| c.title.clone())
-                .unwrap_or_default();
-            self.emit_sync_command(SyncCommand::FormatTranscript {
-                chat,
-                msg_id,
-                sha256,
-                raw_text,
-                from_me,
-                contact_name,
-                local_path,
-            });
-        }
     }
 
     pub(crate) fn handle_transcript_failed(
@@ -1334,6 +1306,24 @@ impl PostboxViewModel {
         self.title_notice = Some(export.notice);
         export.copied_count > 0
     }
+}
+
+/// Only Ogg/Opus files are probed, so other audio is never read just to fail parsing.
+fn is_ogg_voice_file(path: &Path, mime_type: Option<&str>) -> bool {
+    let names_ogg = |s: &str| {
+        let s = s.to_ascii_lowercase();
+        s.contains("ogg") || s.contains("opus")
+    };
+    let ext = path.extension().and_then(|e| e.to_str());
+    mime_type.is_some_and(names_ogg) || ext.is_some_and(names_ogg)
+}
+
+/// Container-only Ogg scan (no Opus decoding); `0` when the file is unreadable or not Ogg Opus.
+fn probe_voice_duration_ms(path: &Path) -> u64 {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| parse_ogg_opus(&bytes).ok())
+        .map_or(0, |parsed| parsed.duration_ms)
 }
 
 fn compute_file_sha256_hex(path: &Path) -> Option<String> {

@@ -46,7 +46,12 @@ pub(crate) fn rgb32_to_rgba(
 }
 
 pub(crate) fn copy_bgrx_row(src: &[u8], dst: &mut [u8]) {
-    for (src, dst) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<4>().0) {
+    for (src, dst) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0)
+    {
         dst.copy_from_slice(&[src[2], src[1], src[0], 255]);
     }
 }

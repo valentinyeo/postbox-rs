@@ -1545,7 +1545,7 @@ mod desktop_tests {
             })
             .unwrap();
             cx.run_until_parked();
-            cx.background_executor()
+            cx.background_executor
                 .advance_clock(Duration::from_millis(VIDEO_PLAYER_TICK_MS));
             cx.run_until_parked();
             cx.update_window(h.handle.into(), |_, window, cx| {

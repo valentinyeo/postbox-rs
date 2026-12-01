@@ -8656,6 +8656,213 @@ mod desktop_tests {
     }
 
     #[gpui_kit::test]
+    fn m4_transcripts_expand_up_to_four_minutes_and_collapse_beyond(cx: &mut TestAppContext) {
+        let data_dir = unique_desktop_test_dir("m4_transcript_collapse");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let pcm: Vec<i16> = (0..24_000)
+            .map(|i| {
+                ((2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 48_000.0).sin() * 12_000.0)
+                    as i16
+            })
+            .collect();
+        let ogg_bytes = postbox_audio::encode_voice_note(&pcm).unwrap().ogg_bytes;
+        let short_path = data_dir.join("short.ogg");
+        std::fs::write(&short_path, &ogg_bytes).unwrap();
+
+        let mut ctx = seeded_launch_ctx();
+        ctx.data_dir = data_dir.clone();
+        let alice_key = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
+        for (id, ts) in [
+            ("v_short", "2026-11-27T11:00:00Z"),
+            ("v_unknown", "2026-11-27T11:01:00Z"),
+            ("v_long", "2026-11-27T11:02:00Z"),
+        ] {
+            ctx.store
+                .upsert_message(&Message {
+                    chat: alice_key.clone(),
+                    msg_id: id.into(),
+                    sender_id: "alice".into(),
+                    sender_name: "Alice".into(),
+                    from_me: false,
+                    ts: ts.into(),
+                    body: String::new(),
+                    reply_to_id: None,
+                    reply_broadcast: false,
+                    media_kind: Some(postbox_core::MediaKind::Voice),
+                    mime_type: Some("audio/ogg".into()),
+                    filename: Some(format!("{id}.ogg")),
+                    file_size: Some(1024),
+                    reactions: vec![],
+                    read_status: ReadStatus::None,
+                    deleted: false,
+                })
+                .unwrap();
+        }
+        let note_text = "word ".repeat(90);
+        let unknown_text = "word ".repeat(900);
+        let deliver = |vm: &mut PostboxViewModel, id: &str, text: &str| {
+            vm.apply_sync_event(SyncEvent::TranscriptReady {
+                chat: alice_key.clone(),
+                msg_id: id.into(),
+                sha256: format!("sha-{id}"),
+                raw_text: text.to_owned(),
+                formatted_text: Some("1. Formatted summary".into()),
+                language: "en".into(),
+            });
+        };
+
+        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            shell.update(cx, |this, cx| {
+                this.vm.apply_sync_event(SyncEvent::MediaDownloaded {
+                    chat: alice_key.clone(),
+                    msg_id: "v_short".into(),
+                    path: short_path.clone(),
+                    mime_type: "audio/ogg".into(),
+                    sha256: "sha-short".into(),
+                });
+                let probed = this.vm.voice_duration_ms(&alice_key, "v_short");
+                assert!(probed.is_some_and(|ms| ms > 0), "probed {probed:?}");
+                this.vm
+                    .m4
+                    .voice_durations
+                    .insert((alice_key.clone(), "v_short".to_owned()), 240_000);
+                deliver(&mut this.vm, "v_short", &note_text);
+                this.sync_after_vm_change(window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        // Element ids use timeline row indexes; selection uses message indexes.
+        let (short_ix, unknown_ix, long_ix, long_msg_ix, short_msg_ix) = cx.update(|cx| {
+            let vm = &shell.read(cx).vm;
+            let row = |id: &str| {
+                vm.timeline_items()
+                    .iter()
+                    .position(|item| {
+                        matches!(item, TimelineItem::MessageRow { message, .. }
+                        if message.msg_id == id)
+                    })
+                    .unwrap()
+            };
+            let msg = |id: &str| vm.messages.iter().position(|m| m.msg_id == id).unwrap();
+            (
+                row("v_short"),
+                row("v_unknown"),
+                row("v_long"),
+                msg("v_long"),
+                msg("v_short"),
+            )
+        });
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // 4:00 note: full raw transcript right away, no toggle clutter.
+            assert!(
+                window
+                    .try_find(format!("msg-transcript-body-{short_ix}"))
+                    .is_some()
+            );
+            assert!(
+                window
+                    .try_find(format!("msg-transcript-toggle-{short_ix}"))
+                    .is_none()
+            );
+            shell.update(cx, |this, cx| {
+                this.vm
+                    .m4
+                    .voice_durations
+                    .insert((alice_key.clone(), "v_long".to_owned()), 241_000);
+                deliver(&mut this.vm, "v_unknown", &unknown_text);
+                deliver(&mut this.vm, "v_long", &note_text);
+                this.sync_after_vm_change(window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // 4:01 note and unknown-duration 4,500-char transcript collapse behind "Show more".
+            assert_eq!(
+                window
+                    .find(format!("msg-transcript-toggle-{long_ix}"))
+                    .label(),
+                Some("Show more")
+            );
+            assert_eq!(
+                window
+                    .find(format!("msg-transcript-toggle-{unknown_ix}"))
+                    .label(),
+                Some("Show more")
+            );
+            window.click(format!("msg-transcript-toggle-{long_ix}"), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                shell
+                    .read(cx)
+                    .vm
+                    .is_transcript_expanded(&alice_key, "v_long")
+            );
+            assert_eq!(
+                window
+                    .find(format!("msg-transcript-toggle-{long_ix}"))
+                    .label(),
+                Some("Show less")
+            );
+            shell.update(cx, |this, cx| {
+                this.vm.select_message_index(long_msg_ix);
+                this.sync_after_vm_change(window, cx);
+            });
+            window.render_frame(cx);
+            window.press("ctrl-t", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // Ctrl+T on the selected long note collapses it again.
+            assert!(
+                !shell
+                    .read(cx)
+                    .vm
+                    .is_transcript_expanded(&alice_key, "v_long")
+            );
+            assert_eq!(
+                window
+                    .find(format!("msg-transcript-toggle-{long_ix}"))
+                    .label(),
+                Some("Show more")
+            );
+            // Copy transcript copies the raw text even when a formatted summary is cached.
+            shell.update(cx, |this, cx| {
+                this.vm.select_message_index(short_msg_ix);
+                assert!(this.vm.copy_selected_transcript());
+                this.sync_after_vm_change(window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let clip = cx
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .unwrap_or_default();
+            assert_eq!(clip, note_text);
+        });
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[gpui_kit::test]
     fn m4_voice_bar_controls_work_from_another_chat(cx: &mut TestAppContext) {
         use postbox_core::voice::VoicePlaybackStatus;
 
@@ -9251,7 +9458,7 @@ mod desktop_tests {
                     formatted_text: None,
                     language: "en".into(),
                 });
-                // 1. Single Copy transcript writes display text (formatted when available).
+                // 1. Single Copy transcript writes the raw text, never a cached formatted one.
                 let vc1_idx = this
                     .vm
                     .messages
@@ -9271,7 +9478,7 @@ mod desktop_tests {
                 .read_from_clipboard()
                 .and_then(|item| item.text())
                 .unwrap_or_default();
-            assert_eq!(clip, "1. Formatted older");
+            assert_eq!(clip, "Older raw note");
         });
 
         cx.update_window(handle.into(), |_, window, cx| {

@@ -8,6 +8,9 @@ pub const TYPE_ROW_NAME_PX: f32 = 14.0;
 pub const TYPE_PREVIEW_PX: f32 = 13.0;
 pub const TYPE_TIME_PX: f32 = 12.0;
 pub const TYPE_LABEL_PX: f32 = 11.0;
+/// Inline voice-note transcripts: smaller than chat message text, still easy to read.
+pub const TYPE_TRANSCRIPT_PX: f32 = 12.0;
+const _: () = assert!(TYPE_TRANSCRIPT_PX < crate::BASE_FONT_PX);
 
 pub const SIDEBAR_WIDTH_PX: f32 = 300.0;
 pub const VIEW_RAIL_WIDTH_PX: f32 = 52.0;

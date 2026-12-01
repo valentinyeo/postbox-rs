@@ -4,9 +4,9 @@
 //! - `Ctrl+Shift+M` inline 16-bar recording pill (`voice-recording-strip`, `PostboxVoiceRecording` key context)
 
 use crate::desktop::{PostboxShell, RADIUS_BUBBLE_PX, RADIUS_CHIP_PX};
-use crate::geometry::TYPE_LABEL_PX;
+use crate::geometry::{LINE_HEIGHT_FACTOR, TYPE_LABEL_PX, TYPE_TRANSCRIPT_PX};
 use crate::theme::ShadcnPalette;
-use crate::{BASE_FONT_PX, FONT_MONO, scaled_px};
+use crate::{FONT_MONO, scaled_px};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::{
@@ -21,7 +21,12 @@ use postbox_core::voice::{
 const PILL_WAVE_BUCKETS: usize = 32;
 /// Clickable seek segments in the persistent top voice playback bar.
 const VOICE_BAR_SCRUB_SEGMENTS: usize = 32;
-const TRANSCRIPT_PREVIEW_MAX_CHARS: usize = 400;
+/// Voice notes up to 4:00 always show their whole transcript.
+pub(crate) const TRANSCRIPT_COLLAPSE_AFTER_DURATION_MS: u64 = 240_000;
+/// Collapse threshold when the duration is unknown (about 4+ minutes of speech).
+pub(crate) const TRANSCRIPT_FALLBACK_COLLAPSE_CHARS: usize = 4_000;
+/// Preview length of a collapsed transcript (only notes longer than 4:00 collapse).
+const TRANSCRIPT_LONG_PREVIEW_CHARS: usize = 400;
 /// Bars the compact inline voice-recording pill shows of the live waveform.
 const VOICE_PILL_BARS: usize = 16;
 
@@ -34,11 +39,19 @@ fn safe_voice_bar_label(raw: &str) -> String {
     }
 }
 
-fn truncate_preview_chars(text: &str, max_chars: usize) -> (String, bool) {
-    let mut chars = text.chars();
-    let preview: String = chars.by_ref().take(max_chars).collect();
-    let truncated = chars.next().is_some();
-    (preview, truncated)
+fn truncate_preview_chars(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
+/// Whether a transcript collapses behind "Show more": only notes longer than 4:00 (or, with an
+/// unknown duration `0`, transcripts over the fallback length) that exceed the preview length.
+pub(crate) fn transcript_needs_collapse(dur_ms: u64, text: &str) -> bool {
+    let chars = text.chars().count();
+    if dur_ms > 0 {
+        dur_ms > TRANSCRIPT_COLLAPSE_AFTER_DURATION_MS && chars > TRANSCRIPT_LONG_PREVIEW_CHARS
+    } else {
+        chars > TRANSCRIPT_FALLBACK_COLLAPSE_CHARS
+    }
 }
 
 impl PostboxShell {
@@ -263,8 +276,8 @@ impl PostboxShell {
         shell: &Entity<Self>,
     ) -> AnyElement {
         let scale = self.vm.font_scale().percent();
-        let body_px = scaled_px(BASE_FONT_PX, scale);
         let label_px = scaled_px(TYPE_LABEL_PX, scale);
+        let transcript_px = scaled_px(TYPE_TRANSCRIPT_PX, scale);
         let active_pb = self
             .vm
             .voice_playback()
@@ -275,12 +288,17 @@ impl PostboxShell {
         let played = self.vm.is_voice_played(&msg.chat, &msg.msg_id);
         let saved_pos = self.vm.voice_resume_position(&msg.chat, &msg.msg_id);
 
+        let probed_dur_ms = self.vm.voice_duration_ms(&msg.chat, &msg.msg_id);
         let (pos_ms, dur_ms) = if let Some(pb) = active_pb {
-            (pb.pos_ms, pb.dur_ms)
-        } else if let Some((pos, dur)) = saved_pos {
+            let dur = Some(pb.dur_ms).filter(|&d| d > 0).or(probed_dur_ms);
+            (pb.pos_ms, dur.unwrap_or(0))
+        } else if let Some((pos, dur)) = saved_pos.filter(|&(_, d)| d > 0) {
             (pos, dur)
         } else {
-            (0, 0)
+            (
+                saved_pos.map_or(0, |(pos, _)| pos),
+                probed_dur_ms.unwrap_or(0),
+            )
         };
         let progress = if dur_ms > 0 {
             (pos_ms as f32 / dur_ms as f32).clamp(0.0, 1.0)
@@ -506,65 +524,62 @@ impl PostboxShell {
             TranscriptStatus::Ready(rec) => {
                 let full_text = rec.display_text();
                 if !full_text.trim().is_empty() {
+                    let collapsible = transcript_needs_collapse(dur_ms, full_text);
                     let expanded = self.vm.is_transcript_expanded(&msg.chat, &msg.msg_id);
-                    let (shown_text, was_truncated) = if expanded {
-                        (full_text.to_owned(), false)
+                    let shown_text = if collapsible && !expanded {
+                        truncate_preview_chars(full_text, TRANSCRIPT_LONG_PREVIEW_CHARS)
                     } else {
-                        truncate_preview_chars(full_text, TRANSCRIPT_PREVIEW_MAX_CHARS)
+                        full_text.to_owned()
                     };
-                    let toggle_label = if expanded {
-                        "Show less"
-                    } else if was_truncated {
-                        "Show more"
-                    } else {
-                        "Hide/Expand (Ctrl+T)"
-                    };
-                    let shell_t = shell.clone();
-                    let chat_t = msg.chat.clone();
-                    let msg_t = msg.msg_id.clone();
-
-                    container = container.child(
-                        div()
-                            .pt_1()
-                            .border_t_1()
-                            .border_color(rgb(p.border))
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "{id_prefix}-transcript-body-{ix}"
-                                    )))
-                                    .test_support()
-                                    .w_full()
-                                    .min_w_0()
-                                    .text_size(px(body_px))
-                                    .text_color(rgb(p.foreground))
-                                    .child(shown_text),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "{id_prefix}-transcript-toggle-{ix}"
-                                    )))
-                                    .test_support()
-                                    .text_size(px(label_px))
-                                    .text_color(rgb(p.primary))
-                                    .cursor_pointer()
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(move |_, window, cx| {
-                                        cx.stop_propagation();
-                                        shell_t.update(cx, |this, cx| {
-                                            this.vm.toggle_transcript_for_message(&chat_t, &msg_t);
-                                            this.sync_after_vm_change(window, cx);
-                                        });
-                                    })
-                                    .child(toggle_label),
-                            ),
-                    );
+                    let mut transcript = div()
+                        .pt_1()
+                        .border_t_1()
+                        .border_color(rgb(p.border))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "{id_prefix}-transcript-body-{ix}"
+                                )))
+                                .test_support()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(px(transcript_px))
+                                .line_height(px(transcript_px * LINE_HEIGHT_FACTOR))
+                                .text_color(rgb(p.foreground))
+                                .child(shown_text),
+                        );
+                    if collapsible {
+                        let toggle_label = if expanded { "Show less" } else { "Show more" };
+                        let shell_t = shell.clone();
+                        let chat_t = msg.chat.clone();
+                        let msg_t = msg.msg_id.clone();
+                        transcript = transcript.child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "{id_prefix}-transcript-toggle-{ix}"
+                                )))
+                                .test_support()
+                                .aria_label(toggle_label)
+                                .text_size(px(label_px))
+                                .text_color(rgb(p.primary))
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    shell_t.update(cx, |this, cx| {
+                                        this.vm.toggle_transcript_for_message(&chat_t, &msg_t);
+                                        this.sync_after_vm_change(window, cx);
+                                    });
+                                })
+                                .child(toggle_label),
+                        );
+                    }
+                    container = container.child(transcript);
                 }
             }
         }
@@ -673,5 +688,32 @@ impl PostboxShell {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transcripts_collapse_only_beyond_four_minutes() {
+        let text = "a".repeat(2_500);
+        assert!(!transcript_needs_collapse(239_000, &text));
+        assert!(!transcript_needs_collapse(240_000, &text));
+        assert!(transcript_needs_collapse(241_000, &text));
+        assert!(!transcript_needs_collapse(600_000, &"a".repeat(400)));
+    }
+
+    #[test]
+    fn unknown_duration_collapses_only_very_long_transcripts() {
+        assert!(!transcript_needs_collapse(0, &"a".repeat(3_500)));
+        assert!(!transcript_needs_collapse(0, &"a".repeat(4_000)));
+        assert!(transcript_needs_collapse(0, &"a".repeat(4_500)));
+    }
+
+    #[test]
+    fn preview_truncates_on_char_boundaries() {
+        assert_eq!(truncate_preview_chars("äöü", 2), "äö");
+        assert_eq!(truncate_preview_chars("ab", 5), "ab");
     }
 }

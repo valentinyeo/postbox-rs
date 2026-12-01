@@ -8,6 +8,7 @@ use crate::geometry::{TYPE_LABEL_PX, TYPE_TIME_PX};
 use crate::theme::ShadcnPalette;
 use crate::timeline::{TextSegment, is_safe_link_target, split_text_and_links};
 use gpui_kit::assets::IconName;
+use gpui_kit::base::ObservedElement;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -2589,7 +2590,10 @@ impl LightboxControl {
 
 /// Clickable lightbox button. It hides the photo and backdrop under it from the mouse, so a
 /// click never starts a pan or closes the viewer.
-fn lightbox_control(control: LightboxControl, cx: &mut Context<PostboxShell>) -> Stateful<Div> {
+fn lightbox_control(
+    control: LightboxControl,
+    cx: &mut Context<PostboxShell>,
+) -> ObservedElement<Stateful<Div>> {
     div()
         .id(control.id())
         .test_support()

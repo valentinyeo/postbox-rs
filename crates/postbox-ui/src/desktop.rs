@@ -5690,7 +5690,7 @@ mod desktop_tests {
                     assert!(state.is_following_tail());
                     let index = this.vm.timeline_items().len() - 1;
                     let bubble = window.find(format!("msg-bubble-{index}")).bounds();
-                    let composer = window.find("composer-dock").bounds();
+                    let composer = window.find("composer-container").bounds();
                     assert!(bubble.bottom() <= composer.top());
                     assert!(bubble.top() >= px(HEADER_HEIGHT_PX));
                 }

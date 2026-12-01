@@ -19,8 +19,10 @@ use crate::video::{
     THUMBNAIL_SEEK_MS, VideoAudioChunk, VideoBackend, VideoFrame, VideoMetadata,
     VideoPlaybackSession, downscale_rgba, fit_thumbnail_box,
 };
+use crate::video_pixels::{Aperture, copy_bgrx_row, crop_and_rotate, display_size, rgb32_to_rgba};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
@@ -28,15 +30,17 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
 };
 use windows::Win32::Media::MediaFoundation::{
-    IMFAttributes, IMFDXGIDeviceManager, IMFMediaType, IMFSample, IMFSourceReader,
+    IMF2DBuffer, IMFAttributes, IMFDXGIDeviceManager, IMFMediaType, IMFSample, IMFSourceReader,
     MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_DEFAULT_STRIDE,
-    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_PD_DURATION,
+    MF_MT_FRAME_SIZE, MF_MT_GEOMETRIC_APERTURE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE,
+    MF_MT_SUBTYPE, MF_MT_VIDEO_ROTATION, MF_PD_DURATION,
     MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_ALL_STREAMS,
     MF_SOURCE_READER_D3D_MANAGER, MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
     MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
     MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
-    MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION, MFAudioFormat_Float, MFAudioFormat_PCM,
-    MFMediaType_Audio, MFMediaType_Video, MFSTARTUP_FULL, MFVideoFormat_RGB32,
+    MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION,
+    MFAudioFormat_Float, MFAudioFormat_PCM,
+    MFMediaType_Audio, MFMediaType_Video, MFSTARTUP_FULL, MFVideoArea, MFVideoFormat_RGB32,
 };
 use windows::Win32::System::Com::StructuredStorage::{
     PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
@@ -355,6 +359,35 @@ fn default_stride(media_type: &IMFMediaType) -> Option<i32> {
     Some(raw as i32)
 }
 
+fn video_aperture(media_type: &IMFMediaType, width: u32, height: u32) -> Option<Aperture> {
+    for key in [MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_GEOMETRIC_APERTURE] {
+        let mut blob = [0u8; std::mem::size_of::<MFVideoArea>()];
+        let mut size = 0;
+        if unsafe { media_type.GetBlob(&key, &mut blob, Some(&mut size)) }.is_err()
+            || size as usize != blob.len()
+        {
+            continue;
+        }
+        let area = unsafe { std::ptr::read_unaligned(blob.as_ptr().cast::<MFVideoArea>()) };
+        // Fractional offsets cannot be represented by an integer pixel crop.
+        if area.OffsetX.fract != 0 || area.OffsetY.fract != 0 {
+            continue;
+        }
+        let aperture = (|| {
+            Some(Aperture {
+                x: u32::try_from(area.OffsetX.value).ok()?,
+                y: u32::try_from(area.OffsetY.value).ok()?,
+                width: u32::try_from(area.Area.cx).ok()?,
+                height: u32::try_from(area.Area.cy).ok()?,
+            })
+        })();
+        if let Some(aperture) = aperture.filter(|a| a.fits(width, height)) {
+            return Some(aperture);
+        }
+    }
+    None
+}
+
 fn stream_duration_ms(reader: &IMFSourceReader) -> u64 {
     unsafe {
         match reader.GetPresentationAttribute(MEDIA_SOURCE, &MF_PD_DURATION) {
@@ -400,38 +433,39 @@ fn seek_reader(reader: &IMFSourceReader, pts_ms: u64) {
 // Frame conversion
 // ---------------------------------------------------------------------------
 
-/// Copies an RGB32 (BGRX byte order) buffer into packed RGBA8888, honouring a negative
-/// (bottom-up) stride.
-fn rgb32_to_rgba(buffer: &[u8], stride: i32, width: u32, height: u32) -> Option<Vec<u8>> {
-    let rows = usize::try_from(height).ok()?;
-    let row_bytes = usize::try_from(width).ok()?.checked_mul(4)?;
-    if rows == 0 || row_bytes == 0 {
-        return None;
-    }
-    let abs_stride = stride.unsigned_abs() as usize;
-    if abs_stride < row_bytes {
-        return None;
-    }
-    let needed = abs_stride.checked_mul(rows - 1)?.checked_add(row_bytes)?;
-    if buffer.len() < needed {
-        return None;
-    }
-    let bottom_up = stride < 0;
-    let mut out = vec![0u8; row_bytes * rows];
-    for row in 0..rows {
-        let src_row = if bottom_up { rows - 1 - row } else { row };
-        let src_start = src_row * abs_stride;
-        let dst_start = row * row_bytes;
-        for x in 0..usize::try_from(width).ok()? {
-            let s = src_start + x * 4;
-            let d = dst_start + x * 4;
-            out[d] = buffer[s + 2];
-            out[d + 1] = buffer[s + 1];
-            out[d + 2] = buffer[s];
-            out[d + 3] = 255;
+fn sample_rgba(sample: &IMFSample, stride: i32, width: u32, height: u32) -> Option<Vec<u8>> {
+    unsafe {
+        if sample.GetBufferCount().ok() == Some(1)
+            && let Ok(buffer) = sample.GetBufferByIndex(0)
+            && let Ok(surface) = buffer.cast::<IMF2DBuffer>()
+        {
+            let mut scanline0 = std::ptr::null_mut();
+            let mut pitch = 0i32;
+            if surface.Lock2D(&mut scanline0, &mut pitch).is_ok() {
+                let rgba = (|| {
+                    let row_bytes = (width as usize).checked_mul(4)?;
+                    let len = row_bytes.checked_mul(height as usize)?;
+                    if scanline0.is_null()
+                        || row_bytes == 0
+                        || height == 0
+                        || (pitch.unsigned_abs() as usize) < row_bytes
+                    {
+                        return None;
+                    }
+                    let mut rgba = vec![0; len];
+                    for (row, dst) in rgba.chunks_exact_mut(row_bytes).enumerate() {
+                        // Lock2D points to the top row even when pitch is negative.
+                        let src = scanline0.offset((row as isize) * (pitch as isize));
+                        copy_bgrx_row(std::slice::from_raw_parts(src, row_bytes), dst);
+                    }
+                    Some(rgba)
+                })();
+                let _ = surface.Unlock2D();
+                return rgba;
+            }
         }
     }
-    Some(out)
+    rgb32_to_rgba(&sample_bytes(sample)?, stride, width, height)
 }
 
 fn sample_bytes(sample: &IMFSample) -> Option<Vec<u8>> {
@@ -452,38 +486,6 @@ fn sample_bytes(sample: &IMFSample) -> Option<Vec<u8>> {
     }
 }
 
-fn read_sample(
-    reader: &IMFSourceReader,
-    stream: u32,
-) -> Result<Option<(IMFSample, u64)>, PlatformError> {
-    unsafe {
-        let mut actual_stream = 0u32;
-        let mut flags = 0u32;
-        let mut timestamp = 0i64;
-        let mut sample: Option<IMFSample> = None;
-        reader
-            .ReadSample(
-                stream,
-                0,
-                Some(&mut actual_stream),
-                Some(&mut flags),
-                Some(&mut timestamp),
-                Some(&mut sample),
-            )
-            .map_err(|e| PlatformError::VideoError(format!("ReadSample: {e}")))?;
-        if flags & END_OF_STREAM != 0 {
-            return Ok(None);
-        }
-        let Some(sample) = sample else {
-            return Ok(None);
-        };
-        Ok(Some((
-            sample,
-            ticks_to_ms(u64::try_from(timestamp).unwrap_or(0)),
-        )))
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Playback session
 // ---------------------------------------------------------------------------
@@ -495,6 +497,8 @@ pub struct MfVideoSession {
     width: u32,
     height: u32,
     stride: i32,
+    aperture: Option<Aperture>,
+    rotation: u32,
     audio_sample_rate: u32,
     audio_channels: u16,
     audio_float: bool,
@@ -526,21 +530,6 @@ impl MfVideoSession {
                 .SetCurrentMediaType(FIRST_VIDEO, None, &video_type)
                 .map_err(|e| PlatformError::VideoError(format!("set_video_type: {e}")))?;
         }
-
-        let current_video = unsafe { reader.GetCurrentMediaType(FIRST_VIDEO).ok() };
-        let (width, height) = current_video
-            .as_ref()
-            .and_then(frame_size)
-            .or_else(|| {
-                unsafe { reader.GetNativeMediaType(FIRST_VIDEO, 0).ok() }
-                    .as_ref()
-                    .and_then(frame_size)
-            })
-            .ok_or_else(|| PlatformError::VideoError("frame_size_missing".into()))?;
-        let stride = current_video
-            .as_ref()
-            .and_then(default_stride)
-            .unwrap_or_else(|| i32::try_from(width.saturating_mul(4)).unwrap_or(i32::MAX));
 
         // Audio: float32 PCM when the decoder offers it, 16-bit PCM otherwise.
         let mut audio_sample_rate = 0u32;
@@ -590,19 +579,21 @@ impl MfVideoSession {
         }
 
         let metadata = VideoMetadata {
-            width,
-            height,
+            width: 0,
+            height: 0,
             duration_ms: stream_duration_ms(&reader),
             has_audio: audio_sample_rate > 0 && audio_channels > 0,
             hardware_accelerated: init.hardware,
         };
 
-        Ok(Self {
-            reader: Some(reader),
+        let mut session = Self {
+            reader: Some(reader.clone()),
             metadata,
-            width,
-            height,
-            stride,
+            width: 0,
+            height: 0,
+            stride: 0,
+            aperture: None,
+            rotation: 0,
             audio_sample_rate,
             audio_channels,
             audio_float,
@@ -610,14 +601,95 @@ impl MfVideoSession {
             target_pts_ms: 0,
             closed: false,
             _device: if init.hardware { d3d_device() } else { None },
-        })
+        };
+        session.refresh_video_format(&reader)?;
+        Ok(session)
+    }
+
+    fn refresh_video_format(&mut self, reader: &IMFSourceReader) -> Result<(), PlatformError> {
+        let media_type = unsafe { reader.GetCurrentMediaType(FIRST_VIDEO) }
+            .map_err(|e| PlatformError::VideoError(format!("current_video_type: {e}")))?;
+        let (width, height) = frame_size(&media_type)
+            .ok_or_else(|| PlatformError::VideoError("frame_size_missing".into()))?;
+        self.width = width;
+        self.height = height;
+        self.stride = default_stride(&media_type)
+            .unwrap_or_else(|| i32::try_from(width.saturating_mul(4)).unwrap_or(i32::MAX));
+        self.aperture = video_aperture(&media_type, width, height);
+        // Only the current output type describes rotation still owed by us.
+        self.rotation = unsafe { media_type.GetUINT32(&MF_MT_VIDEO_ROTATION) }.unwrap_or(0);
+        (self.metadata.width, self.metadata.height) =
+            display_size(width, height, self.aperture, self.rotation);
+        Ok(())
+    }
+
+    fn refresh_audio_format(&mut self, reader: &IMFSourceReader) -> Result<(), PlatformError> {
+        let media_type = unsafe { reader.GetCurrentMediaType(FIRST_AUDIO) }
+            .map_err(|e| PlatformError::VideoError(format!("current_audio_type: {e}")))?;
+        unsafe {
+            self.audio_sample_rate = media_type
+                .GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)
+                .map_err(|e| PlatformError::VideoError(format!("audio_sample_rate: {e}")))?;
+            self.audio_channels = media_type
+                .GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)
+                .map_err(|e| PlatformError::VideoError(format!("audio_channels: {e}")))?
+                .min(u32::from(u16::MAX)) as u16;
+            let subtype = media_type
+                .GetGUID(&MF_MT_SUBTYPE)
+                .map_err(|e| PlatformError::VideoError(format!("audio_subtype: {e}")))?;
+            self.audio_float = subtype == MFAudioFormat_Float;
+        }
+        self.metadata.has_audio = self.audio_sample_rate > 0 && self.audio_channels > 0;
+        Ok(())
+    }
+
+    fn read_sample(
+        &mut self,
+        reader: &IMFSourceReader,
+        stream: u32,
+    ) -> Result<Option<(IMFSample, u64)>, PlatformError> {
+        for _ in 0..64 {
+            let mut flags = 0u32;
+            let mut timestamp = 0i64;
+            let mut sample = None;
+            unsafe {
+                reader
+                    .ReadSample(
+                        stream,
+                        0,
+                        None,
+                        Some(&mut flags),
+                        Some(&mut timestamp),
+                        Some(&mut sample),
+                    )
+                    .map_err(|e| PlatformError::VideoError(format!("ReadSample: {e}")))?;
+            }
+            if flags & END_OF_STREAM != 0 {
+                return Ok(None);
+            }
+            if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+                if stream == FIRST_VIDEO {
+                    self.refresh_video_format(reader)?;
+                } else {
+                    self.refresh_audio_format(reader)?;
+                }
+            }
+            if let Some(sample) = sample {
+                return Ok(Some((
+                    sample,
+                    ticks_to_ms(u64::try_from(timestamp).unwrap_or(0)),
+                )));
+            }
+        }
+        Err(PlatformError::VideoError("too_many_empty_samples".into()))
     }
 
     fn decode_frame(&mut self, sample: &IMFSample, pts_ms: u64) -> Option<VideoFrame> {
-        let bytes = sample_bytes(sample)?;
-        let rgba = rgb32_to_rgba(&bytes, self.stride, self.width, self.height)?;
+        let rgba = sample_rgba(sample, self.stride, self.width, self.height)?;
+        let frame = VideoFrame::new(self.width, self.height, pts_ms, rgba)?;
+        let frame = crop_and_rotate(frame, self.aperture, self.rotation)?;
         self.position_ms = pts_ms;
-        VideoFrame::new(self.width, self.height, pts_ms, rgba)
+        Some(frame)
     }
 }
 
@@ -634,7 +706,7 @@ impl VideoPlaybackSession for MfVideoSession {
             return Ok(None);
         };
         loop {
-            let Some((sample, pts_ms)) = read_sample(&reader, FIRST_VIDEO)? else {
+            let Some((sample, pts_ms)) = self.read_sample(&reader, FIRST_VIDEO)? else {
                 return Ok(None);
             };
             if pts_ms.saturating_add(1) < self.target_pts_ms {
@@ -653,9 +725,8 @@ impl VideoPlaybackSession for MfVideoSession {
         let Some(reader) = self.reader.clone() else {
             return Ok(None);
         };
-        let channels = self.audio_channels.max(1);
         loop {
-            let Some((sample, pts_ms)) = read_sample(&reader, FIRST_AUDIO)? else {
+            let Some((sample, pts_ms)) = self.read_sample(&reader, FIRST_AUDIO)? else {
                 return Ok(None);
             };
             if pts_ms.saturating_add(1) < self.target_pts_ms {
@@ -685,7 +756,7 @@ impl VideoPlaybackSession for MfVideoSession {
             return Ok(Some(VideoAudioChunk {
                 pts_ms,
                 sample_rate: self.audio_sample_rate,
-                channels,
+                channels: self.audio_channels.max(1),
                 pcm_f32,
             }));
         }
@@ -760,8 +831,20 @@ pub(crate) fn alias_path_for_mf(path: &Path) -> PathBuf {
     if alias.is_file() {
         return alias;
     }
-    match std::fs::copy(path, &alias) {
-        Ok(_) => alias,
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let mut temp_name = alias.as_os_str().to_os_string();
+    temp_name.push(format!(
+        ".{}.{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let temp = PathBuf::from(temp_name);
+    let copied = std::fs::copy(path, &temp);
+    let result = copied.and_then(|_| std::fs::rename(&temp, &alias));
+    let _ = std::fs::remove_file(&temp);
+    match result {
+        Ok(()) => alias,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && alias.is_file() => alias,
         Err(_) => path.to_path_buf(),
     }
 }
@@ -866,6 +949,41 @@ mod tests {
                     .GetUnknown::<windows::core::IUnknown>(&MF_SOURCE_READER_D3D_MANAGER)
                     .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn two_dimensional_buffers_use_the_surface_pitch_and_top_row_pointer() {
+        use windows::Win32::Media::MediaFoundation::{MFCreate2DMediaBuffer, MFCreateSample};
+
+        assert!(ensure_started());
+        for bottom_up in [false, true] {
+            unsafe {
+                // D3DFMT_X8R8G8B8. The odd width forces padding in the 2D allocation.
+                let buffer = MFCreate2DMediaBuffer(478, 3, 22, bottom_up).unwrap();
+                let surface = buffer.cast::<IMF2DBuffer>().unwrap();
+                let mut top = std::ptr::null_mut();
+                let mut pitch = 0;
+                surface.Lock2D(&mut top, &mut pitch).unwrap();
+                assert!(pitch.unsigned_abs() >= 478 * 4);
+                assert_eq!(pitch < 0, bottom_up);
+                let mut expected = Vec::new();
+                for row in 0..3isize {
+                    let pixels =
+                        std::slice::from_raw_parts_mut(top.offset(row * pitch as isize), 478 * 4);
+                    for (x, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+                        pixel.copy_from_slice(&[x as u8, row as u8, 17, 0]);
+                        expected.extend_from_slice(&[17, row as u8, x as u8, 255]);
+                    }
+                }
+                surface.Unlock2D().unwrap();
+                let sample = MFCreateSample().unwrap();
+                sample.AddBuffer(&buffer).unwrap();
+                // A deliberately wrong default stride must not affect a 2D surface.
+                assert_eq!(sample_rgba(&sample, 478 * 4, 478, 3), Some(expected));
+                surface.Lock2D(&mut top, &mut pitch).unwrap();
+                surface.Unlock2D().unwrap();
+            }
         }
     }
 

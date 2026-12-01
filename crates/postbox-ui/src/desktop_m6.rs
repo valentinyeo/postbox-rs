@@ -158,7 +158,7 @@ impl PostboxShell {
             resident_key: None,
             msg_id: request.msg_id.clone(),
         });
-        self.pump_video_player(now, window, cx);
+        self.pump_video_player(now, false, window, cx);
         self.sync_video_player_timer(window, cx);
         self.sync_after_vm_change(window, cx);
         true
@@ -286,7 +286,7 @@ impl PostboxShell {
             }
             self.video_runtime = Some(runtime);
         }
-        self.pump_video_player(now, window, cx);
+        self.pump_video_player(now, true, window, cx);
         cx.notify();
     }
 
@@ -316,6 +316,7 @@ impl PostboxShell {
     pub(crate) fn pump_video_player(
         &mut self,
         now_ms: u64,
+        force_frame: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -332,7 +333,7 @@ impl PostboxShell {
 
         // Audio: keep the WASAPI stream fed up to ~200 ms ahead of the presentation clock.
         // Bounded per tick so one slow tick can never drain the whole track.
-        if player.clock_follows_audio() {
+        if player.playing && !player.occluded && player.clock_follows_audio() {
             let position = player.presentation_ms();
             let mut fed = 0;
             while fed < MAX_AUDIO_CHUNKS_PER_TICK
@@ -358,7 +359,7 @@ impl PostboxShell {
         }
 
         // Video: decode forward to the frame that belongs at (or just before) the position.
-        if self.vm.video_player_wants_frame() {
+        if force_frame || self.vm.video_player_wants_frame() {
             let position = self
                 .vm
                 .video_player()
@@ -428,9 +429,8 @@ impl PostboxShell {
                             shell.video_timer_task = None;
                             return false;
                         }
-                        let now =
-                            u64::try_from(crate::viewmodel::now_epoch_millis_public()).unwrap_or(0);
-                        shell.pump_video_player(now, window, cx);
+                        let now = shell.now_ms();
+                        shell.pump_video_player(now, false, window, cx);
                         cx.notify();
                         true
                     })
@@ -1522,6 +1522,135 @@ mod desktop_tests {
     }
 
     #[gpui_kit::test]
+    fn silent_and_muted_timer_ticks_do_not_jump_to_eof(cx: &mut TestAppContext) {
+        for has_audio in [false, true] {
+            let h = open_harness_with(
+                cx,
+                MockVideoConfig {
+                    width: 32,
+                    height: 24,
+                    duration_ms: 60_000,
+                    has_audio,
+                    ..MockVideoConfig::default()
+                },
+            );
+            cx.update_window(h.handle.into(), |_, window, cx| {
+                h.shell.update(cx, |this, cx| {
+                    assert!(this.open_video_player_for("vid1", window, cx));
+                    if has_audio {
+                        this.toggle_video_mute_ui(cx);
+                    }
+                    this.started_at -= Duration::from_millis(VIDEO_PLAYER_TICK_MS);
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.background_executor()
+                .advance_clock(Duration::from_millis(VIDEO_PLAYER_TICK_MS));
+            cx.run_until_parked();
+            cx.update_window(h.handle.into(), |_, window, cx| {
+                h.shell.update(cx, |this, cx| {
+                    let player = this.vm.video_player().unwrap();
+                    assert!(player.playing);
+                    assert!(!player.is_at_end());
+                    assert!(player.position_ms >= VIDEO_PLAYER_TICK_MS);
+                    assert!(player.position_ms < 5_000);
+                    assert!(player.frames_presented >= 2);
+                    this.close_video_player_ui(window, cx);
+                });
+            })
+            .unwrap();
+            std::fs::remove_dir_all(&h.data_dir).unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn paused_scrub_presents_the_target_frame_without_buffering(cx: &mut TestAppContext) {
+        let h = open_harness(cx);
+        cx.update_window(h.handle.into(), |_, window, cx| {
+            h.shell.update(cx, |this, cx| {
+                assert!(this.open_video_player_for("vid1", window, cx));
+                this.toggle_video_play_pause_ui(window, cx);
+                let before = this.vm.video_player().unwrap().frames_presented;
+                let now = this.now_ms();
+                this.seek_video_fraction_ui(0.5, now, window, cx);
+                let player = this.vm.video_player().unwrap();
+                assert!(!player.playing);
+                assert_eq!(player.position_ms, 30_000);
+                assert_eq!(player.frame_pts_ms, 30_000);
+                assert!(player.frames_presented > before);
+                let key = this.video_runtime.as_ref().unwrap().resident_key.as_ref().unwrap();
+                assert_eq!(key, &video_player_tex_key("vid1", 30_000));
+                assert!(this.gpu_textures.peek(key).is_some());
+                assert!(this.video_timer_task.is_none());
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("video-player-frame-placeholder").is_none());
+        })
+        .unwrap();
+        std::fs::remove_dir_all(&h.data_dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn closing_and_dismissing_video_restore_message_focus(cx: &mut TestAppContext) {
+        let h = open_harness(cx);
+        cx.update_window(h.handle.into(), |_, window, cx| {
+            h.shell.update(cx, |this, cx| {
+                for dismiss in [false, true] {
+                    assert!(this.open_video_player_for("vid1", window, cx));
+                    assert_eq!(this.vm.focus(), crate::viewmodel::FocusTarget::VideoPlayer);
+                    if dismiss {
+                        this.vm.dismiss_all_modals();
+                        this.sync_after_vm_change(window, cx);
+                    } else {
+                        this.close_video_player_ui(window, cx);
+                    }
+                    assert!(!this.vm.video_player_is_open());
+                    assert_eq!(this.vm.focus(), crate::viewmodel::FocusTarget::MessageList);
+                    assert!(this.video_runtime.is_none());
+                    assert!(this.video_timer_task.is_none());
+                }
+            });
+        })
+        .unwrap();
+        std::fs::remove_dir_all(&h.data_dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn refocus_reloads_video_thumbnail_after_idle_trim(cx: &mut TestAppContext) {
+        let h = open_harness(cx);
+        let key = cx.update_window(h.handle.into(), |_, window, cx| {
+            h.shell.update(cx, |this, cx| {
+                let Some(crate::m6::VideoThumbState::Ready(thumb)) =
+                    this.vm.video_thumb_state(&h.chat, "vid1")
+                else {
+                    panic!("cached thumbnail must be ready");
+                };
+                let key = video_thumb_tex_key(&h.chat.id, "vid1", &thumb.path);
+                let decoded = postbox_media::decode::decode_file_sync(
+                    &thumb.path,
+                    PREVIEW_MAX_W,
+                    PREVIEW_MAX_H,
+                    false,
+                )
+                .unwrap();
+                this.gpu_textures.ensure_decoded_inserted(&key, &decoded, window, cx);
+                assert!(this.gpu_textures.peek(&key).is_some());
+                key
+            })
+        }).unwrap();
+        let mut visual = gpui_kit::VisualTestContext::from_window(h.handle.into(), cx);
+        visual.deactivate_window();
+        cx.run_until_parked();
+        cx.update(|cx| assert!(h.shell.read(cx).gpu_textures.peek(&key).is_none()));
+        cx.update_window(h.handle.into(), |_, window, _| window.activate_window()).unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| assert!(h.shell.read(cx).gpu_textures.peek(&key).is_some()));
+        assert_eq!(h.mock.extract_count(), 1);
+        std::fs::remove_dir_all(&h.data_dir).unwrap();
+    }
+
+    #[gpui_kit::test]
     fn audio_clock_drives_presentation_and_occlusion_pauses_playback(cx: &mut TestAppContext) {
         let h = open_harness(cx);
         cx.update_window(h.handle.into(), |_, window, cx| {
@@ -1536,7 +1665,7 @@ mod desktop_tests {
         for step in 1..=4u64 {
             cx.update_window(h.handle.into(), |_, window, cx| {
                 h.shell
-                    .update(cx, |this, cx| this.pump_video_player(step * 20, window, cx));
+                    .update(cx, |this, cx| this.pump_video_player(step * 20, false, window, cx));
             })
             .unwrap();
             cx.run_until_parked();

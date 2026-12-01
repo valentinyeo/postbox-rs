@@ -9,6 +9,8 @@ pub mod shell;
 pub mod update_source;
 pub mod updater;
 pub mod video;
+#[cfg(any(windows, test))]
+mod video_pixels;
 pub mod voice_auth;
 pub mod window_state;
 pub mod zip;

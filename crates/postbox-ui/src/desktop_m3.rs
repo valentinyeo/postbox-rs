@@ -754,6 +754,10 @@ impl PostboxShell {
     /// Renders a plain or WhatsApp body as wrapping runs, with every link its own blue,
     /// clickable span. Reading `split_text_and_links` here is what makes `Ctrl+O` and the
     /// bubble agree on which text is a link.
+    ///
+    /// A body with links is laid out one row per line, and every run in a row may shrink to
+    /// the row width, so a long paragraph wraps inside the bubble instead of running past its
+    /// right edge.
     fn render_plain_body_runs(
         &self,
         msg: &Message,
@@ -774,33 +778,76 @@ impl PostboxShell {
             .any(|segment| matches!(segment, TextSegment::Link { .. }))
         {
             return div()
+                .w_full()
+                .min_w_0()
                 .text_size(px(body_px))
                 .text_color(rgb(bubble_fg))
                 .child(body_text.to_owned())
                 .into_any_element();
         }
-        let mut parts: Vec<AnyElement> = Vec::new();
+        // Link ids keep the segment index of the whole body, so `Ctrl+O` and tests address the
+        // same link whatever line it lands on.
+        let mut lines: Vec<Vec<AnyElement>> = vec![Vec::new()];
         for (segment_ix, segment) in segments.into_iter().enumerate() {
             match segment {
-                TextSegment::Text(text) => parts.push(div().child(text).into_any_element()),
-                TextSegment::Link { display, target } => parts.push(self.render_link_span(
-                    SharedString::from(format!("{id_prefix}-link-{}-{segment_ix}", msg.msg_id)),
-                    &display,
-                    &target,
-                    link_color,
-                )),
+                TextSegment::Text(text) => {
+                    for (piece_ix, piece) in text.split('\n').enumerate() {
+                        if piece_ix > 0 {
+                            lines.push(Vec::new());
+                        }
+                        if piece.is_empty() {
+                            continue;
+                        }
+                        let id = format!("{id_prefix}-text-{}-{segment_ix}-{piece_ix}", msg.msg_id);
+                        if let Some(line) = lines.last_mut() {
+                            line.push(
+                                div()
+                                    .id(SharedString::from(id))
+                                    .test_support()
+                                    .min_w_0()
+                                    .max_w_full()
+                                    .child(piece.to_owned())
+                                    .into_any_element(),
+                            );
+                        }
+                    }
+                }
+                TextSegment::Link { display, target } => {
+                    let link = self.render_link_span(
+                        SharedString::from(format!("{id_prefix}-link-{}-{segment_ix}", msg.msg_id)),
+                        &display,
+                        &target,
+                        link_color,
+                    );
+                    if let Some(line) = lines.last_mut() {
+                        line.push(link);
+                    }
+                }
             }
         }
+        let rows = lines.into_iter().map(|parts| {
+            // A blank line keeps its height, so paragraph gaps match the plain-text body.
+            if parts.is_empty() {
+                return div().w_full().child("\u{00A0}").into_any_element();
+            }
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_baseline()
+                .w_full()
+                .min_w_0()
+                .children(parts)
+                .into_any_element()
+        });
         div()
             .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
+            .flex_col()
             .w_full()
-            .min_w(px(0.0))
+            .min_w_0()
             .text_size(px(body_px))
             .text_color(rgb(bubble_fg))
-            .children(parts)
+            .children(rows)
             .into_any_element()
     }
 
@@ -825,6 +872,7 @@ impl PostboxShell {
             .test_support()
             .aria_label(url.clone())
             .min_w_0()
+            .max_w_full()
             .text_color(rgb(link_color))
             .underline()
             .cursor_pointer()
@@ -955,19 +1003,30 @@ impl PostboxShell {
                 postbox_media::mrkdwn::MrkdwnSpan::Bold(text) => {
                     parts.push(
                         div()
+                            .min_w_0()
+                            .max_w_full()
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .child(text.clone())
                             .into_any_element(),
                     );
                 }
                 postbox_media::mrkdwn::MrkdwnSpan::Italic(text) => {
-                    parts.push(div().italic().child(text.clone()).into_any_element());
+                    parts.push(
+                        div()
+                            .min_w_0()
+                            .max_w_full()
+                            .italic()
+                            .child(text.clone())
+                            .into_any_element(),
+                    );
                 }
                 postbox_media::mrkdwn::MrkdwnSpan::Mention(handle) => {
                     parts.push(
                         div()
                             .id(SharedString::from(base_id))
                             .test_support()
+                            .min_w_0()
+                            .max_w_full()
                             .px_1p5()
                             .rounded(px(4.0))
                             .bg(rgb(SLACK_MENTION_BG))
@@ -1070,6 +1129,8 @@ impl PostboxShell {
             if tok.start > cursor {
                 parts.push(
                     div()
+                        .min_w_0()
+                        .max_w_full()
                         .child(text[cursor..tok.start].to_owned())
                         .into_any_element(),
                 );
@@ -1097,6 +1158,8 @@ impl PostboxShell {
         if cursor < text.len() {
             parts.push(
                 div()
+                    .min_w_0()
+                    .max_w_full()
                     .child(text[cursor..].to_owned())
                     .text_color(rgb(bubble_fg))
                     .into_any_element(),

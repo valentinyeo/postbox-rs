@@ -16,11 +16,12 @@ use postbox_store::{MediaCacheEntry, Store};
 use serde::{Deserialize, Serialize};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-/// `media_cache` key prefix for video thumbnails (`videothumb:<video sha256>`).
-pub const VIDEO_THUMB_CACHE_PREFIX: &str = "videothumb:";
+/// `media_cache` key prefix for video thumbnails (`videothumb-v2:<video sha256>`).
+pub const VIDEO_THUMB_CACHE_PREFIX: &str = "videothumb-v2:";
 /// Sub-directory inside the Hub media cache root that holds video thumbnails.
-pub const VIDEO_THUMB_DIR: &str = "video-thumbs";
+pub const VIDEO_THUMB_DIR: &str = "video-thumbs-v2";
 /// Encoded thumbnail format (lossless, tiny at preview size).
 pub const VIDEO_THUMB_MIME: &str = "image/png";
 
@@ -287,9 +288,17 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), MediaError> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "thumb".to_owned());
-    let tmp = path.with_file_name(format!(".{file_name}.tmp"));
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)?;
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result?;
     Ok(())
 }
 
@@ -312,15 +321,42 @@ mod tests {
     #[test]
     fn cache_keys_and_paths_are_content_addressed() {
         let sha = "abcd1234ef567890";
-        assert_eq!(video_thumbnail_cache_key(sha), format!("videothumb:{sha}"));
+        assert_eq!(
+            video_thumbnail_cache_key(sha),
+            format!("{VIDEO_THUMB_CACHE_PREFIX}{sha}")
+        );
         assert_eq!(
             video_thumbnail_rel_path(sha),
-            "video-thumbs/ab/abcd1234ef567890.png"
+            format!("{VIDEO_THUMB_DIR}/ab/{sha}.png")
         );
         assert_eq!(
             video_thumbnail_meta_rel_path(sha),
-            "video-thumbs/ab/abcd1234ef567890.json"
+            format!("{VIDEO_THUMB_DIR}/ab/{sha}.json")
         );
+    }
+
+    #[test]
+    fn concurrent_writers_publish_complete_files_without_temp_collisions() {
+        let root = temp_root("concurrent");
+        let path = root.join("thumb.png");
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for value in 0..8u8 {
+                let path = &path;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..16 {
+                        write_atomically(path, &vec![value; 4_096]).unwrap();
+                        let bytes = std::fs::read(path).unwrap();
+                        assert_eq!(bytes.len(), 4_096);
+                        assert!(bytes.iter().all(|b| *b == bytes[0]));
+                    }
+                });
+            }
+        });
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

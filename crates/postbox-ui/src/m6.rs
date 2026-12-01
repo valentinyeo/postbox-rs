@@ -418,6 +418,9 @@ impl PostboxViewModel {
         player.playing = false;
         player.frame_bytes = 0;
         player.audio_clock_ms = None;
+        if self.focus == crate::viewmodel::FocusTarget::VideoPlayer {
+            self.set_focus_raw(crate::viewmodel::FocusTarget::MessageList);
+        }
         true
     }
 
@@ -623,6 +626,22 @@ mod tests {
     use postbox_keymap::Keymap;
     use postbox_platform::{MockVideoBackend, MockVideoConfig, VideoBackend};
     use postbox_store::Store;
+
+    #[test]
+    fn redownload_clears_failed_thumbnail_and_stale_video_hash() {
+        let (mut vm, chat) = seeded_vm();
+        vm.set_video_thumbnail_failed(&chat, "vid1", "decode failed");
+        vm.record_video_sha256(&chat, "vid1", "old-content");
+        vm.apply_sync_event(crate::sync_bridge::SyncEvent::MediaDownloaded {
+            chat: chat.clone(),
+            msg_id: "vid1".into(),
+            path: PathBuf::from("new.mp4"),
+            mime_type: "video/mp4".into(),
+            sha256: "new-content".into(),
+        });
+        assert!(vm.video_thumb_state(&chat, "vid1").is_none());
+        assert!(!vm.m6.video_hashes.contains_key(&(chat, "vid1".into())));
+    }
 
     fn seeded_vm() -> (PostboxViewModel, ChatKey) {
         let mut store = Store::open_in_memory().unwrap();

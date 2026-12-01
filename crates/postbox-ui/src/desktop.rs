@@ -1026,8 +1026,10 @@ impl PostboxShell {
                 cx.notify();
             } else {
                 this.maybe_check_updates_on_focus(cx);
+                this.refresh_visible_gpu_textures(window, cx);
                 this.sync_gif_animation_timer(window, cx);
                 this.sync_dictation_meter_timer(window, cx);
+                cx.notify();
             }
         });
 
@@ -1446,6 +1448,9 @@ impl PostboxShell {
         // `Ctrl+K > Play video inline` queues an open request; answer it here.
         if let Some(msg_id) = self.vm.take_pending_video_open() {
             self.open_video_player_for(&msg_id, window, cx);
+        }
+        if !self.vm.video_player_is_open() {
+            self.release_video_runtime(window, cx);
         }
         self.sync_video_player_timer(window, cx);
         self.sync_dictation_meter_timer(window, cx);

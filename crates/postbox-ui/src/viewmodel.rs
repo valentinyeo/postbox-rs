@@ -508,6 +508,13 @@ impl PostboxViewModel {
                 ..
             } => {
                 let pair = (chat.clone(), msg_id.clone());
+                if matches!(
+                    self.m6.thumbnails.get(&pair),
+                    Some(crate::m6::VideoThumbState::Failed { .. })
+                ) {
+                    self.m6.thumbnails.remove(&pair);
+                }
+                self.m6.video_hashes.remove(&pair);
                 self.m3.media_paths.insert(pair.clone(), path.clone());
                 self.m3
                     .media_statuses
@@ -2632,6 +2639,7 @@ impl PostboxViewModel {
                 self.refresh_chats();
             }
         }
+        self.close_video_player();
         self.shortcuts_open = false;
         self.shortcuts_return_focus = FocusTarget::ChatList;
         self.m3.lightbox = None;

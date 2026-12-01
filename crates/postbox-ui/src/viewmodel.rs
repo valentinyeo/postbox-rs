@@ -2674,13 +2674,35 @@ impl PostboxViewModel {
         let Some(msg) = self.selected_message().cloned() else {
             return false;
         };
-        if !msg.from_me {
+        self.delete_message_for_everyone(&msg.chat, &msg.msg_id)
+    }
+
+    /// Asks the Hub to delete one of your own sent messages. Another person's message, a row
+    /// already deleted, and an optimistic row the Hub has not confirmed are left alone.
+    pub fn delete_message_for_everyone(&mut self, chat: &ChatKey, msg_id: &str) -> bool {
+        let loaded = self
+            .messages
+            .iter()
+            .chain(self.thread_panel.iter().flat_map(|p| p.messages.iter()))
+            .find(|m| m.chat == *chat && m.msg_id == msg_id)
+            .cloned();
+        let msg = match loaded {
+            Some(msg) => msg,
+            None => match self.store.get_message(chat, msg_id) {
+                Ok(Some(msg)) => msg,
+                _ => return false,
+            },
+        };
+        let unsent = msg_id.starts_with("local:")
+            || matches!(msg.read_status, ReadStatus::Sending | ReadStatus::Failed)
+            || self.outbox_for_chat.iter().any(|r| r.client_id == msg_id);
+        if !msg.from_me || msg.deleted || unsent {
             return false;
         }
         let client_id = new_client_id(&mut self.local_send_seq);
         self.emit_sync_command(SyncCommand::DeleteMessage {
-            chat: msg.chat,
-            msg_id: msg.msg_id,
+            chat: chat.clone(),
+            msg_id: msg_id.to_owned(),
             client_id,
         });
         self.status_notice = Some("Deleting message...".into());

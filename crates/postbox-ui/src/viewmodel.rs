@@ -187,6 +187,28 @@ pub(crate) fn new_client_id_public(seq: &mut u64) -> String {
     new_client_id(seq)
 }
 
+/// Longest quoted snippet, in chars, the reply preview shows before it adds an ellipsis.
+const REPLY_SNIPPET_MAX_CHARS: usize = 80;
+
+/// One line of a quoted message: whitespace runs collapse to single spaces and long text
+/// ends in an ellipsis. A message with no text shows its filename, or `[Media]`.
+fn reply_snippet(msg: &Message) -> String {
+    let collapsed = msg.body.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return msg
+            .filename
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or("[Media]")
+            .to_owned();
+    }
+    match collapsed.char_indices().nth(REPLY_SNIPPET_MAX_CHARS) {
+        Some((cut, _)) => format!("{}…", collapsed[..cut].trim_end()),
+        None => collapsed,
+    }
+}
+
 /// Pure headless view-model/controller driving Postbox UI state from `Store` and `Keymap`.
 /// Compiles and executes without GPU on both Linux and Windows.
 pub struct PostboxViewModel {
@@ -1067,6 +1089,7 @@ impl PostboxViewModel {
 
     pub fn cancel_reply(&mut self) {
         self.reply_to_msg_id = None;
+        self.persist_active_draft();
         self.observe_dictation_context();
     }
 
@@ -2191,8 +2214,54 @@ impl PostboxViewModel {
             }
             self.reply_to_msg_id = Some(msg.msg_id);
             self.focus = FocusTarget::Composer;
+            self.persist_active_draft();
             self.observe_dictation_context();
         }
+    }
+
+    /// Starts a reply to one message by id, the way the hover bar's Reply button does. A
+    /// folded Slack channel opens the message's thread instead. Returns `false` when the
+    /// message is not in the loaded slice or was deleted.
+    pub fn start_reply_to_message(&mut self, msg_id: &str) -> bool {
+        let Some(idx) = self
+            .messages
+            .iter()
+            .position(|m| m.msg_id == msg_id && !m.deleted)
+        else {
+            return false;
+        };
+        self.select_message_index(idx);
+        self.start_reply_selected();
+        true
+    }
+
+    /// `(sender, snippet)` for a loaded message, used by the reply preview and quote strips.
+    /// Looks in the main timeline first, then in the open thread panel.
+    pub fn reply_preview_for(&self, msg_id: &str) -> Option<(String, String)> {
+        let msg = self
+            .messages
+            .iter()
+            .chain(self.thread_panel.iter().flat_map(|p| p.messages.iter()))
+            .find(|m| m.msg_id == msg_id)?;
+        let sender = if msg.from_me {
+            "You".to_owned()
+        } else {
+            let name = msg.sender_name.trim();
+            if name.is_empty() {
+                "message".to_owned()
+            } else {
+                name.to_owned()
+            }
+        };
+        Some((sender, reply_snippet(msg)))
+    }
+
+    /// `(sender, snippet)` for the composer's reply target. A target outside the loaded slice
+    /// falls back to `("message", id)`.
+    pub fn reply_preview_target(&self) -> Option<(String, String)> {
+        let reply_id = self.reply_to_msg_id.as_deref()?;
+        let fallback = || ("message".to_owned(), reply_id.to_owned());
+        Some(self.reply_preview_for(reply_id).unwrap_or_else(fallback))
     }
 
     // -------------------------------------------------------------------------
@@ -4791,6 +4860,69 @@ mod tests {
         assert_eq!(vm.handle_alt_g(2000, false), LatestChordOutcome::ArmedHint);
         vm.reset_latest_chord();
         assert_eq!(vm.handle_alt_g(2200, false), LatestChordOutcome::ArmedHint);
+    }
+
+    #[test]
+    fn start_reply_to_message_targets_that_message_and_previews_it() {
+        let mut vm = PostboxViewModel::new(seeded_store(), Keymap::postbox_defaults(), "0.1.0");
+        let whatsapp_ix = vm
+            .chats
+            .iter()
+            .position(|c| c.key.provider == Provider::Whatsapp)
+            .unwrap();
+        vm.select_chat_index(whatsapp_ix);
+
+        assert!(!vm.start_reply_to_message("missing"));
+        assert_eq!(vm.reply_to_msg_id(), None);
+
+        assert!(vm.start_reply_to_message("m1"));
+        assert_eq!(vm.reply_to_msg_id(), Some("m1"));
+        assert_eq!(vm.focus(), FocusTarget::Composer);
+        assert_eq!(vm.selected_message().unwrap().msg_id, "m1");
+        let (sender, snippet) = vm.reply_preview_target().unwrap();
+        assert_eq!(sender, "Alice");
+        assert_eq!(snippet, "Check https://postbox.example/release");
+
+        assert!(vm.start_reply_to_message("m2"));
+        assert_eq!(vm.reply_preview_target().unwrap().0, "You");
+
+        vm.reply_to_msg_id = Some("not-loaded".into());
+        let (sender, snippet) = vm.reply_preview_target().unwrap();
+        assert_eq!(
+            (sender.as_str(), snippet.as_str()),
+            ("message", "not-loaded")
+        );
+
+        vm.cancel_reply();
+        assert_eq!(vm.reply_preview_target(), None);
+
+        let m1 = vm.messages.iter().position(|m| m.msg_id == "m1").unwrap();
+        vm.messages[m1].deleted = true;
+        assert!(!vm.start_reply_to_message("m1"));
+    }
+
+    #[test]
+    fn reply_snippet_collapses_lines_truncates_on_chars_and_names_media() {
+        let mut vm = PostboxViewModel::new(seeded_store(), Keymap::postbox_defaults(), "0.1.0");
+        let whatsapp_ix = vm
+            .chats
+            .iter()
+            .position(|c| c.key.provider == Provider::Whatsapp)
+            .unwrap();
+        vm.select_chat_index(whatsapp_ix);
+        let mut msg = vm.messages[0].clone();
+        msg.body = "first line\n\n  second\tline ".into();
+        assert_eq!(reply_snippet(&msg), "first line second line");
+
+        msg.body = "é".repeat(REPLY_SNIPPET_MAX_CHARS + 5);
+        let snippet = reply_snippet(&msg);
+        assert_eq!(snippet.chars().count(), REPLY_SNIPPET_MAX_CHARS + 1);
+        assert!(snippet.ends_with('…'));
+
+        msg.body = String::new();
+        assert_eq!(reply_snippet(&msg), "[Media]");
+        msg.filename = Some("report.pdf".into());
+        assert_eq!(reply_snippet(&msg), "report.pdf");
     }
 }
 

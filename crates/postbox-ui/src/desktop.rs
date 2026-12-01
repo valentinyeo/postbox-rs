@@ -43,6 +43,14 @@ pub const RADIUS_GROUPED_INNER_PX: f32 = 6.0;
 pub const RADIUS_MODAL_PX: f32 = 18.0;
 pub const RADIUS_ROW_PX: f32 = 12.0;
 pub const RADIUS_CHIP_PX: f32 = 9999.0;
+/// Glyph size of the compact icon buttons on the hover bar and the reply preview.
+const SMALL_ICON_PX: f32 = 14.0;
+
+fn small_icon(name: gpui_kit::assets::IconName) -> gpui_kit::component::Icon {
+    gpui_kit::component::Icon::new(name)
+        .w(px(SMALL_ICON_PX))
+        .h(px(SMALL_ICON_PX))
+}
 
 /// One header height for the sidebar, the chat column and the thread panel.
 pub const HEADER_HEIGHT_PX: f32 = 48.0;
@@ -2543,10 +2551,16 @@ impl PostboxShell {
                 }
 
                 if let Some(reply_id) = &message.reply_to_id {
+                    // Name the quoted message when it is loaded; fall back to its id.
+                    let quoted = self
+                        .vm
+                        .reply_preview_for(reply_id)
+                        .map(|(sender, snippet)| format!("{sender}: {snippet}"))
+                        .unwrap_or_else(|| reply_id.clone());
                     let quote_label = if message.reply_broadcast {
-                        format!("Broadcast reply to {reply_id}")
+                        format!("Broadcast reply to {quoted}")
                     } else {
-                        format!("Replying to {reply_id}")
+                        format!("Replying to {quoted}")
                     };
                     content_children.push(
                         div()
@@ -2876,6 +2890,37 @@ impl PostboxShell {
                             })
                             .child("+"),
                     );
+                    if id_prefix == "msg" {
+                        let reply_msg_id = message.msg_id.clone();
+                        let shell_reply = shell.clone();
+                        reaction_bar = reaction_bar
+                            .child(div().w(px(1.0)).h(px(16.0)).mx_0p5().bg(rgb(p.border)))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("{id_prefix}-reply-btn-{ix}")))
+                                    .test_support()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(RADIUS_CHIP_PX))
+                                    .text_color(rgb(p.foreground))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(p.accent)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        shell_reply.update(cx, |this, cx| {
+                                            this.vm.start_reply_to_message(&reply_msg_id);
+                                            this.sync_after_vm_change(window, cx);
+                                        });
+                                    })
+                                    .child(small_icon(gpui_kit::assets::IconName::Reply)),
+                            );
+                    }
                 }
 
                 let mut bubble_column = div()
@@ -4397,18 +4442,64 @@ impl Render for PostboxShell {
             .flex_col()
             .gap_1p5();
 
-        if let Some(reply_id) = self.vm.reply_to_msg_id() {
+        if let Some((sender, snippet)) = self.vm.reply_preview_target() {
             composer_section = composer_section.child(
                 div()
+                    .id("composer-reply-preview")
+                    .test_support()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
                     .px_2p5()
                     .py_1()
                     .rounded(px(RADIUS_BUBBLE_PX))
                     .bg(rgb(p.secondary))
-                    .border_1()
-                    .border_color(rgb(p.border))
-                    .text_size(px(TYPE_LABEL_PX))
-                    .text_color(rgb(p.muted_foreground))
-                    .child(format!("Replying to {reply_id} (Esc to cancel)")),
+                    .border_l_2()
+                    .border_color(rgb(p.primary))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(TYPE_LABEL_PX))
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(rgb(p.foreground))
+                                    .truncate()
+                                    .child(format!("Replying to {sender}")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(TYPE_TIME_PX))
+                                    .text_color(rgb(p.muted_foreground))
+                                    .truncate()
+                                    .child(snippet),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("composer-reply-cancel-btn")
+                            .test_support()
+                            .flex_shrink_0()
+                            .p_1()
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(rgb(p.muted_foreground))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(p.accent)))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.vm.cancel_reply();
+                                this.sync_after_vm_change(window, cx);
+                            }))
+                            .child(small_icon(gpui_kit::assets::IconName::X)),
+                    ),
             );
         }
 
@@ -7357,6 +7448,117 @@ mod desktop_tests {
                 }
             }
         }
+    }
+
+    #[gpui_kit::test]
+    fn hover_reply_button_targets_the_message_and_the_preview_cancels_it(cx: &mut TestAppContext) {
+        let (handle, shell) = open_shell(cx);
+        let click_reply = |cx: &mut TestAppContext| {
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.hover("msg-bubble-1", cx);
+                window.click("msg-reply-btn-1", cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let vm = &shell.read(cx).vm;
+            assert_eq!(vm.selected_chat().unwrap().key.provider, Provider::Whatsapp);
+            assert!(window.try_find("composer-reply-preview").is_none());
+        })
+        .unwrap();
+
+        click_reply(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            let vm = &shell.read(cx).vm;
+            assert_eq!(vm.reply_to_msg_id(), Some("m1"));
+            assert_eq!(vm.focus(), FocusTarget::Composer);
+            let (sender, snippet) = vm.reply_preview_target().unwrap();
+            assert_eq!((sender.as_str(), snippet.as_str()), ("Alice", "Hello from Alice"));
+            window.render_frame(cx);
+            assert!(window.try_find("composer-reply-preview").is_some());
+            window.click("composer-reply-cancel-btn", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            assert_eq!(shell.read(cx).vm.reply_to_msg_id(), None);
+            window.render_frame(cx);
+            assert!(window.try_find("composer-reply-preview").is_none());
+        })
+        .unwrap();
+
+        click_reply(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                assert_eq!(this.vm.reply_to_msg_id(), Some("m1"));
+                this.vm.set_composer_text("Replying from the hover bar");
+                this.sync_after_vm_change(window, cx);
+            });
+            window.render_frame(cx);
+            window.click("composer-send-btn", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            let vm = &shell.read(cx).vm;
+            assert_eq!(vm.reply_to_msg_id(), None);
+            let outbox = vm.store().list_outbox().unwrap();
+            assert_eq!(outbox.len(), 1);
+            assert_eq!(outbox[0].text_body, "Replying from the hover bar");
+            assert_eq!(outbox[0].reply_to_id.as_deref(), Some("m1"));
+            window.render_frame(cx);
+            assert!(window.try_find("composer-reply-preview").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn hover_reply_button_opens_the_thread_in_a_folded_slack_channel(cx: &mut TestAppContext) {
+        let (handle, shell) = open_shell(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("j", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            let vm = &shell.read(cx).vm;
+            assert_eq!(vm.selected_chat().unwrap().key.provider, Provider::Slack);
+            assert!(vm.chat_replies_fold());
+            assert!(vm.thread_panel().is_none());
+            let root_ix = vm
+                .timeline_items()
+                .iter()
+                .position(|item| {
+                    matches!(item, TimelineItem::MessageRow { message, .. }
+                    if message.msg_id == "1700.1")
+                })
+                .unwrap();
+            window.render_frame(cx);
+            window.hover(format!("msg-bubble-{root_ix}"), cx);
+            window.click(format!("msg-reply-btn-{root_ix}"), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            let vm = &shell.read(cx).vm;
+            assert_eq!(vm.thread_panel().unwrap().root_msg_id, "1700.1");
+            assert_eq!(vm.reply_to_msg_id(), None);
+            assert_eq!(vm.focus(), FocusTarget::ThreadComposer);
+            window.render_frame(cx);
+            assert!(window.try_find("thread-panel").is_some());
+            // The thread panel's own rows carry no Reply button.
+            assert!(window.try_find("thread-reply-btn-0").is_none());
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

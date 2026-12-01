@@ -387,7 +387,10 @@ impl PostboxShell {
         if changed {
             let muted = self.vm.video_player().is_some_and(|p| p.muted);
             let position = self.vm.video_player().map(|p| p.position_ms).unwrap_or(0);
-            let playing = self.vm.video_player().is_some_and(|p| p.playing && !p.occluded);
+            let playing = self
+                .vm
+                .video_player()
+                .is_some_and(|p| p.playing && !p.occluded);
             if let Some(runtime) = self.video_runtime.as_mut() {
                 if muted {
                     if let Some(stream) = runtime.audio.as_mut() {
@@ -1160,7 +1163,11 @@ mod tests {
         clock.add_chunk(48_000, 2, 9_600);
         assert_eq!(clock.played_position_ms(9_600), 0);
         assert_eq!(clock.played_position_ms(8_832), 16);
-        assert_eq!(clock.played_position_ms(8_880), 16, "padding jitter cannot rewind");
+        assert_eq!(
+            clock.played_position_ms(8_880),
+            16,
+            "padding jitter cannot rewind"
+        );
         assert_eq!(clock.played_position_ms(20_000), 16);
         clock.rebase(5);
         assert_eq!(clock.played_position_ms(0), 5);
@@ -1196,7 +1203,11 @@ mod tests {
         let audio = postbox_platform::MockAudioBackend::new();
         audio.set_render_buffer_frames(480);
         let mut expected_session = runtime();
-        let expected = expected_session.session.next_audio_chunk().unwrap().unwrap();
+        let expected = expected_session
+            .session
+            .next_audio_chunk()
+            .unwrap()
+            .unwrap();
         let mut runtime = runtime();
         runtime.feed_audio(Some(&audio));
         assert_eq!(runtime.clock.frames_written, 480);
@@ -1255,7 +1266,10 @@ mod tests {
         let audio = postbox_platform::MockAudioBackend::new();
         let mut runtime = runtime();
         runtime.feed_audio(Some(&audio));
-        assert_eq!(runtime.clock.frames_written, MAX_AUDIO_CHUNKS_PER_TICK as u64 * 960);
+        assert_eq!(
+            runtime.clock.frames_written,
+            MAX_AUDIO_CHUNKS_PER_TICK as u64 * 960
+        );
         assert!(runtime.pending_pcm.is_empty());
     }
 
@@ -2018,7 +2032,10 @@ mod desktop_tests {
                 assert!(this.gpu_textures.peek(key).is_some());
                 assert!(this.video_timer_task.is_none());
                 let snapshots = h.audio.render_snapshots();
-                assert!(snapshots[0].paused, "paused seek must pause WASAPI after reset");
+                assert!(
+                    snapshots[0].paused,
+                    "paused seek must pause WASAPI after reset"
+                );
                 assert_eq!(snapshots[0].reset_count, 1);
                 assert_eq!(snapshots[0].padding_frames, 0);
             });

@@ -456,7 +456,10 @@ mod tests {
         render.pause().unwrap();
         render.reset().unwrap();
         assert_eq!(render.padding_frames().unwrap(), 0);
-        assert!(!mock.render_snapshots()[0].paused, "WASAPI reset restarts playback");
+        assert!(
+            !mock.render_snapshots()[0].paused,
+            "WASAPI reset restarts playback"
+        );
     }
 
     #[test]

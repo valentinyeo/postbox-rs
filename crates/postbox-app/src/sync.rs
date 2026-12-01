@@ -914,7 +914,18 @@ impl SyncEngine {
                     .await
                 {
                     Ok(()) => {
+                        // Slack hard-deletes, so the next fetch just omits the message. Drop
+                        // the row now, then refresh the chat and the sidebar preview.
+                        let _ = self
+                            .store
+                            .delete_messages_by_ids(&chat, std::slice::from_ref(&msg_id));
+                        self.emit(SyncEvent::MessagesUpdated {
+                            chat: chat.clone(),
+                            prepended: 0,
+                            exhausted: false,
+                        });
                         self.spawn_chat_messages_fetch(&chat, OLDER_PAGE_LIMIT, None, true);
+                        self.spawn_chats_fetch(false, Some(chat.provider));
                         self.emit(SyncEvent::Notice("Message deleted".into()));
                     }
                     Err(err) => {
@@ -3423,6 +3434,9 @@ mod tests {
         send_count: usize,
         /// Reply body for `/v1/wazig/send`; `{cid}` is replaced with the request's client id.
         send_reply_template: Option<String>,
+        delete_bodies: Vec<String>,
+        /// Status for `/v1/wazig/delete`; `None` answers 200.
+        delete_status: Option<u16>,
     }
 
     async fn start_mock_server(
@@ -3510,6 +3524,10 @@ mod tests {
                     } else if method == "POST" && target == "/v1/wazig/mark-read" {
                         st.lock().unwrap().mark_read_bodies.push(body);
                         (200, "{}".to_owned())
+                    } else if method == "POST" && target == "/v1/wazig/delete" {
+                        let mut g = st.lock().unwrap();
+                        g.delete_bodies.push(body);
+                        (g.delete_status.unwrap_or(200), "{}".to_owned())
                     } else if method == "POST" && target == "/v1/wazig/send" {
                         let mut g = st.lock().unwrap();
                         g.send_count += 1;
@@ -3825,6 +3843,95 @@ mod tests {
         drop(permits);
         finish_message_and_chat_fetches(&mut engine).await;
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn confirmed_delete_drops_the_row_at_once_and_a_failed_one_keeps_it() {
+        for (status, confirmed) in [(200, true), (403, false)] {
+            let chat = ChatKey::new(Provider::Slack, "T1", "slack:T1:C-delete");
+            let state = Arc::new(Mutex::new(MockState {
+                chats_archived: "[]".into(),
+                chats_inbox: "[]".into(),
+                delete_status: Some(status),
+                ..Default::default()
+            }));
+            let (endpoint, server) = start_mock_server(state.clone()).await;
+            let client = HubClient::new(endpoint, "test-token").unwrap();
+            let (bridge, worker) = create_sync_bridge();
+            let mut engine = SyncEngine::new(client, Store::open_in_memory().unwrap(), worker);
+            let mine = Message {
+                chat: chat.clone(),
+                msg_id: "1700.9".into(),
+                sender_id: "U-me".into(),
+                sender_name: "Me".into(),
+                from_me: true,
+                ts: "1700000000.000900".into(),
+                body: "delete me".into(),
+                reply_to_id: Some("1700.1".into()),
+                reply_broadcast: false,
+                media_kind: None,
+                mime_type: None,
+                filename: None,
+                file_size: None,
+                reactions: vec![],
+                read_status: ReadStatus::Sent,
+                deleted: false,
+            };
+            engine.store.upsert_message(&mine).unwrap();
+            while bridge.event_rx.try_recv().is_ok() {}
+
+            engine
+                .handle_command(SyncCommand::DeleteMessage {
+                    chat: chat.clone(),
+                    msg_id: "1700.9".into(),
+                    client_id: "cid-delete".into(),
+                })
+                .await;
+
+            // The row is gone the moment the Hub confirms, before any refresh lands.
+            let stored = engine.store.get_message(&chat, "1700.9").unwrap();
+            assert_eq!(stored.is_none(), confirmed, "status {status}");
+            let events: Vec<SyncEvent> = std::iter::from_fn(|| bridge.event_rx.try_recv().ok())
+                .filter(|event| !matches!(event, SyncEvent::MicrophonesUpdated(_)))
+                .collect();
+            let updated = events.iter().position(|event| {
+                matches!(event, SyncEvent::MessagesUpdated { chat: key, .. } if key == &chat)
+            });
+            let notice = events.iter().find_map(|event| match event {
+                SyncEvent::Notice(text) => Some(text.clone()),
+                _ => None,
+            });
+            assert_eq!(state.lock().unwrap().delete_bodies.len(), 1);
+            if confirmed {
+                assert_eq!(notice.as_deref(), Some("Message deleted"));
+                let notice_ix = events
+                    .iter()
+                    .position(|event| matches!(event, SyncEvent::Notice(_)))
+                    .unwrap();
+                assert!(
+                    updated.is_some_and(|ix| ix < notice_ix),
+                    "events: {events:?}"
+                );
+                assert!(engine.messages_in_flight.contains(&(chat.clone(), None)));
+                assert!(engine.chats_in_flight);
+                finish_message_and_chat_fetches(&mut engine).await;
+                let g = state.lock().unwrap();
+                assert_eq!(g.message_fetches, vec![chat.id.clone()]);
+                assert!(!g.chat_fetches.is_empty());
+            } else {
+                assert!(
+                    notice.is_some_and(|n| n.starts_with("Delete failed")),
+                    "events: {events:?}"
+                );
+                assert!(updated.is_none(), "events: {events:?}");
+                assert!(engine.messages_in_flight.is_empty());
+                assert!(!engine.chats_in_flight);
+                let g = state.lock().unwrap();
+                assert!(g.message_fetches.is_empty());
+                assert!(g.chat_fetches.is_empty());
+            }
+            server.abort();
+        }
     }
 
     #[tokio::test]

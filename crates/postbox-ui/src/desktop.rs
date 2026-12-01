@@ -2592,7 +2592,25 @@ impl PostboxShell {
                     );
                 }
 
-                if let Some(reply_id) = &message.reply_to_id {
+                // The thread panel pins its root at the top, so a reply to that root needs no
+                // quote strip; a broadcast reply keeps only a muted note.
+                let thread_root = self.vm.thread_panel().map(|p| p.root_msg_id.as_str());
+                let replies_to_pinned_root = narrow
+                    && message.reply_to_id.is_some()
+                    && message.reply_to_id.as_deref() == thread_root;
+                if replies_to_pinned_root {
+                    if message.reply_broadcast {
+                        content_children.push(
+                            div()
+                                .id(SharedString::from(format!("{id_prefix}-broadcast-{ix}")))
+                                .test_support()
+                                .text_size(px(label_px))
+                                .text_color(rgb(p.muted_foreground))
+                                .child("Also sent to channel")
+                                .into_any_element(),
+                        );
+                    }
+                } else if let Some(reply_id) = &message.reply_to_id {
                     // Name the quoted message when it is loaded; fall back to its id.
                     let quoted = self
                         .vm
@@ -2961,6 +2979,46 @@ impl PostboxShell {
                                         });
                                     })
                                     .child(small_icon(gpui_kit::assets::IconName::Reply)),
+                            );
+                    }
+                    // Only your own confirmed message offers Delete; an unsent row has no Hub id.
+                    if message.from_me
+                        && outbox_status.is_none()
+                        && !message.msg_id.starts_with("local:")
+                    {
+                        let delete_chat = message.chat.clone();
+                        let delete_msg_id = message.msg_id.clone();
+                        let shell_delete = shell.clone();
+                        reaction_bar = reaction_bar
+                            .child(div().w(px(1.0)).h(px(16.0)).mx_0p5().bg(rgb(p.border)))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("{id_prefix}-delete-{ix}")))
+                                    .test_support()
+                                    .aria_label("Delete message")
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(RADIUS_CHIP_PX))
+                                    .text_color(rgb(p.muted_foreground))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(p.accent)).text_color(rgb(p.destructive)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        shell_delete.update(cx, |this, cx| {
+                                            this.vm.delete_message_for_everyone(
+                                                &delete_chat,
+                                                &delete_msg_id,
+                                            );
+                                            this.sync_after_vm_change(window, cx);
+                                        });
+                                    })
+                                    .child(small_icon(gpui_kit::assets::IconName::Trash)),
                             );
                     }
                 }
@@ -12210,6 +12268,155 @@ mod desktop_tests {
                     "a raw epoch timestamp leaked: {shown}"
                 );
             }
+        })
+        .unwrap();
+    }
+
+    // --- PORU-49: thread replies drop the pinned-root quote; your own rows offer Delete --------
+
+    /// The Slack thread fixture plus your own broadcast reply to its root.
+    fn slack_thread_with_my_broadcast_ctx() -> (PostboxLaunchContext, ChatKey) {
+        let (mut ctx, channel) = slack_thread_launch_ctx();
+        let mut mine = slack_grid_message(
+            &channel,
+            "1700.4",
+            "U-me",
+            "Me",
+            "1700000180.123456",
+            "Shipping it now",
+            Some("1700.1"),
+            true,
+            vec![],
+        );
+        mine.from_me = true;
+        mine.read_status = ReadStatus::Sent;
+        ctx.store.upsert_message(&mine).unwrap();
+        (ctx, channel)
+    }
+
+    /// Timeline index of the row that carries `msg_id`.
+    fn row_ix(items: &[TimelineItem], msg_id: &str) -> usize {
+        items
+            .iter()
+            .position(|item| {
+                matches!(item, TimelineItem::MessageRow { message, .. } if message.msg_id == msg_id)
+            })
+            .unwrap_or_else(|| panic!("no timeline row for {msg_id}"))
+    }
+
+    /// The `(chat, msg_id)` of every delete in `commands`.
+    fn delete_targets(commands: Vec<SyncCommand>) -> Vec<(ChatKey, String)> {
+        commands
+            .into_iter()
+            .filter_map(|cmd| match cmd {
+                SyncCommand::DeleteMessage { chat, msg_id, .. } => Some((chat, msg_id)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[gpui_kit::test]
+    fn thread_replies_to_the_pinned_root_drop_the_quote_strip(cx: &mut TestAppContext) {
+        let (ctx, channel) = slack_thread_with_my_broadcast_ctx();
+        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                this.vm.select_chat_key(&channel);
+                this.sync_after_vm_change(window, cx);
+            });
+            window.render_frame(cx);
+
+            // The main timeline still names what a broadcast reply answers.
+            let main_ix = row_ix(shell.read(cx).vm.timeline_items(), "1700.4");
+            assert!(
+                window.try_find(format!("msg-quote-{main_ix}")).is_some(),
+                "the main timeline keeps the broadcast reply's quote strip"
+            );
+
+            shell.update(cx, |this, cx| {
+                assert!(this.vm.open_thread("1700.1"));
+                this.sync_after_vm_change(window, cx);
+            });
+            window.render_frame(cx);
+
+            // The root is pinned at the top of the panel, so no reply quotes it again.
+            let rows = &shell.read(cx).vm.thread_panel().unwrap().timeline_items;
+            let (reply, mine) = (row_ix(rows, "1700.2"), row_ix(rows, "1700.4"));
+            for ix in 0..rows.len() {
+                assert!(
+                    window.try_find(format!("thread-quote-{ix}")).is_none(),
+                    "thread row {ix} repeats the pinned root as a quote"
+                );
+            }
+            assert!(window.try_find(format!("thread-body-{reply}")).is_some());
+            assert!(
+                window
+                    .try_find(format!("thread-broadcast-{reply}"))
+                    .is_none(),
+                "a plain thread reply carries no broadcast note"
+            );
+            assert!(
+                window
+                    .try_find(format!("thread-broadcast-{mine}"))
+                    .is_some(),
+                "a broadcast reply keeps a muted note in the thread"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn your_own_rows_offer_delete_in_the_timeline_and_the_thread(cx: &mut TestAppContext) {
+        let (ctx, channel) = slack_thread_with_my_broadcast_ctx();
+        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                this.vm.select_chat_key(&channel);
+                this.sync_after_vm_change(window, cx);
+            });
+            window.render_frame(cx);
+            let items = shell.read(cx).vm.timeline_items();
+            let (mine, root) = (row_ix(items, "1700.4"), row_ix(items, "1700.1"));
+            assert!(
+                window.try_find(format!("msg-delete-{root}")).is_none(),
+                "another person's message never offers Delete"
+            );
+            window.hover(format!("msg-bubble-{mine}"), cx);
+            window.click(format!("msg-delete-{mine}"), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            let commands = shell.update(cx, |this, _| this.vm.take_emitted_sync_commands());
+            assert_eq!(
+                delete_targets(commands),
+                vec![(channel.clone(), "1700.4".to_owned())]
+            );
+
+            shell.update(cx, |this, cx| {
+                assert!(this.vm.open_thread("1700.1"));
+                this.sync_after_vm_change(window, cx);
+            });
+            window.render_frame(cx);
+            let rows = &shell.read(cx).vm.thread_panel().unwrap().timeline_items;
+            let (mine, reply) = (row_ix(rows, "1700.4"), row_ix(rows, "1700.2"));
+            assert!(
+                window.try_find(format!("thread-delete-{reply}")).is_none(),
+                "another person's thread reply never offers Delete"
+            );
+            window.hover(format!("thread-bubble-{mine}"), cx);
+            window.click(format!("thread-delete-{mine}"), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, _, cx| {
+            let commands = shell.update(cx, |this, _| this.vm.take_emitted_sync_commands());
+            assert_eq!(
+                delete_targets(commands),
+                vec![(channel.clone(), "1700.4".to_owned())]
+            );
         })
         .unwrap();
     }

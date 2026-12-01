@@ -23,7 +23,7 @@ use postbox_core::Message;
 use postbox_media::decode::{DecodedFrame, DecodedImage};
 use postbox_media::video::VideoThumbnailCache;
 use postbox_media::{PREVIEW_MAX_H, PREVIEW_MAX_W};
-use postbox_platform::{AudioRenderStream, VideoFrame, VideoPlaybackSession};
+use postbox_platform::{AudioBackend, AudioRenderStream, VideoFrame, VideoPlaybackSession};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -35,6 +35,8 @@ pub(crate) const VIDEO_PLAYER_KEY_PREFIX: &str = "videoplayer:";
 pub(crate) const VIDEO_SCRUB_SEGMENTS: usize = 20;
 /// Most PCM chunks handed to the render stream in one presentation tick (0.5 s at 20 ms each).
 pub(crate) const MAX_AUDIO_CHUNKS_PER_TICK: usize = 25;
+const AUDIO_BUFFER_TARGET_MS: u64 = 120;
+const MAX_VIDEO_DECODE_PER_TICK: usize = 8;
 
 pub(crate) fn video_thumb_tex_key(chat_id: &str, msg_id: &str, path: &std::path::Path) -> String {
     format!(
@@ -47,7 +49,7 @@ pub(crate) fn video_player_tex_key(msg_id: &str, pts_ms: u64) -> String {
     format!("{VIDEO_PLAYER_KEY_PREFIX}{msg_id}:{pts_ms}")
 }
 
-/// Audio playback clock derived from frames actually handed to the render stream.
+/// Audio playback clock derived from accepted frames minus device padding.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct AudioClock {
     pub sample_rate: u32,
@@ -56,15 +58,17 @@ pub(crate) struct AudioClock {
     /// Position the current burst started from (a seek re-bases the clock instead of
     /// pretending the clip restarted at zero).
     pub base_ms: u64,
+    last_played_ms: u64,
 }
 
 impl AudioClock {
-    fn position_ms(&self) -> u64 {
-        if self.sample_rate == 0 {
-            return self.base_ms;
-        }
-        self.base_ms
-            .saturating_add(self.frames_written.saturating_mul(1_000) / u64::from(self.sample_rate))
+    fn played_position_ms(&mut self, padding_frames: u64) -> u64 {
+        let played_frames = self.frames_written.saturating_sub(padding_frames);
+        let played_ms = self.base_ms.saturating_add(
+            played_frames.saturating_mul(1_000) / u64::from(self.sample_rate.max(1)),
+        );
+        self.last_played_ms = self.last_played_ms.max(played_ms);
+        self.last_played_ms
     }
 
     fn add_chunk(&mut self, sample_rate: u32, channels: u16, frames: usize) {
@@ -76,6 +80,7 @@ impl AudioClock {
     fn rebase(&mut self, position_ms: u64) {
         self.base_ms = position_ms;
         self.frames_written = 0;
+        self.last_played_ms = position_ms;
     }
 }
 
@@ -85,11 +90,127 @@ pub(crate) struct VideoRuntime {
     pub audio: Option<Box<dyn AudioRenderStream>>,
     pub clock: AudioClock,
     pub pending_frame: Option<VideoFrame>,
+    pub pending_pcm: Vec<f32>,
+    pub pending_pcm_offset: usize,
+    pub pending_sample_rate: u32,
+    pub pending_channels: u16,
+    pub audio_eof: bool,
+    pub video_eof: bool,
     pub resident_key: Option<String>,
     pub msg_id: String,
 }
 
 impl VideoRuntime {
+    fn seek(&mut self, position_ms: u64, audible_playing: bool) {
+        let _ = self.session.seek_ms(position_ms);
+        self.clock.rebase(position_ms);
+        self.pending_frame = None;
+        self.pending_pcm.clear();
+        self.pending_pcm_offset = 0;
+        self.pending_sample_rate = 0;
+        self.pending_channels = 0;
+        self.audio_eof = false;
+        self.video_eof = false;
+        if let Some(stream) = self.audio.as_mut() {
+            let _ = stream.reset();
+            if !audible_playing {
+                // WASAPI reset starts the client even when the player is paused or muted.
+                let _ = stream.pause();
+            }
+        }
+    }
+
+    fn feed_audio(&mut self, backend: Option<&dyn AudioBackend>) {
+        let mut fed = 0;
+        loop {
+            if !self.pending_pcm.is_empty() {
+                if self.audio.is_none() {
+                    self.audio = backend.and_then(|backend| {
+                        backend
+                            .open_render(self.pending_sample_rate, self.pending_channels)
+                            .ok()
+                    });
+                }
+                let Some(stream) = self.audio.as_mut() else {
+                    break;
+                };
+                let Ok(written) = stream.write_frames(&self.pending_pcm[self.pending_pcm_offset..])
+                else {
+                    break;
+                };
+                if written == 0 {
+                    break;
+                }
+                self.pending_pcm_offset += written * usize::from(self.pending_channels);
+                self.clock
+                    .add_chunk(self.pending_sample_rate, self.pending_channels, written);
+                if self.pending_pcm_offset < self.pending_pcm.len() {
+                    break;
+                }
+                self.pending_pcm.clear();
+                self.pending_pcm_offset = 0;
+            }
+            if self.audio_eof || fed >= MAX_AUDIO_CHUNKS_PER_TICK {
+                break;
+            }
+            if let Some(stream) = self.audio.as_ref() {
+                let padding = stream.padding_frames().unwrap_or(0);
+                let buffered_ms = (padding as u64) * 1_000 / u64::from(stream.sample_rate().max(1));
+                if padding >= stream.buffer_frames() || buffered_ms >= AUDIO_BUFFER_TARGET_MS {
+                    break;
+                }
+            }
+            match self.session.next_audio_chunk() {
+                Ok(Some(chunk)) => {
+                    if self.clock.frames_written == 0 {
+                        self.clock.base_ms = self.clock.base_ms.max(chunk.pts_ms);
+                    }
+                    self.pending_sample_rate = chunk.sample_rate;
+                    self.pending_channels = chunk.channels;
+                    self.pending_pcm = chunk.pcm_f32;
+                    fed += 1;
+                }
+                Ok(None) => {
+                    self.audio_eof = true;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn frame_for_position(&mut self, position_ms: u64, force_frame: bool) -> Option<VideoFrame> {
+        let mut to_present = None;
+        if self
+            .pending_frame
+            .as_ref()
+            .is_some_and(|frame| force_frame || frame.pts_ms <= position_ms)
+        {
+            to_present = self.pending_frame.take();
+        }
+        for _ in 0..MAX_VIDEO_DECODE_PER_TICK {
+            if self.pending_frame.is_some() || self.video_eof {
+                break;
+            }
+            match self.session.next_video_frame() {
+                Ok(Some(frame)) => {
+                    if frame.pts_ms <= position_ms || (force_frame && to_present.is_none()) {
+                        to_present = Some(frame);
+                    } else {
+                        self.pending_frame = Some(frame);
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    self.video_eof = true;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        to_present
+    }
+
     fn release(&mut self) {
         if let Some(mut stream) = self.audio.take() {
             let _ = stream.pause();
@@ -102,8 +223,8 @@ impl VideoRuntime {
 }
 
 /// Converts a decoded `VideoFrame` into the BGRA `DecodedImage` the GPU texture LRU uploads.
-pub(crate) fn video_frame_to_decoded(frame: &VideoFrame) -> Option<DecodedImage> {
-    let mut bgra = frame.rgba.clone();
+pub(crate) fn video_frame_to_decoded(frame: VideoFrame) -> Option<DecodedImage> {
+    let mut bgra = frame.rgba;
     postbox_media::decode::rgba_to_bgra_in_place(&mut bgra);
     if bgra.len() != (frame.width as usize) * (frame.height as usize) * 4 {
         return None;
@@ -155,6 +276,12 @@ impl PostboxShell {
             audio: None,
             clock: AudioClock::default(),
             pending_frame: None,
+            pending_pcm: Vec::new(),
+            pending_pcm_offset: 0,
+            pending_sample_rate: 0,
+            pending_channels: 0,
+            audio_eof: false,
+            video_eof: false,
             resident_key: None,
             msg_id: request.msg_id.clone(),
         });
@@ -224,11 +351,22 @@ impl PostboxShell {
             return false;
         }
         let now = self.now_ms();
+        let replay = self
+            .vm
+            .video_player()
+            .is_some_and(|player| !player.playing && player.is_at_end());
         let toggled = self.vm.toggle_video_play_pause(now);
-        let playing = toggled && self.vm.video_player().is_some_and(|p| p.playing);
+        let audible_playing = toggled
+            && self
+                .vm
+                .video_player()
+                .is_some_and(|p| p.playing && p.clock_follows_audio());
         if let Some(runtime) = self.video_runtime.as_mut() {
+            if replay {
+                runtime.seek(0, audible_playing);
+            }
             match runtime.audio.as_mut() {
-                Some(stream) if playing => {
+                Some(stream) if audible_playing => {
                     let _ = stream.resume();
                 }
                 Some(stream) => {
@@ -243,10 +381,16 @@ impl PostboxShell {
     }
 
     pub(crate) fn toggle_video_mute_ui(&mut self, cx: &mut Context<Self>) -> bool {
+        let now = self.now_ms();
+        self.vm.tick_video_player(now);
         let changed = self.vm.toggle_video_mute();
         if changed {
             let muted = self.vm.video_player().is_some_and(|p| p.muted);
             let position = self.vm.video_player().map(|p| p.position_ms).unwrap_or(0);
+            let playing = self
+                .vm
+                .video_player()
+                .is_some_and(|p| p.playing && !p.occluded);
             if let Some(runtime) = self.video_runtime.as_mut() {
                 if muted {
                     if let Some(stream) = runtime.audio.as_mut() {
@@ -255,13 +399,7 @@ impl PostboxShell {
                 } else {
                     // Unmuting resumes audio from the current picture position instead of
                     // letting the stale audio clock drag the video backwards.
-                    let _ = runtime.session.seek_ms(position);
-                    runtime.clock.rebase(position);
-                    runtime.pending_frame = None;
-                    if let Some(stream) = runtime.audio.as_mut() {
-                        let _ = stream.reset();
-                        let _ = stream.resume();
-                    }
+                    runtime.seek(position, playing);
                 }
             }
             cx.notify();
@@ -276,15 +414,14 @@ impl PostboxShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.vm.tick_video_player(now);
         let target = self.vm.seek_video_fraction(fraction);
-        if let Some(mut runtime) = self.video_runtime.take() {
-            let _ = runtime.session.seek_ms(target);
-            runtime.clock.rebase(target);
-            runtime.pending_frame = None;
-            if let Some(stream) = runtime.audio.as_mut() {
-                let _ = stream.reset();
-            }
-            self.video_runtime = Some(runtime);
+        let audible_playing = self
+            .vm
+            .video_player()
+            .is_some_and(|p| p.playing && !p.occluded && p.clock_follows_audio());
+        if let Some(runtime) = self.video_runtime.as_mut() {
+            runtime.seek(target, audible_playing);
         }
         self.pump_video_player(now, true, window, cx);
         cx.notify();
@@ -323,6 +460,10 @@ impl PostboxShell {
         if self.vm.video_player().is_none() {
             return;
         }
+        let was_playing = self
+            .vm
+            .video_player()
+            .is_some_and(|p| p.playing && !p.occluded);
         self.vm.tick_video_player(now_ms);
         let Some(player) = self.vm.video_player().cloned() else {
             return;
@@ -331,52 +472,35 @@ impl PostboxShell {
             return;
         };
 
-        // Audio: keep the WASAPI stream fed up to ~200 ms ahead of the presentation clock.
-        // Bounded per tick so one slow tick can never drain the whole track.
         if player.playing && !player.occluded && player.clock_follows_audio() {
-            let position = player.presentation_ms();
-            let mut fed = 0;
-            while fed < MAX_AUDIO_CHUNKS_PER_TICK
-                && runtime.clock.position_ms() < position.saturating_add(200)
-            {
-                let Ok(Some(chunk)) = runtime.session.next_audio_chunk() else {
-                    break;
-                };
-                if runtime.audio.is_none()
-                    && let Some(audio) = self.audio_backend.clone()
-                {
-                    runtime.audio = audio.open_render(chunk.sample_rate, chunk.channels).ok();
-                }
-                if let Some(stream) = runtime.audio.as_mut() {
-                    let _ = stream.write_frames(&chunk.pcm_f32);
-                }
-                runtime
-                    .clock
-                    .add_chunk(chunk.sample_rate, chunk.channels, chunk.frames());
-                fed += 1;
+            runtime.feed_audio(self.audio_backend.as_deref());
+        }
+        let padding = runtime
+            .audio
+            .as_ref()
+            .and_then(|stream| stream.padding_frames().ok())
+            .unwrap_or(0) as u64;
+        let audio_drained = runtime.audio_eof && runtime.pending_pcm.is_empty() && padding == 0;
+        if player.playing && !player.occluded && player.clock_follows_audio() {
+            if runtime.audio.is_some() && runtime.clock.frames_written > 0 {
+                let played_ms = runtime.clock.played_position_ms(padding);
+                self.vm.set_video_audio_clock(played_ms);
             }
-            self.vm.set_video_audio_clock(runtime.clock.position_ms());
+            if audio_drained {
+                self.vm.finish_video_audio();
+            }
         }
 
-        // Video: decode forward to the frame that belongs at (or just before) the position.
-        if force_frame || self.vm.video_player_wants_frame() {
+        if force_frame || was_playing {
             let position = self
                 .vm
                 .video_player()
                 .map(|p| p.presentation_ms())
                 .unwrap_or(0);
-            let mut presented = None;
-            while let Ok(Some(frame)) = runtime.session.next_video_frame() {
-                let pts = frame.pts_ms;
-                runtime.pending_frame = Some(frame);
-                presented = runtime.pending_frame.clone();
-                if pts >= position {
-                    break;
-                }
-            }
-            if let Some(frame) = presented {
-                let key = video_player_tex_key(&runtime.msg_id, frame.pts_ms);
-                if let Some(decoded) = video_frame_to_decoded(&frame) {
+            if let Some(frame) = runtime.frame_for_position(position, force_frame) {
+                let pts_ms = frame.pts_ms;
+                let key = video_player_tex_key(&runtime.msg_id, pts_ms);
+                if let Some(decoded) = video_frame_to_decoded(frame) {
                     let bytes = decoded.byte_size();
                     let old_key = runtime.resident_key.replace(key.clone());
                     self.gpu_textures
@@ -386,8 +510,18 @@ impl PostboxShell {
                     {
                         self.gpu_textures.remove_key(&old, window, cx);
                     }
-                    self.vm.present_video_frame(frame.pts_ms, bytes);
+                    self.vm.present_video_frame(pts_ms, bytes);
                 }
+            }
+        }
+
+        if self.vm.video_player().is_some_and(|p| {
+            p.is_at_end()
+                || (p.playing && runtime.video_eof && (!p.clock_follows_audio() || audio_drained))
+        }) {
+            self.vm.pause_video_at_end();
+            if let Some(stream) = runtime.audio.as_mut() {
+                let _ = stream.pause();
             }
         }
 
@@ -432,7 +566,10 @@ impl PostboxShell {
                         let now = shell.now_ms();
                         shell.pump_video_player(now, false, window, cx);
                         cx.notify();
-                        true
+                        shell
+                            .vm
+                            .video_player()
+                            .is_some_and(|p| p.playing && !p.occluded)
                     })
                     .unwrap_or(false);
                 if !keep_going {
@@ -1003,11 +1140,13 @@ mod tests {
     #[test]
     fn decoded_conversion_swaps_red_and_blue() {
         let frame = VideoFrame::new(1, 1, 0, vec![10, 20, 30, 255]).unwrap();
-        let decoded = video_frame_to_decoded(&frame).unwrap();
+        let pixels = frame.rgba.as_ptr();
+        let decoded = video_frame_to_decoded(frame).unwrap();
+        assert_eq!(decoded.frames[0].bgra.as_ptr(), pixels);
         assert_eq!(decoded.frames[0].bgra, vec![30, 20, 10, 255]);
         assert_eq!(decoded.byte_size(), 4);
         assert!(
-            video_frame_to_decoded(&VideoFrame {
+            video_frame_to_decoded(VideoFrame {
                 width: 2,
                 height: 2,
                 pts_ms: 0,
@@ -1018,22 +1157,120 @@ mod tests {
     }
 
     #[test]
-    fn audio_clock_tracks_written_frames() {
+    fn audio_clock_subtracts_padding_and_stays_monotonic_until_rebased() {
         let mut clock = AudioClock::default();
-        assert_eq!(clock.position_ms(), 0);
+        assert_eq!(clock.played_position_ms(0), 0);
+        clock.add_chunk(48_000, 2, 9_600);
+        assert_eq!(clock.played_position_ms(9_600), 0);
+        assert_eq!(clock.played_position_ms(8_832), 16);
+        assert_eq!(
+            clock.played_position_ms(8_880),
+            16,
+            "padding jitter cannot rewind"
+        );
+        assert_eq!(clock.played_position_ms(20_000), 16);
+        clock.rebase(5);
+        assert_eq!(clock.played_position_ms(0), 5);
         clock.add_chunk(48_000, 2, 960);
-        assert_eq!(clock.position_ms(), 20);
-        clock.add_chunk(48_000, 2, 960);
-        assert_eq!(clock.position_ms(), 40);
-        // A stream with no sample rate stays at its base position.
-        let empty = AudioClock::default();
-        assert_eq!(empty.position_ms(), 0);
-        // Seeking re-bases the clock instead of restarting the clip at zero.
-        let mut seeked = AudioClock::default();
-        seeked.rebase(58_500);
-        assert_eq!(seeked.position_ms(), 58_500);
-        seeked.add_chunk(48_000, 2, 960);
-        assert_eq!(seeked.position_ms(), 58_520);
+        assert_eq!(clock.played_position_ms(480), 15);
+    }
+
+    fn runtime() -> VideoRuntime {
+        VideoRuntime {
+            session: Box::new(postbox_platform::MockVideoSession::new(
+                postbox_platform::MockVideoConfig {
+                    width: 1,
+                    height: 1,
+                    ..postbox_platform::MockVideoConfig::default()
+                },
+            )),
+            audio: None,
+            clock: AudioClock::default(),
+            pending_frame: None,
+            pending_pcm: Vec::new(),
+            pending_pcm_offset: 0,
+            pending_sample_rate: 0,
+            pending_channels: 0,
+            audio_eof: false,
+            video_eof: false,
+            resident_key: None,
+            msg_id: "vid1".into(),
+        }
+    }
+
+    #[test]
+    fn partial_audio_writes_keep_every_sample_until_the_next_tick() {
+        let audio = postbox_platform::MockAudioBackend::new();
+        audio.set_render_buffer_frames(480);
+        let mut expected_session = runtime();
+        let expected = expected_session
+            .session
+            .next_audio_chunk()
+            .unwrap()
+            .unwrap();
+        let mut runtime = runtime();
+        runtime.feed_audio(Some(&audio));
+        assert_eq!(runtime.clock.frames_written, 480);
+        assert_eq!(runtime.pending_pcm, expected.pcm_f32);
+        assert_eq!(runtime.pending_pcm_offset, 960);
+        assert_eq!(runtime.clock.played_position_ms(480), 0);
+
+        // A full device accepts nothing and must not consume the remainder.
+        runtime.feed_audio(Some(&audio));
+        assert_eq!(runtime.clock.frames_written, 480);
+        assert_eq!(runtime.pending_pcm_offset, 960);
+        audio.advance_render_ms(10);
+        runtime.feed_audio(Some(&audio));
+        assert_eq!(runtime.clock.frames_written, 960);
+        assert!(runtime.pending_pcm.is_empty());
+        assert_eq!(runtime.pending_pcm_offset, 0);
+        assert_eq!(audio.render_snapshots()[0].samples, expected.pcm_f32);
+        assert_eq!(runtime.clock.played_position_ms(480), 10);
+    }
+
+    #[test]
+    fn first_audio_pts_anchors_the_clock_without_rewinding_a_seek() {
+        let audio = postbox_platform::MockAudioBackend::new();
+        audio.set_render_buffer_frames(9_600);
+        let mut runtime = runtime();
+        runtime.session.seek_ms(1_000).unwrap();
+        runtime.feed_audio(Some(&audio));
+        assert_eq!(runtime.clock.played_position_ms(5_760), 1_000);
+        runtime.seek(2_005, true);
+        runtime.feed_audio(Some(&audio));
+        // The mock's first post-seek chunk begins at 2_000, before the requested position.
+        assert_eq!(runtime.clock.played_position_ms(5_760), 2_005);
+    }
+
+    #[test]
+    fn catch_up_decoding_is_bounded_and_forced_frames_keep_one_lookahead() {
+        let mut runtime = runtime();
+        let frame = runtime.frame_for_position(1_000, false).unwrap();
+        assert_eq!(frame.pts_ms, 7 * 41);
+        assert!(runtime.pending_frame.is_none());
+        assert!(!runtime.video_eof);
+
+        runtime.seek(0, false);
+        let frame = runtime.frame_for_position(0, true).unwrap();
+        assert_eq!(frame.pts_ms, 0);
+        assert_eq!(runtime.pending_frame.as_ref().unwrap().pts_ms, 41);
+        assert!(runtime.frame_for_position(16, false).is_none());
+        assert_eq!(runtime.pending_frame.as_ref().unwrap().pts_ms, 41);
+        // A forced paused preview can show one future frame, but must retain the next one.
+        assert_eq!(runtime.frame_for_position(16, true).unwrap().pts_ms, 41);
+        assert_eq!(runtime.pending_frame.as_ref().unwrap().pts_ms, 82);
+    }
+
+    #[test]
+    fn audio_decoding_is_bounded_even_with_an_instantly_consuming_sink() {
+        let audio = postbox_platform::MockAudioBackend::new();
+        let mut runtime = runtime();
+        runtime.feed_audio(Some(&audio));
+        assert_eq!(
+            runtime.clock.frames_written,
+            MAX_AUDIO_CHUNKS_PER_TICK as u64 * 960
+        );
+        assert!(runtime.pending_pcm.is_empty());
     }
 
     #[test]
@@ -1088,7 +1325,10 @@ mod desktop_tests {
     use postbox_keymap::Keymap;
     use postbox_media::VideoThumbnailCache;
     use postbox_media::drain::media_cache_key;
-    use postbox_platform::{MockAudioBackend, MockVideoBackend, MockVideoConfig};
+    use postbox_platform::{
+        MockAudioBackend, MockVideoBackend, MockVideoConfig, PlatformError, VideoAudioChunk,
+        VideoMetadata,
+    };
     use postbox_store::{MediaCacheEntry, Store};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1224,6 +1464,7 @@ mod desktop_tests {
 
         let mock = MockVideoBackend::with_config(video_config);
         let audio = Arc::new(MockAudioBackend::new());
+        audio.set_render_buffer_frames(9_600);
         let launch_ctx = PostboxLaunchContext {
             store,
             keymap: Keymap::postbox_defaults(),
@@ -1555,13 +1796,212 @@ mod desktop_tests {
                     assert!(!player.is_at_end());
                     assert!(player.position_ms >= VIDEO_PLAYER_TICK_MS);
                     assert!(player.position_ms < 5_000);
-                    assert!(player.frames_presented >= 2);
+                    assert!(player.frames_presented >= 1);
+                    assert!(player.frame_pts_ms <= player.position_ms);
                     this.close_video_player_ui(window, cx);
                 });
             })
             .unwrap();
             std::fs::remove_dir_all(&h.data_dir).unwrap();
         }
+    }
+
+    #[gpui_kit::test]
+    fn buffered_audio_clock_advances_only_as_the_device_plays(cx: &mut TestAppContext) {
+        let h = open_harness_with(
+            cx,
+            MockVideoConfig {
+                width: 1,
+                height: 1,
+                ..MockVideoConfig::default()
+            },
+        );
+        cx.update_window(h.handle.into(), |_, window, cx| {
+            h.shell.update(cx, |this, cx| {
+                assert!(this.open_video_player_for("vid1", window, cx));
+                let start = this.now_ms();
+                assert_eq!(this.vm.video_player().unwrap().position_ms, 0);
+                assert_eq!(h.audio.render_snapshots()[0].padding_frames, 5_760);
+                for step in 1..=10 {
+                    h.audio.advance_render_ms(16);
+                    this.pump_video_player(start + step * 16, false, window, cx);
+                    let player = this.vm.video_player().unwrap();
+                    assert_eq!(player.position_ms, step * 16);
+                    let snapshot = &h.audio.render_snapshots()[0];
+                    assert!(snapshot.padding_frames >= 5_760);
+                    assert!(snapshot.padding_frames < 6_720);
+                    assert_eq!(
+                        snapshot.samples.len() / 2 - snapshot.padding_frames,
+                        step as usize * 768,
+                    );
+                }
+                this.close_video_player_ui(window, cx);
+            });
+        })
+        .unwrap();
+        std::fs::remove_dir_all(&h.data_dir).unwrap();
+    }
+
+    struct ThirtyFpsSession {
+        next: usize,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl VideoPlaybackSession for ThirtyFpsSession {
+        fn metadata(&self) -> VideoMetadata {
+            VideoMetadata {
+                width: 1,
+                height: 1,
+                duration_ms: 150,
+                has_audio: false,
+                hardware_accelerated: false,
+            }
+        }
+
+        fn next_video_frame(&mut self) -> Result<Option<VideoFrame>, PlatformError> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            let pts = [0, 33, 66, 100].get(self.next).copied();
+            self.next += 1;
+            Ok(pts.and_then(|pts| VideoFrame::new(1, 1, pts, vec![0, 0, 0, 255])))
+        }
+
+        fn next_audio_chunk(&mut self) -> Result<Option<VideoAudioChunk>, PlatformError> {
+            Ok(None)
+        }
+
+        fn seek_ms(&mut self, pts_ms: u64) -> Result<u64, PlatformError> {
+            self.next = 0;
+            Ok(pts_ms)
+        }
+
+        fn close(&mut self) {}
+    }
+
+    #[gpui_kit::test]
+    fn thirty_fps_frames_wait_for_their_pts_without_decode_or_upload(cx: &mut TestAppContext) {
+        let h = open_harness_with(
+            cx,
+            MockVideoConfig {
+                width: 1,
+                height: 1,
+                has_audio: false,
+                ..MockVideoConfig::default()
+            },
+        );
+        cx.update_window(h.handle.into(), |_, window, cx| {
+            h.shell.update(cx, |this, cx| {
+                assert!(this.open_video_player_for("vid1", window, cx));
+                let reads = Arc::new(AtomicUsize::new(0));
+                let runtime = this.video_runtime.as_mut().unwrap();
+                runtime.session = Box::new(ThirtyFpsSession {
+                    next: 0,
+                    reads: reads.clone(),
+                });
+                runtime.pending_frame = None;
+                let start = this.now_ms();
+                this.vm.tick_video_player(start);
+                this.vm.seek_video_to_ms(0);
+                this.pump_video_player(start, true, window, cx);
+                assert_eq!(reads.load(Ordering::Relaxed), 2);
+                let mut presentations = this.vm.video_player().unwrap().frames_presented;
+                for (tick, expected_pts, expected_reads) in [
+                    (16, 0, 2),
+                    (32, 0, 2),
+                    (33, 33, 3),
+                    (48, 33, 3),
+                    (64, 33, 3),
+                    (66, 66, 4),
+                    (80, 66, 4),
+                    (96, 66, 4),
+                ] {
+                    let before = this.vm.video_player().unwrap().frame_pts_ms;
+                    this.pump_video_player(start + tick, false, window, cx);
+                    let player = this.vm.video_player().unwrap();
+                    assert_eq!(player.frame_pts_ms, expected_pts);
+                    assert_eq!(reads.load(Ordering::Relaxed), expected_reads);
+                    if before != expected_pts {
+                        presentations += 1;
+                    }
+                    assert_eq!(player.frames_presented, presentations);
+                    let key = this
+                        .video_runtime
+                        .as_ref()
+                        .unwrap()
+                        .resident_key
+                        .as_ref()
+                        .unwrap();
+                    assert_eq!(key, &video_player_tex_key("vid1", expected_pts));
+                    assert!(this.gpu_textures.peek(key).is_some());
+                }
+                assert_eq!(
+                    this.video_runtime
+                        .as_ref()
+                        .unwrap()
+                        .pending_frame
+                        .as_ref()
+                        .unwrap()
+                        .pts_ms,
+                    100,
+                );
+                this.close_video_player_ui(window, cx);
+            });
+        })
+        .unwrap();
+        std::fs::remove_dir_all(&h.data_dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn eof_drains_audio_stops_the_timer_and_play_rewinds_the_decoder(cx: &mut TestAppContext) {
+        let h = open_harness_with(
+            cx,
+            MockVideoConfig {
+                width: 1,
+                height: 1,
+                duration_ms: 60,
+                ..MockVideoConfig::default()
+            },
+        );
+        cx.update_window(h.handle.into(), |_, window, cx| {
+            h.shell.update(cx, |this, cx| {
+                assert!(this.open_video_player_for("vid1", window, cx));
+                let start = this.now_ms();
+                for tick in [16, 32, 48] {
+                    h.audio.advance_render_ms(16);
+                    this.pump_video_player(start + tick, false, window, cx);
+                    assert!(this.vm.video_player().unwrap().playing);
+                }
+                let runtime = this.video_runtime.as_ref().unwrap();
+                assert!(runtime.video_eof);
+                assert!(runtime.audio_eof);
+                assert!(h.audio.render_snapshots()[0].padding_frames > 0);
+                h.audio.advance_render_ms(16);
+                this.pump_video_player(start + 64, false, window, cx);
+                let player = this.vm.video_player().unwrap();
+                assert!(!player.playing);
+                assert!(player.is_at_end());
+                assert!(this.video_timer_task.is_none());
+                assert!(h.audio.render_snapshots()[0].paused);
+
+                assert!(this.toggle_video_play_pause_ui(window, cx));
+                let player = this.vm.video_player().unwrap();
+                assert!(player.playing);
+                assert_eq!(player.position_ms, 0);
+                let runtime = this.video_runtime.as_ref().unwrap();
+                assert!(!runtime.video_eof);
+                assert!(!runtime.audio_eof);
+                assert!(runtime.pending_pcm.is_empty());
+                assert!(runtime.pending_frame.is_none());
+                assert_eq!(runtime.clock.frames_written, 0);
+                assert_eq!(h.audio.render_snapshots()[0].reset_count, 1);
+                let now = this.now_ms();
+                this.pump_video_player(now, false, window, cx);
+                assert_eq!(this.vm.video_player().unwrap().frame_pts_ms, 0);
+                assert!(this.video_timer_task.is_some());
+                this.close_video_player_ui(window, cx);
+            });
+        })
+        .unwrap();
+        std::fs::remove_dir_all(&h.data_dir).unwrap();
     }
 
     #[gpui_kit::test]
@@ -1578,7 +2018,8 @@ mod desktop_tests {
                 assert!(!player.playing);
                 assert_eq!(player.position_ms, 30_000);
                 let frame_interval_ms = 1_000 / postbox_platform::video::MOCK_FPS;
-                assert!((30_000..30_000 + frame_interval_ms).contains(&player.frame_pts_ms));
+                assert!(player.frame_pts_ms <= 30_000);
+                assert!(30_000 - player.frame_pts_ms < frame_interval_ms);
                 assert!(player.frames_presented > before);
                 let key = this
                     .video_runtime
@@ -1590,9 +2031,53 @@ mod desktop_tests {
                 assert_eq!(key, &video_player_tex_key("vid1", player.frame_pts_ms));
                 assert!(this.gpu_textures.peek(key).is_some());
                 assert!(this.video_timer_task.is_none());
+                let snapshots = h.audio.render_snapshots();
+                assert!(
+                    snapshots[0].paused,
+                    "paused seek must pause WASAPI after reset"
+                );
+                assert_eq!(snapshots[0].reset_count, 1);
+                assert_eq!(snapshots[0].padding_frames, 0);
             });
             window.render_frame(cx);
             assert!(window.try_find("video-player-frame-placeholder").is_none());
+        })
+        .unwrap();
+        std::fs::remove_dir_all(&h.data_dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn unmuting_while_paused_clears_stale_decode_state_and_keeps_audio_paused(
+        cx: &mut TestAppContext,
+    ) {
+        let h = open_harness(cx);
+        cx.update_window(h.handle.into(), |_, window, cx| {
+            h.shell.update(cx, |this, cx| {
+                assert!(this.open_video_player_for("vid1", window, cx));
+                assert!(this.toggle_video_play_pause_ui(window, cx));
+                assert!(this.toggle_video_mute_ui(cx));
+                let position = this.vm.video_player().unwrap().position_ms;
+                let runtime = this.video_runtime.as_mut().unwrap();
+                runtime.pending_pcm = vec![0.1; 8];
+                runtime.pending_pcm_offset = 2;
+                runtime.audio_eof = true;
+                runtime.video_eof = true;
+                assert!(runtime.pending_frame.is_some());
+                assert!(this.toggle_video_mute_ui(cx));
+                let runtime = this.video_runtime.as_ref().unwrap();
+                assert!(runtime.pending_pcm.is_empty());
+                assert_eq!(runtime.pending_pcm_offset, 0);
+                assert!(runtime.pending_frame.is_none());
+                assert!(!runtime.audio_eof);
+                assert!(!runtime.video_eof);
+                assert_eq!(runtime.clock.base_ms, position);
+                assert_eq!(runtime.clock.frames_written, 0);
+                assert!(!this.vm.video_player().unwrap().playing);
+                assert!(h.audio.render_snapshots()[0].paused);
+                assert_eq!(h.audio.render_snapshots()[0].padding_frames, 0);
+                assert!(this.video_timer_task.is_none());
+                this.close_video_player_ui(window, cx);
+            });
         })
         .unwrap();
         std::fs::remove_dir_all(&h.data_dir).unwrap();
@@ -1674,6 +2159,7 @@ mod desktop_tests {
 
         // Pump a few ticks: PCM reaches the render stream and the audio clock drives the clock.
         for step in 1..=4u64 {
+            h.audio.advance_render_ms(20);
             cx.update_window(h.handle.into(), |_, window, cx| {
                 h.shell.update(cx, |this, cx| {
                     this.pump_video_player(step * 20, false, window, cx)

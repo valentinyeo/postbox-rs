@@ -7477,7 +7477,10 @@ mod desktop_tests {
             assert_eq!(vm.reply_to_msg_id(), Some("m1"));
             assert_eq!(vm.focus(), FocusTarget::Composer);
             let (sender, snippet) = vm.reply_preview_target().unwrap();
-            assert_eq!((sender.as_str(), snippet.as_str()), ("Alice", "Hello from Alice"));
+            assert_eq!(
+                (sender.as_str(), snippet.as_str()),
+                ("Alice", "Hello from Alice")
+            );
             window.render_frame(cx);
             assert!(window.try_find("composer-reply-preview").is_some());
             window.click("composer-reply-cancel-btn", cx);

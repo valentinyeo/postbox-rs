@@ -4880,7 +4880,10 @@ mod tests {
 
         vm.reply_to_msg_id = Some("not-loaded".into());
         let (sender, snippet) = vm.reply_preview_target().unwrap();
-        assert_eq!((sender.as_str(), snippet.as_str()), ("message", "not-loaded"));
+        assert_eq!(
+            (sender.as_str(), snippet.as_str()),
+            ("message", "not-loaded")
+        );
 
         vm.cancel_reply();
         assert_eq!(vm.reply_preview_target(), None);

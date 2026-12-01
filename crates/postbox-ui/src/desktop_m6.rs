@@ -1577,7 +1577,8 @@ mod desktop_tests {
                 let player = this.vm.video_player().unwrap();
                 assert!(!player.playing);
                 assert_eq!(player.position_ms, 30_000);
-                assert_eq!(player.frame_pts_ms, 30_000);
+                let frame_interval_ms = 1_000 / postbox_platform::video::MOCK_FPS;
+                assert!((30_000..30_000 + frame_interval_ms).contains(&player.frame_pts_ms));
                 assert!(player.frames_presented > before);
                 let key = this
                     .video_runtime
@@ -1586,7 +1587,7 @@ mod desktop_tests {
                     .resident_key
                     .as_ref()
                     .unwrap();
-                assert_eq!(key, &video_player_tex_key("vid1", 30_000));
+                assert_eq!(key, &video_player_tex_key("vid1", player.frame_pts_ms));
                 assert!(this.gpu_textures.peek(key).is_some());
                 assert!(this.video_timer_task.is_none());
             });

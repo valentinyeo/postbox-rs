@@ -45,6 +45,7 @@ pub enum PaletteCommand {
     ToggleArchivedOnlyView,
     ArchiveOrUnarchiveSelected { expected_archived: bool },
     KeepSelectedArchived,
+    UndoArchive,
     ReplyToSelected,
     ResendFailedMessage,
     DeleteMessageForEveryone,
@@ -363,6 +364,8 @@ pub struct PaletteCatalogContext<'a> {
     pub selected_chat: Option<&'a Chat>,
     pub selected_message: Option<&'a Message>,
     pub bulk_selected_count: usize,
+    /// PORU-47: an archive is waiting to be taken back.
+    pub can_undo_archive: bool,
     pub marked_messages_count: usize,
     /// Milestone 7: the update command reads as state ("Postbox is up to date") once a check
     /// has run.
@@ -657,6 +660,13 @@ pub fn build_palette_items(ctx: &PaletteCatalogContext<'_>) -> Vec<PaletteEntry>
         Some("Ctrl+Shift+E"),
         PaletteCommand::KeepSelectedArchived,
     ));
+    if ctx.can_undo_archive {
+        items.push(cmd_entry(
+            "Undo last archive",
+            Some("Ctrl+Z"),
+            PaletteCommand::UndoArchive,
+        ));
+    }
 
     items.push(cmd_entry(
         "Reply to selected message",
@@ -1095,6 +1105,7 @@ mod tests {
             selected_chat: None,
             selected_message: None,
             bulk_selected_count: 0,
+            can_undo_archive: false,
             marked_messages_count: 0,
             update_label: "Check for updates now",
             restart_label: None,
@@ -1146,6 +1157,7 @@ mod tests {
             selected_chat: None,
             selected_message: None,
             bulk_selected_count: 0,
+            can_undo_archive: false,
             marked_messages_count: 0,
             update_label: "Check for updates now",
             restart_label: None,
@@ -1194,6 +1206,7 @@ mod tests {
             selected_chat: None,
             selected_message: None,
             bulk_selected_count: 0,
+            can_undo_archive: false,
             marked_messages_count: 0,
             update_label: "Check for updates now",
             restart_label: None,
@@ -1290,6 +1303,24 @@ mod tests {
     }
 
     #[test]
+    fn undo_last_archive_is_listed_only_while_an_archive_can_be_undone() {
+        let hub_status = HubConnectionStatus::Connected {
+            url: "https://hub.example".into(),
+            last_event_id: Some(1),
+        };
+        let mut ctx = catalog_ctx(&hub_status);
+        let undo = PaletteEntryKind::Command(PaletteCommand::UndoArchive);
+        let items = build_palette_items(&ctx);
+        assert!(!items.iter().any(|entry| entry.kind == undo));
+
+        ctx.can_undo_archive = true;
+        let items = build_palette_items(&ctx);
+        let entry = items.iter().find(|entry| entry.kind == undo).unwrap();
+        assert_eq!(entry.label, "Undo last archive");
+        assert_eq!(entry.shortcut.as_deref(), Some("Ctrl+Z"));
+    }
+
+    #[test]
     fn non_empty_query_ranks_chats_above_messages_above_commands() {
         let hub_status = HubConnectionStatus::Connected {
             url: "https://hub.example".into(),
@@ -1313,6 +1344,7 @@ mod tests {
             selected_chat: None,
             selected_message: None,
             bulk_selected_count: 0,
+            can_undo_archive: false,
             marked_messages_count: 0,
             update_label: "Check for updates now",
             restart_label: None,

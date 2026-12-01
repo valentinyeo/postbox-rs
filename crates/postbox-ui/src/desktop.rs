@@ -29,7 +29,7 @@ use gpui_kit::{
     hsla, img, px, rgb, size,
 };
 use postbox_core::threads::replies_line;
-use postbox_core::{FontScale, Provider, ThemeChoice};
+use postbox_core::{ChatKey, FontScale, Provider, ThemeChoice};
 use postbox_keymap::{Action as PbAction, Keymap, f1_shortcut_groups};
 use postbox_media::paste::PasteStageResult;
 use postbox_media::unfurl::omit_unfurled_url_from_body;
@@ -337,6 +337,8 @@ gpui_kit::actions!(
         ToggleArchived,
         ArchiveSelected,
         KeepArchivedSelected,
+        UndoArchive,
+        UndoArchiveFromComposer,
         SelectAllChats,
         Refresh,
         RestartLiveSync,
@@ -430,6 +432,7 @@ fn gpui_action_for(action: PbAction) -> Option<Box<dyn GpuiAction>> {
         PbAction::ToggleArchived => Some(Box::new(ToggleArchived)),
         PbAction::ArchiveSelected => Some(Box::new(ArchiveSelected)),
         PbAction::KeepArchivedSelected => Some(Box::new(KeepArchivedSelected)),
+        PbAction::UndoArchive => Some(Box::new(UndoArchive)),
         PbAction::SelectAllChats => Some(Box::new(SelectAllChats)),
         PbAction::Refresh => Some(Box::new(Refresh)),
         PbAction::RestartLiveSync => Some(Box::new(RestartLiveSync)),
@@ -566,6 +569,9 @@ pub fn bind_postbox_keys(cx: &mut App, keymap: &Keymap) {
             postbox_keymap::KeyContext::Composer if entry.action == PbAction::PasteImage => {
                 Some("PostboxComposer > Input")
             }
+            postbox_keymap::KeyContext::Composer if entry.action == PbAction::UndoArchive => {
+                Some("PostboxComposer > Input")
+            }
             // `Ctrl+O` must open the `Open` palette even while the user is typing, so it
             // binds below the composer's own `Input` too, which would otherwise eat it.
             postbox_keymap::KeyContext::Composer if entry.action == PbAction::OpenLinksAndMedia => {
@@ -589,8 +595,15 @@ pub fn bind_postbox_keys(cx: &mut App, keymap: &Keymap) {
             _ => None,
         };
 
+        // Inside the composer `Ctrl+Z` undoes an archive only until the user edits the text,
+        // so it gets its own action that can hand the key back to the text box's undo.
+        let desc_action: Option<Box<dyn GpuiAction>> = if entry.action == PbAction::UndoArchive {
+            Some(Box::new(UndoArchiveFromComposer))
+        } else {
+            gpui_action_for(entry.action)
+        };
         if let Some(desc_ctx) = extra_descendant_ctx
-            && let Some(desc_action) = gpui_action_for(entry.action)
+            && let Some(desc_action) = desc_action
         {
             let pred = KeyBindingContextPredicate::parse(desc_ctx)
                 .ok()
@@ -758,6 +771,11 @@ pub struct PostboxShell {
     /// Frames painted since launch, reported in `TelemetryCounters::frames_rendered`.
     pub(crate) frames_rendered: u64,
     applying_dictation_sync: bool,
+    /// PORU-47: the user typed in the composer since the last chat switch, archive or undo,
+    /// so `Ctrl+Z` there is text undo rather than archive undo.
+    composer_dirty_for_undo: bool,
+    /// Open chat and archive undo depth `composer_dirty_for_undo` was last reset for.
+    composer_undo_scope: (Option<ChatKey>, usize),
     pub(crate) reaction_retry_task: Option<Task<()>>,
     pub(crate) reaction_retry_deadline_ms: Option<u64>,
     sync_cmd_tx: Option<async_channel::Sender<SyncCommand>>,
@@ -944,6 +962,7 @@ impl PostboxShell {
                         if this.applying_dictation_sync {
                             return;
                         }
+                        this.composer_dirty_for_undo = true;
                         let (value, sel) = {
                             let st = state.read(cx);
                             (st.value().to_string(), st.selected_range())
@@ -1114,6 +1133,8 @@ impl PostboxShell {
             memory_trim_count: 0,
             frames_rendered: 0,
             applying_dictation_sync: false,
+            composer_dirty_for_undo: false,
+            composer_undo_scope: (None, 0),
             reaction_retry_task: None,
             reaction_retry_deadline_ms: None,
             sync_cmd_tx,
@@ -1322,6 +1343,14 @@ impl PostboxShell {
     }
 
     pub(crate) fn sync_after_vm_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let undo_scope = (
+            self.vm.selected_chat().map(|c| c.key.clone()),
+            self.vm.archive_undo_depth(),
+        );
+        if undo_scope != self.composer_undo_scope {
+            self.composer_undo_scope = undo_scope;
+            self.composer_dirty_for_undo = false;
+        }
         // Switching chats closes the Beeper `+` composer menu: it belongs to one composer.
         if self.composer_menu_open {
             let current = self.vm.selected_chat().map(|c| c.key.id.clone());
@@ -4811,6 +4840,24 @@ impl Render for PostboxShell {
             }))
             .on_action(cx.listener(|this, _: &KeepArchivedSelected, window, cx| {
                 this.dispatch_vm_action(PbAction::KeepArchivedSelected, window, cx);
+            }))
+            // `Z` binds on the message pane, which holds the composer: a `z` typed there must
+            // reach the text, so the action only fires from the chat list or the message list.
+            .on_action(cx.listener(|this, _: &UndoArchive, window, cx| {
+                if this.sidebar_focus.is_focused(window)
+                    || this.message_list_focus.is_focused(window)
+                {
+                    this.dispatch_vm_action(PbAction::UndoArchive, window, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &UndoArchiveFromComposer, window, cx| {
+                if this.composer_dirty_for_undo || !this.vm.can_undo_archive() {
+                    cx.propagate();
+                } else {
+                    this.dispatch_vm_action(PbAction::UndoArchive, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &SelectAllChats, window, cx| {
                 this.dispatch_vm_action(PbAction::SelectAllChats, window, cx);
@@ -12188,5 +12235,197 @@ mod desktop_tests {
         .unwrap();
 
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    // --- PORU-47: archiving opens the next chat down, and Ctrl+Z / Z takes it back ----------
+
+    fn inbox_chat(key: ChatKey, title: &str, last_msg_ts: &str) -> Chat {
+        Chat {
+            key,
+            title: title.into(),
+            is_group: false,
+            archived_local: false,
+            archived_remote: false,
+            pinned: false,
+            unread_count: 0,
+            last_msg_ts: last_msg_ts.into(),
+            last_msg_preview: format!("Hello from {title}"),
+            avatar_hash: None,
+        }
+    }
+
+    fn carol_key() -> ChatKey {
+        ChatKey::new(Provider::Whatsapp, "main", "carol@s.whatsapp.net")
+    }
+
+    /// The seeded inbox plus Carol (WhatsApp, saved draft "saved") and Dan (Slack): the list
+    /// reads Alice, Bob, Carol, Dan, and focus starts on the chat list.
+    fn open_inbox_shell(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<PostboxShell>) {
+        let ctx = seeded_launch_ctx();
+        let carol = inbox_chat(carol_key(), "Carol", "2025-01-15T10:00:00Z");
+        let dan_key = ChatKey::new(Provider::Slack, "T1", "slack:T1:C-dan");
+        let dan = inbox_chat(dan_key, "Dan", "2025-01-15T09:00:00Z");
+        ctx.store.upsert_chat(&carol, 80).unwrap();
+        ctx.store.upsert_chat(&dan, 70).unwrap();
+        let draft = postbox_core::Draft {
+            chat: carol.key,
+            text_body: "saved".into(),
+            reply_to_id: None,
+            staged_image_path: None,
+            updated_at: 100,
+        };
+        ctx.store.save_draft(&draft).unwrap();
+        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+        cx.update_window(handle.into(), |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(chat_titles(&shell, cx), ["Alice", "Bob", "Carol", "Dan"]);
+        });
+        (handle, shell)
+    }
+
+    fn chat_titles(shell: &Entity<PostboxShell>, cx: &App) -> Vec<String> {
+        let vm = &shell.read(cx).vm;
+        vm.chats().iter().map(|c| c.title.clone()).collect()
+    }
+
+    fn open_title(shell: &Entity<PostboxShell>, cx: &App) -> String {
+        shell.read(cx).vm.selected_chat().unwrap().title.clone()
+    }
+
+    fn composer_value(shell: &Entity<PostboxShell>, cx: &App) -> String {
+        shell.read(cx).composer.read(cx).value().to_string()
+    }
+
+    fn press_and_settle(cx: &mut TestAppContext, handle: WindowHandle<Root>, key: &str) {
+        cx.update_window(handle.into(), |_, window, cx| window.press(key, cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_e_in_the_composer_opens_the_next_chat_down_and_ctrl_z_brings_the_chat_back(
+        cx: &mut TestAppContext,
+    ) {
+        let (handle, shell) = open_inbox_shell(cx);
+        click_and_settle(cx, handle, "chat-row-2");
+        cx.update(|cx| assert_eq!(open_title(&shell, cx), "Carol"));
+
+        press_and_settle(cx, handle, "ctrl-e");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(chat_titles(&shell, cx), ["Alice", "Bob", "Dan"]);
+            assert_eq!(
+                open_title(&shell, cx),
+                "Dan",
+                "the next chat down opens, not the first row"
+            );
+            assert_eq!(shell.read(cx).vm.selected_chat_idx(), Some(2));
+            assert_eq!(composer_value(&shell, cx), "");
+            assert_composer_has_focus(&shell, window, cx, "archiving with Ctrl+E");
+        })
+        .unwrap();
+
+        press_and_settle(cx, handle, "ctrl-z");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(chat_titles(&shell, cx), ["Alice", "Bob", "Carol", "Dan"]);
+            assert_eq!(open_title(&shell, cx), "Carol");
+            assert_eq!(composer_value(&shell, cx), "saved", "the draft survives");
+            assert_eq!(shell.read(cx).vm.status_notice(), Some("Restored Carol"));
+            assert_composer_has_focus(&shell, window, cx, "undoing with Ctrl+Z");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn e_in_the_chat_list_opens_the_next_chat_down_and_z_restores_the_chat(
+        cx: &mut TestAppContext,
+    ) {
+        let (handle, shell) = open_inbox_shell(cx);
+        press_and_settle(cx, handle, "j");
+        cx.update(|cx| assert_eq!(open_title(&shell, cx), "Bob"));
+
+        press_and_settle(cx, handle, "e");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let this = shell.read(cx);
+            assert_eq!(chat_titles(&shell, cx), ["Alice", "Carol", "Dan"]);
+            assert_eq!(open_title(&shell, cx), "Carol");
+            assert_eq!(this.vm.focus(), FocusTarget::ChatList);
+            assert!(
+                this.sidebar_focus.is_focused(window),
+                "the chat list keeps focus"
+            );
+        })
+        .unwrap();
+
+        press_and_settle(cx, handle, "z");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let this = shell.read(cx);
+            assert_eq!(chat_titles(&shell, cx), ["Alice", "Bob", "Carol", "Dan"]);
+            assert_eq!(open_title(&shell, cx), "Bob");
+            assert!(this.sidebar_focus.is_focused(window));
+            assert_eq!(
+                composer_value(&shell, cx),
+                "",
+                "z never reaches the composer"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_z_in_the_composer_undoes_the_archive_only_until_the_user_types(
+        cx: &mut TestAppContext,
+    ) {
+        let (handle, shell) = open_inbox_shell(cx);
+        click_and_settle(cx, handle, "chat-row-1");
+        press_and_settle(cx, handle, "ctrl-e");
+        cx.update(|cx| {
+            assert_eq!(open_title(&shell, cx), "Carol");
+            assert_eq!(composer_value(&shell, cx), "saved");
+        });
+
+        // Carol's saved draft is untouched, so Ctrl+Z still undoes the archive.
+        press_and_settle(cx, handle, "ctrl-z");
+        cx.update(|cx| {
+            assert_eq!(chat_titles(&shell, cx), ["Alice", "Bob", "Carol", "Dan"]);
+            assert_eq!(open_title(&shell, cx), "Bob");
+            let vm = &shell.read(cx).vm;
+            assert_eq!(vm.draft_for_chat(&carol_key()).unwrap().text_body, "saved");
+        });
+
+        // Once the user edits the draft, `z` types and Ctrl+Z is the text box's own undo.
+        press_and_settle(cx, handle, "ctrl-e");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.input("hello", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        press_and_settle(cx, handle, "z");
+        cx.update(|cx| {
+            assert_eq!(composer_value(&shell, cx), "savedhelloz");
+            assert_eq!(shell.read(cx).vm.composer_text(), "savedhelloz");
+            assert_eq!(chat_titles(&shell, cx), ["Alice", "Carol", "Dan"]);
+        });
+
+        press_and_settle(cx, handle, "ctrl-z");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                chat_titles(&shell, cx),
+                ["Alice", "Carol", "Dan"],
+                "Bob stays archived"
+            );
+            let text = composer_value(&shell, cx);
+            assert_ne!(text, "savedhelloz", "the text box undid the typing");
+            assert!(text.starts_with("saved"));
+            assert_composer_has_focus(&shell, window, cx, "text undo");
+        })
+        .unwrap();
     }
 }

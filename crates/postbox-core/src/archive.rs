@@ -458,6 +458,23 @@ impl ArchiveTable {
         self.set_local_archived(key, true, "", false)
     }
 
+    /// Puts back `entry` exactly as an earlier snapshot recorded it, replacing the current
+    /// entry for its chat. Undoing an archive uses this.
+    pub fn restore(&mut self, entry: ArchiveEntry) -> bool {
+        if !Self::valid_key(&entry.key) {
+            return false;
+        }
+        if let Some(idx) = self.find_idx(&entry.key) {
+            self.entries[idx] = entry;
+            return true;
+        }
+        if self.entries.len() >= MAX_ARCHIVE_ENTRIES && !self.reclaim_phone() {
+            return false;
+        }
+        self.entries.push(entry);
+        true
+    }
+
     /// `archive_rules.zig:269-283`: observes a phone/provider-archived WhatsApp chat (never reclaims!).
     pub fn observe_phone(&mut self, key: &ChatKey, ts: &str) -> bool {
         if ts.is_empty() || !Self::valid_key(key) {
@@ -885,6 +902,25 @@ impl ArchivePendingState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_puts_back_the_exact_snapshot_over_a_later_archive() {
+        let chat = ChatKey::new(Provider::Whatsapp, "personal", "123@s.whatsapp.net");
+        let mut table = ArchiveTable::new();
+        assert!(table.return_to_inbox(&chat));
+        let before = table.get(&chat).cloned().unwrap();
+
+        assert!(table.archive(&chat, "2026-11-26T10:00:00Z", true));
+        assert!(table.is_archived(&chat, false));
+        assert!(table.restore(before.clone()));
+        assert_eq!(table.get(&chat), Some(&before));
+        assert!(!table.is_archived(&chat, true));
+        assert_eq!(table.len(), 1);
+
+        table.remove(&chat);
+        assert!(table.restore(before.clone()));
+        assert_eq!(table.get(&chat), Some(&before));
+    }
 
     #[test]
     fn igsh_902_resurface_ignores_from_me_and_reactions_and_respects_keep() {

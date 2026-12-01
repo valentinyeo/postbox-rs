@@ -1,3 +1,5 @@
+mod archive_undo;
+
 use crate::geometry::RowGeometry;
 use crate::m3::M3State;
 use crate::m4::M4State;
@@ -231,6 +233,8 @@ pub struct PostboxViewModel {
     replies_fold_by_chat: BTreeMap<ChatKey, bool>,
 
     pub(crate) archive_table: ArchiveTable,
+    /// PORU-47: archives `Ctrl+Z` / `Z` can take back, newest last.
+    archive_undo_stack: Vec<archive_undo::ArchiveUndoEntry>,
     read_state: ReadState,
     pending_reads: PendingReadQueue,
     user_viewed: bool,
@@ -348,6 +352,7 @@ impl PostboxViewModel {
             slack_threads_by_account: BTreeMap::new(),
             replies_fold_by_chat: BTreeMap::new(),
             archive_table,
+            archive_undo_stack: Vec::new(),
             read_state,
             pending_reads,
             user_viewed: false,
@@ -1290,6 +1295,12 @@ impl PostboxViewModel {
     }
 
     pub fn refresh_chats(&mut self) {
+        self.refresh_chats_preferring(None);
+    }
+
+    /// Reloads the chat list. When the selected chat left the list, `preferred` is opened
+    /// instead of the first row, and remembered as this view's selection.
+    fn refresh_chats_preferring(&mut self, preferred: Option<ChatKey>) {
         let prev_key = self.selected_chat().map(|c| c.key.clone());
         let view = self.active_view.clone().unwrap_or(ViewTab::CombinedInbox);
         let include_archived = self.show_archived_inline();
@@ -1322,20 +1333,26 @@ impl PostboxViewModel {
             .or_else(|| self.store.get_view_selected_chat(&view_key).ok().flatten());
 
         let fallback = (!self.chats.is_empty()).then_some(0);
-        let new_idx = prev_key
+        let position = |key: &ChatKey| self.chats.iter().position(|c| &c.key == key);
+        let prev_idx = prev_key.as_ref().and_then(position);
+        let preferred_idx = preferred
             .as_ref()
-            .and_then(|key| self.chats.iter().position(|c| &c.key == key))
-            .or_else(|| {
-                remembered
-                    .as_ref()
-                    .and_then(|key| self.chats.iter().position(|c| &c.key == key))
-            })
+            .and_then(position)
+            .filter(|_| prev_idx.is_none());
+        let new_idx = prev_idx
+            .or(preferred_idx)
+            .or_else(|| remembered.as_ref().and_then(position))
             .or(fallback);
 
         let chat_changed =
             new_idx.and_then(|i| self.chats.get(i)).map(|c| &c.key) != prev_key.as_ref();
 
         self.selected_chat_idx = new_idx;
+        if let Some(key) = preferred.filter(|_| preferred_idx.is_some()) {
+            let _ = self.store.set_view_selected_chat(&view_key, Some(&key));
+            self.view_selected_chat.insert(view_key, key);
+            self.scroll_to_latest_pending = true;
+        }
         if chat_changed {
             self.cancel_voice_recording_on_chat_switch();
             self.m4.pending_auto_advance = None;
@@ -1864,42 +1881,12 @@ impl PostboxViewModel {
     }
 
     pub fn archive_selected(&mut self) {
-        let now_s = now_epoch_secs();
-        let now_ms = now_epoch_millis();
         self.user_viewed = false;
-
         if !self.bulk_selected.is_empty() {
-            let keys: Vec<ChatKey> = self.bulk_selected.iter().cloned().collect();
-            let mut wake_wa = false;
-            for key in &keys {
-                if let Ok(Some(mut chat)) = self.store.get_chat(key) {
-                    let baseline = archive_baseline(&chat.last_msg_ts, now_s);
-                    self.archive_table.archive(key, &baseline, false);
-                    chat.archived_local = true;
-                    let _ = self.store.upsert_chat(&chat, now_s);
-                    if let Some(entry) = self.archive_table.get(key) {
-                        let _ = self.store.upsert_archive_entry(entry);
-                    }
-                    if key.provider == Provider::Whatsapp {
-                        let _ = self.store.enqueue_pending_archive(
-                            key,
-                            PendingArchiveIntent::ArchivePending,
-                            now_ms,
-                        );
-                        wake_wa = true;
-                    }
-                }
-            }
-            let count = keys.len();
-            self.bulk_selected.clear();
-            self.refresh_chats();
-            if wake_wa {
-                self.emit_sync_command(SyncCommand::WakeArchive);
-            }
+            let count = self.archive_bulk_selected(false);
             self.status_notice = Some(format!("Archived {count} chats"));
             return;
         }
-
         let Some(chat) = self.selected_chat().cloned() else {
             return;
         };
@@ -1909,24 +1896,107 @@ impl PostboxViewModel {
     /// Archives or unarchives one chat by key, so the sidebar right-click menu acts on the row
     /// it was opened over even when another row is selected.
     pub fn toggle_chat_archive(&mut self, key: &ChatKey) {
-        let now_s = now_epoch_secs();
-        let now_ms = now_epoch_millis();
         self.user_viewed = false;
+        let Some(mut chat) = self.chat_by_key(key) else {
+            return;
+        };
+        if !(self.show_archived_only || chat.is_archived()) {
+            let title = chat.title.clone();
+            self.archive_chats(vec![chat], false);
+            self.status_notice = Some(format!("Archived {title}"));
+            return;
+        }
 
-        let Some(mut chat) = self
-            .store
+        let now_ms = now_epoch_millis();
+        if chat.key.provider == Provider::Whatsapp {
+            self.archive_table.return_to_inbox(&chat.key);
+            if let Some(entry) = self.archive_table.get(&chat.key) {
+                let _ = self.store.upsert_archive_entry(entry);
+            }
+            let _ = self.store.enqueue_pending_archive(
+                &chat.key,
+                PendingArchiveIntent::UnarchivePending,
+                now_ms,
+            );
+            self.emit_sync_command(SyncCommand::WakeArchive);
+        } else if chat.archived_remote {
+            self.archive_table.set_local_unarchived(&chat.key);
+            if let Some(entry) = self.archive_table.get(&chat.key) {
+                let _ = self.store.upsert_archive_entry(entry);
+            }
+        } else {
+            self.archive_table.remove(&chat.key);
+            let _ = self.store.delete_archive_entry(&chat.key);
+        }
+        chat.archived_local = false;
+        chat.archived_remote = false;
+
+        let _ = self.store.upsert_chat(&chat, now_epoch_secs());
+        self.refresh_chats();
+        self.status_notice = Some(format!("Unarchived {}", chat.title));
+    }
+
+    pub fn keep_archived_selected(&mut self) {
+        self.user_viewed = false;
+        if !self.bulk_selected.is_empty() {
+            let count = self.archive_bulk_selected(true);
+            self.status_notice = Some(format!("Kept {count} chats archived"));
+            return;
+        }
+        let Some(chat) = self.selected_chat().cloned() else {
+            return;
+        };
+        self.keep_chat_archived(&chat.key);
+    }
+
+    /// Archives one chat forever by key: new incoming messages never resurface it.
+    pub fn keep_chat_archived(&mut self, key: &ChatKey) {
+        self.user_viewed = false;
+        let Some(chat) = self.chat_by_key(key) else {
+            return;
+        };
+        let title = chat.title.clone();
+        self.archive_chats(vec![chat], true);
+        self.status_notice = Some(format!("Kept {title} archived"));
+    }
+
+    fn chat_by_key(&self, key: &ChatKey) -> Option<Chat> {
+        self.store
             .get_chat(key)
             .ok()
             .flatten()
             .or_else(|| self.chats.iter().find(|c| &c.key == key).cloned())
-        else {
-            return;
-        };
-        let next_archived = !(self.show_archived_only || chat.is_archived());
-        if next_archived {
+    }
+
+    /// Archives every bulk-selected chat and clears the selection. Returns how many were
+    /// selected.
+    fn archive_bulk_selected(&mut self, keep: bool) -> usize {
+        let keys = std::mem::take(&mut self.bulk_selected);
+        let chats = keys
+            .iter()
+            .filter_map(|key| self.store.get_chat(key).ok().flatten())
+            .collect();
+        self.archive_chats(chats, keep);
+        keys.len()
+    }
+
+    /// Archives `chats` as one undo step. When the open chat leaves the list, the next chat
+    /// down opens in its place (PORU-47), never the first row.
+    fn archive_chats(&mut self, chats: Vec<Chat>, keep: bool) {
+        let now_s = now_epoch_secs();
+        let now_ms = now_epoch_millis();
+        let keys: Vec<ChatKey> = chats.iter().map(|c| c.key.clone()).collect();
+        let next = self.next_chat_after_archive(&keys);
+        // Undo reopens this chat, so its unsent text must survive the switch away.
+        self.persist_active_draft();
+        self.record_archive_undo(&chats);
+
+        let mut wake_wa = false;
+        for mut chat in chats {
             let baseline = archive_baseline(&chat.last_msg_ts, now_s);
-            self.archive_table.archive(&chat.key, &baseline, false);
+            self.archive_table.archive(&chat.key, &baseline, keep);
             chat.archived_local = true;
+            let _ = self.store.upsert_chat(&chat, now_s);
             if let Some(entry) = self.archive_table.get(&chat.key) {
                 let _ = self.store.upsert_archive_entry(entry);
             }
@@ -1936,117 +2006,28 @@ impl PostboxViewModel {
                     PendingArchiveIntent::ArchivePending,
                     now_ms,
                 );
-                self.emit_sync_command(SyncCommand::WakeArchive);
+                wake_wa = true;
             }
-        } else {
-            if chat.key.provider == Provider::Whatsapp {
-                self.archive_table.return_to_inbox(&chat.key);
-                if let Some(entry) = self.archive_table.get(&chat.key) {
-                    let _ = self.store.upsert_archive_entry(entry);
-                }
-                let _ = self.store.enqueue_pending_archive(
-                    &chat.key,
-                    PendingArchiveIntent::UnarchivePending,
-                    now_ms,
-                );
-                self.emit_sync_command(SyncCommand::WakeArchive);
-            } else if chat.archived_remote {
-                self.archive_table.set_local_unarchived(&chat.key);
-                if let Some(entry) = self.archive_table.get(&chat.key) {
-                    let _ = self.store.upsert_archive_entry(entry);
-                }
-            } else {
-                self.archive_table.remove(&chat.key);
-                let _ = self.store.delete_archive_entry(&chat.key);
-            }
-            chat.archived_local = false;
-            chat.archived_remote = false;
         }
-
-        let _ = self.store.upsert_chat(&chat, now_s);
-        self.refresh_chats();
-        self.status_notice = Some(if next_archived {
-            format!("Archived {}", chat.title)
-        } else {
-            format!("Unarchived {}", chat.title)
-        });
-    }
-
-    pub fn keep_archived_selected(&mut self) {
-        let now_s = now_epoch_secs();
-        let now_ms = now_epoch_millis();
-        self.user_viewed = false;
-
-        if !self.bulk_selected.is_empty() {
-            let keys: Vec<ChatKey> = self.bulk_selected.iter().cloned().collect();
-            let mut wake_wa = false;
-            for key in &keys {
-                if let Ok(Some(mut chat)) = self.store.get_chat(key) {
-                    let baseline = archive_baseline(&chat.last_msg_ts, now_s);
-                    self.archive_table.archive(key, &baseline, true);
-                    chat.archived_local = true;
-                    let _ = self.store.upsert_chat(&chat, now_s);
-                    if let Some(entry) = self.archive_table.get(key) {
-                        let _ = self.store.upsert_archive_entry(entry);
-                    }
-                    if key.provider == Provider::Whatsapp {
-                        let _ = self.store.enqueue_pending_archive(
-                            key,
-                            PendingArchiveIntent::ArchivePending,
-                            now_ms,
-                        );
-                        wake_wa = true;
-                    }
-                }
-            }
-            let count = keys.len();
-            self.bulk_selected.clear();
-            self.refresh_chats();
-            if wake_wa {
-                self.emit_sync_command(SyncCommand::WakeArchive);
-            }
-            self.status_notice = Some(format!("Kept {count} chats archived"));
-            return;
-        }
-
-        let Some(chat) = self.selected_chat().cloned() else {
-            return;
-        };
-        self.keep_chat_archived(&chat.key);
-    }
-
-    /// Archives one chat forever by key: new incoming messages never resurface it.
-    pub fn keep_chat_archived(&mut self, key: &ChatKey) {
-        let now_s = now_epoch_secs();
-        let now_ms = now_epoch_millis();
-        self.user_viewed = false;
-
-        let Some(mut chat) = self
-            .store
-            .get_chat(key)
-            .ok()
-            .flatten()
-            .or_else(|| self.chats.iter().find(|c| &c.key == key).cloned())
-        else {
-            return;
-        };
-        let baseline = archive_baseline(&chat.last_msg_ts, now_s);
-        self.archive_table.archive(&chat.key, &baseline, true);
-        chat.archived_local = true;
-        let _ = self.store.upsert_chat(&chat, now_s);
-        if let Some(entry) = self.archive_table.get(&chat.key) {
-            let _ = self.store.upsert_archive_entry(entry);
-        }
-        if chat.key.provider == Provider::Whatsapp {
-            let _ = self.store.enqueue_pending_archive(
-                &chat.key,
-                PendingArchiveIntent::ArchivePending,
-                now_ms,
-            );
+        if wake_wa {
             self.emit_sync_command(SyncCommand::WakeArchive);
         }
-        self.refresh_chats();
-        self.status_notice = Some(format!("Kept {} archived", chat.title));
+        self.refresh_chats_preferring(next);
+    }
+
+    /// The chat to open when `archived` leave the list: the first remaining row at or below
+    /// the open one, else the nearest remaining row above it. `None` when the open chat stays.
+    fn next_chat_after_archive(&self, archived: &[ChatKey]) -> Option<ChatKey> {
+        let idx = self.selected_chat_idx?;
+        if !archived.contains(&self.chats.get(idx)?.key) {
+            return None;
+        }
+        let remains = |chat: &&Chat| !archived.contains(&chat.key);
+        self.chats[idx..]
+            .iter()
+            .find(remains)
+            .or_else(|| self.chats[..idx].iter().rev().find(remains))
+            .map(|chat| chat.key.clone())
     }
 
     pub fn toggle_pin_selected(&mut self) {
@@ -2996,6 +2977,7 @@ impl PostboxViewModel {
             selected_chat,
             selected_message: self.selected_message(),
             bulk_selected_count: self.bulk_selected.len(),
+            can_undo_archive: self.can_undo_archive(),
             marked_messages_count: self.marked_voice_messages_count(),
             update_label: self.m7.update_label(),
             restart_label: self.m7.restart_label(),
@@ -3244,6 +3226,9 @@ impl PostboxViewModel {
                 }
             }
             PaletteCommand::KeepSelectedArchived => self.keep_archived_selected(),
+            PaletteCommand::UndoArchive => {
+                self.undo_archive();
+            }
             PaletteCommand::ReplyToSelected => self.start_reply_selected(),
             PaletteCommand::ResendFailedMessage => {
                 if !self.retry_selected_failed_message() {
@@ -3807,6 +3792,9 @@ impl PostboxViewModel {
             Action::ToggleArchived => self.toggle_archived_inline(),
             Action::ArchiveSelected => self.archive_selected(),
             Action::KeepArchivedSelected => self.keep_archived_selected(),
+            Action::UndoArchive => {
+                self.undo_archive();
+            }
             Action::SelectAllChats => self.select_all_chats(),
             Action::Refresh => self.request_hub_refresh(),
             Action::RestartLiveSync => self.request_restart_live_sync(),

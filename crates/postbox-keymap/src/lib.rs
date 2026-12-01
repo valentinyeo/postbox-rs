@@ -54,6 +54,7 @@ pub enum Action {
     ToggleArchived,
     ArchiveSelected,
     KeepArchivedSelected,
+    UndoArchive,
     SelectAllChats,
     Refresh,
     RestartLiveSync,
@@ -220,6 +221,45 @@ impl Keymap {
                 "e",
                 Action::ArchiveSelected,
                 "Archive or unarchive the selected chat",
+            ),
+            b(
+                KeyContext::ChatList,
+                "z",
+                Action::UndoArchive,
+                "Undo the last archive",
+            ),
+            b(
+                KeyContext::ChatList,
+                "ctrl-z",
+                Action::UndoArchive,
+                "Undo the last archive",
+            ),
+            b(
+                KeyContext::MessageList,
+                "z",
+                Action::UndoArchive,
+                "Undo the last archive",
+            ),
+            b(
+                KeyContext::MessageList,
+                "ctrl-z",
+                Action::UndoArchive,
+                "Undo the last archive",
+            ),
+            // Bare `z` stays off both composer contexts so the letter always types. `Ctrl+Z`
+            // undoes the archive only until the user edits the composer; the shell then hands
+            // it back to the text box's own undo.
+            b(
+                KeyContext::ComposerEmpty,
+                "ctrl-z",
+                Action::UndoArchive,
+                "Undo the last archive when the composer is empty",
+            ),
+            b(
+                KeyContext::Composer,
+                "ctrl-z",
+                Action::UndoArchive,
+                "Undo the last archive before the draft is edited",
             ),
             b(
                 KeyContext::ChatList,
@@ -1148,6 +1188,10 @@ const CHATS_SHORTCUTS: &[ShortcutEntry] = &[
         desc: "Archive chat forever",
     },
     ShortcutEntry {
+        key: "Ctrl+Z / Z",
+        desc: "Undo last archive",
+    },
+    ShortcutEntry {
         key: "Ctrl+A in the chat list or empty message box",
         desc: "Select all chats; Ctrl+E archives, Esc cancels",
     },
@@ -1971,6 +2015,36 @@ mod tests {
             Some("Archive or unarchive selected chat")
         );
     }
+
+    #[test]
+    fn z_and_ctrl_z_undo_the_last_archive_but_bare_z_still_types_in_the_composer() {
+        let map = Keymap::postbox_defaults();
+        for context in [KeyContext::ChatList, KeyContext::MessageList] {
+            for stroke in ["z", "ctrl-z"] {
+                assert_eq!(
+                    map.resolve(context, stroke),
+                    Some(Action::UndoArchive),
+                    "{stroke} in {context:?}"
+                );
+            }
+        }
+        for context in [KeyContext::ComposerEmpty, KeyContext::Composer] {
+            assert_eq!(map.resolve(context, "ctrl-z"), Some(Action::UndoArchive));
+            assert_eq!(map.resolve(context, "z"), None, "z types in {context:?}");
+        }
+
+        let chats = f1_shortcut_groups()
+            .iter()
+            .find(|group| group.name == "Chats")
+            .expect("the Chats group is listed");
+        assert!(
+            chats
+                .items
+                .iter()
+                .any(|item| item.key == "Ctrl+Z / Z" && item.desc == "Undo last archive")
+        );
+    }
+
     #[test]
     fn f1_shortcut_groups_match_six_group_catalog_without_duplicates() {
         let groups = f1_shortcut_groups();

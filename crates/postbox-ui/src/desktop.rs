@@ -381,6 +381,10 @@ gpui_kit::actions!(
         CloseLightbox,
         PrevLightboxImage,
         NextLightboxImage,
+        ZoomInLightbox,
+        ZoomOutLightbox,
+        ResetLightboxZoom,
+        DownloadLightboxImage,
         EmojiMoveUp,
         EmojiMoveDown,
         EmojiMoveLeft,
@@ -475,6 +479,10 @@ fn gpui_action_for(action: PbAction) -> Option<Box<dyn GpuiAction>> {
         PbAction::CloseLightbox => Some(Box::new(CloseLightbox)),
         PbAction::PrevLightboxImage => Some(Box::new(PrevLightboxImage)),
         PbAction::NextLightboxImage => Some(Box::new(NextLightboxImage)),
+        PbAction::ZoomInLightbox => Some(Box::new(ZoomInLightbox)),
+        PbAction::ZoomOutLightbox => Some(Box::new(ZoomOutLightbox)),
+        PbAction::ResetLightboxZoom => Some(Box::new(ResetLightboxZoom)),
+        PbAction::DownloadLightboxImage => Some(Box::new(DownloadLightboxImage)),
         PbAction::EmojiMoveUp => Some(Box::new(EmojiMoveUp)),
         PbAction::EmojiMoveDown => Some(Box::new(EmojiMoveDown)),
         PbAction::EmojiMoveLeft => Some(Box::new(EmojiMoveLeft)),
@@ -727,6 +735,12 @@ pub struct PostboxShell {
     message_list_focus: FocusHandle,
     thread_broadcast_focus: FocusHandle,
     lightbox_focus: FocusHandle,
+    /// Last pointer position of a drag that pans a zoomed lightbox photo.
+    pub(crate) lightbox_drag_origin: Option<Point<Pixels>>,
+    /// Set once that drag moves, so releasing it over the backdrop does not close the viewer.
+    pub(crate) lightbox_dragged: bool,
+    /// Wheel travel not yet turned into a zoom step: trackpads send many small deltas.
+    pub(crate) lightbox_wheel_px: f32,
     emoji_picker_focus: FocusHandle,
     giphy_picker_focus: FocusHandle,
     pub(crate) voice_record_focus: FocusHandle,
@@ -1098,6 +1112,9 @@ impl PostboxShell {
             message_list_focus,
             thread_broadcast_focus,
             lightbox_focus,
+            lightbox_drag_origin: None,
+            lightbox_dragged: false,
+            lightbox_wheel_px: 0.0,
             emoji_picker_focus,
             giphy_picker_focus,
             voice_record_focus,
@@ -1656,6 +1673,10 @@ impl PostboxShell {
             }
             // Recording and dictation capture the microphone, so every action path (tests,
             // future bindings) must honour the same inactive-window guard as the keystroke path.
+            PbAction::ZoomInLightbox => self.apply_lightbox_zoom(action, window, cx),
+            PbAction::ZoomOutLightbox => self.apply_lightbox_zoom(action, window, cx),
+            PbAction::ResetLightboxZoom => self.apply_lightbox_zoom(action, window, cx),
+            PbAction::DownloadLightboxImage => self.download_lightbox_image_ui(cx),
             PbAction::ToggleVoiceRecord => {
                 if self.vm.toggle_voice_recording(window.is_window_active()) {
                     self.sync_after_vm_change(window, cx);
@@ -5066,6 +5087,18 @@ impl Render for PostboxShell {
             .on_action(cx.listener(|this, _: &NextLightboxImage, window, cx| {
                 this.dispatch_vm_action(PbAction::NextLightboxImage, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &ZoomInLightbox, window, cx| {
+                this.dispatch_vm_action(PbAction::ZoomInLightbox, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomOutLightbox, window, cx| {
+                this.dispatch_vm_action(PbAction::ZoomOutLightbox, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ResetLightboxZoom, window, cx| {
+                this.dispatch_vm_action(PbAction::ResetLightboxZoom, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &DownloadLightboxImage, window, cx| {
+                this.dispatch_vm_action(PbAction::DownloadLightboxImage, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &EmojiMoveUp, window, cx| {
                 this.dispatch_vm_action(PbAction::EmojiMoveUp, window, cx);
             }))
@@ -5169,7 +5202,8 @@ impl Render for PostboxShell {
             root = root.child(player);
         }
 
-        if let Some(lightbox) = self.render_lightbox_overlay(&p, &self.lightbox_focus, cx) {
+        let lightbox_overlay = self.render_lightbox_overlay(&p, &self.lightbox_focus, window, cx);
+        if let Some(lightbox) = lightbox_overlay {
             root = root.child(lightbox);
         } else if let Some(emoji_picker) = self.render_emoji_picker_overlay(
             &p,
@@ -7175,6 +7209,202 @@ mod desktop_tests {
                 }
             ));
         });
+    }
+
+    fn lightbox_view(cx: &mut TestAppContext, shell: &Entity<PostboxShell>) -> (u16, i32, i32) {
+        cx.update(|cx| {
+            let lb = shell.read(cx).vm.lightbox().expect("lightbox open");
+            (lb.zoom_pct, lb.pan_x, lb.pan_y)
+        })
+    }
+
+    fn lightbox_photo_message(chat: &ChatKey, msg_id: &str, ts: &str) -> Message {
+        Message {
+            chat: chat.clone(),
+            msg_id: msg_id.into(),
+            sender_id: "alice".into(),
+            sender_name: "Alice".into(),
+            from_me: false,
+            ts: ts.into(),
+            body: String::new(),
+            reply_to_id: None,
+            reply_broadcast: false,
+            media_kind: Some(postbox_core::MediaKind::Image),
+            mime_type: Some("image/png".into()),
+            filename: Some(format!("{msg_id}.png")),
+            file_size: Some(4096),
+            reactions: vec![],
+            read_status: ReadStatus::Read,
+            deleted: false,
+        }
+    }
+
+    /// PORU-51: the photo viewer zooms from its buttons, keys, wheel and double-click, pans by
+    /// dragging, resets on the next photo, and saves the untouched original.
+    #[gpui_kit::test]
+    fn lightbox_zoom_pan_and_download(cx: &mut TestAppContext) {
+        let mut ctx = seeded_launch_ctx();
+        let alice_key = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
+        for (msg_id, ts) in [
+            ("beach", "2025-01-15T13:00:00Z"),
+            ("dunes", "2025-01-15T13:01:00Z"),
+            ("pending", "2025-01-15T13:02:00Z"),
+        ] {
+            let message = lightbox_photo_message(&alice_key, msg_id, ts);
+            ctx.store.upsert_message(&message).unwrap();
+        }
+        let data_dir = unique_desktop_test_dir("lightbox_zoom");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        // Large enough that 200% overflows the 1200x800 window, so the photo can pan.
+        let pixels = vec![90u8; 1200 * 800 * 4];
+        let png = postbox_media::paste::encode_png(1200, 800, &pixels).unwrap();
+        let photo = data_dir.join("cached-photo.png");
+        std::fs::write(&photo, &png).unwrap();
+        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                for msg_id in ["beach", "dunes"] {
+                    this.vm.apply_sync_event(SyncEvent::MediaDownloaded {
+                        chat: alice_key.clone(),
+                        msg_id: msg_id.into(),
+                        path: photo.clone(),
+                        mime_type: "image/png".into(),
+                        sha256: format!("lightbox-{msg_id}"),
+                    });
+                }
+                let now = this.now_ms();
+                assert!(this.vm.open_lightbox_for_message("beach", now));
+                this.sync_after_vm_change(window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // Feed the decoded photo straight into the LRU so the test does not depend on the
+        // off-thread decode scheduler.
+        let decoded = postbox_media::decode::decode_image_bytes(&png, 1792, 1792, false).unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                let key = crate::desktop_m3::lightbox_tex_key("beach", &photo);
+                assert!(
+                    this.gpu_textures
+                        .ensure_decoded_inserted(&key, &decoded, window, cx)
+                        .is_some()
+                );
+            });
+            window.render_frame(cx);
+            for id in [
+                "lightbox-image",
+                "lightbox-stage",
+                "lightbox-controls",
+                "lightbox-counter",
+                "lightbox-prev",
+                "lightbox-next",
+            ] {
+                assert!(window.try_find(id).is_some(), "{id} must render");
+            }
+            for (id, label) in [
+                ("lightbox-zoom-out", "Zoom out"),
+                ("lightbox-zoom-reset", "Reset zoom"),
+                ("lightbox-zoom-in", "Zoom in"),
+                ("lightbox-download", "Download photo"),
+                ("lightbox-close", "Close"),
+            ] {
+                assert_eq!(window.find(id).label(), Some(label), "{id}");
+            }
+            window.click("lightbox-zoom-in", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(lightbox_view(cx, &shell), (125, 0, 0));
+
+        // `+` zooms in. `Ctrl+=` zooms the photo, not the app font, while the viewer is open.
+        for (key, expected) in [("+", 150), ("ctrl-=", 175), ("-", 150), ("ctrl--", 125)] {
+            cx.update_window(handle.into(), |_, window, cx| window.press(key, cx))
+                .unwrap();
+            cx.run_until_parked();
+            assert_eq!(lightbox_view(cx, &shell).0, expected, "after {key}");
+        }
+        cx.update(|cx| {
+            assert_eq!(shell.read(cx).view_model().font_scale().percent(), 100);
+        });
+
+        // One wheel notch up zooms in a step, one notch down zooms back out.
+        for (lines, expected) in [(3.0, 150), (-3.0, 125)] {
+            cx.update_window(handle.into(), |_, window, cx| {
+                let delta = gpui_kit::ScrollDelta::Lines(gpui_kit::point(0.0, lines));
+                window.scroll("lightbox-stage", delta, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert_eq!(lightbox_view(cx, &shell).0, expected, "wheel {lines}");
+        }
+
+        // `0` fits the photo again; a double-click on it goes to 200% without closing.
+        cx.update_window(handle.into(), |_, window, cx| window.press("0", cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(lightbox_view(cx, &shell), (100, 0, 0));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.double_click("lightbox-image", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(lightbox_view(cx, &shell), (200, 0, 0));
+
+        // Dragging the zoomed photo pans it and does not close the viewer.
+        cx.update_window(handle.into(), |_, window, cx| {
+            let from = window.find("lightbox-stage").bounds().center();
+            let to = gpui_kit::point(from.x - px(100.0), from.y - px(50.0));
+            window.drag(from, to, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(lightbox_view(cx, &shell), (200, -100, -50));
+
+        // The next photo opens fitted and centred.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("lightbox-next", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(lightbox_view(cx, &shell), (100, 0, 0));
+
+        // Download copies the original bytes under the sender's name and confirms in the bar.
+        let downloads = data_dir.join("Downloads");
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, _| {
+                let vm = &mut this.vm;
+                let saved = vm.download_current_lightbox_image_to(&downloads);
+                assert_eq!(saved, Ok(downloads.join("dunes.png")));
+                assert_eq!(std::fs::read(downloads.join("dunes.png")).unwrap(), png);
+                let again = vm.download_current_lightbox_image_to(&downloads);
+                assert_eq!(again, Ok(downloads.join("dunes (1).png")));
+                assert_eq!(
+                    this.vm.status_notice(),
+                    Some("Saved dunes (1).png to Downloads")
+                );
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("lightbox-notice").is_some());
+        })
+        .unwrap();
+
+        // A photo that has not finished downloading says so instead of saving.
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                assert!(this.vm.lightbox_next());
+                let result = this.vm.download_current_lightbox_image_to(&downloads);
+                assert_eq!(result, Err("Image still downloading...".to_owned()));
+                let notice = this.vm.status_notice();
+                assert_eq!(notice, Some("Image still downloading..."));
+                this.sync_after_vm_change(window, cx);
+            });
+        })
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 
     #[gpui_kit::test]

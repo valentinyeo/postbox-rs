@@ -56,14 +56,20 @@ mod tests {
             "clip.mp4\0.mp4",
         ] {
             assert!(open_external_video(Path::new(path)).is_err(), "{path:?}");
-            assert!(!external_video_extension_allowed(Path::new(path)), "{path:?}");
+            assert!(
+                !external_video_extension_allowed(Path::new(path)),
+                "{path:?}"
+            );
         }
         for path in [
             "clip.MP4",
             "C:\\Users\\me\\Downloads\\talk.webm",
             "media/a.b.mov",
         ] {
-            assert!(external_video_extension_allowed(Path::new(path)), "{path:?}");
+            assert!(
+                external_video_extension_allowed(Path::new(path)),
+                "{path:?}"
+            );
         }
     }
 

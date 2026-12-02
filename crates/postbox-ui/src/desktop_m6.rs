@@ -1919,11 +1919,14 @@ mod desktop_tests {
     }
 
     /// Renders and returns the height of the picture area and whether `id` is on screen.
-    fn surface_height(cx: &mut TestAppContext, h: &Harness, id: &str) -> (f32, bool) {
+    fn surface_height(cx: &mut TestAppContext, h: &Harness, id: &'static str) -> (f32, bool) {
         cx.update_window(h.handle.into(), |_, window, cx| {
             window.render_frame(cx);
             let surface = window.find("video-surface").bounds();
-            (f32::from(surface.size.height), window.try_find(id).is_some())
+            (
+                f32::from(surface.size.height),
+                window.try_find(id).is_some(),
+            )
         })
         .unwrap()
     }
@@ -1934,7 +1937,7 @@ mod desktop_tests {
         cx.run_until_parked();
     }
 
-    fn click(cx: &mut TestAppContext, h: &Harness, id: &str) {
+    fn click(cx: &mut TestAppContext, h: &Harness, id: &'static str) {
         cx.update_window(h.handle.into(), |_, window, cx| {
             window.render_frame(cx);
             window.click(id, cx);
@@ -1998,8 +2001,8 @@ mod desktop_tests {
             window.render_frame(cx);
             let overlay = window.find("video-player-overlay").bounds();
             assert_eq!(overlay.size, gpui_kit::size(px(1200.0), px(800.0)));
-            let label = window.find("video-fullscreen").label();
-            assert_eq!(label, Some("Exit fullscreen"));
+            let fullscreen = window.find("video-fullscreen");
+            assert_eq!(fullscreen.label(), Some("Exit fullscreen"));
         })
         .unwrap();
 

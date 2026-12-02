@@ -465,10 +465,13 @@ pub fn apply_outcome(
 
     updated.phase = OutboxPhase::Held;
     updated.not_before_ms = 0;
-    if updated.ambiguous {
-        updated.failure_reason = Some("delivery unconfirmed".to_owned());
-    } else if updated.failure_reason.is_none() {
-        updated.failure_reason = Some("send failed".to_owned());
+    if updated.failure_reason.as_deref().is_none_or(str::is_empty) {
+        let fallback = if updated.ambiguous {
+            "delivery unconfirmed"
+        } else {
+            "send failed"
+        };
+        updated.failure_reason = Some(fallback.to_owned());
     }
     Some(updated)
 }
@@ -511,8 +514,20 @@ mod tests {
         assert_eq!(rec.attempts, 4);
         assert_eq!(rec.phase, OutboxPhase::Held);
         assert!(rec.ambiguous);
-        assert_eq!(rec.failure_reason.as_deref(), Some("delivery unconfirmed"));
+        // The real hub error survives an ambiguous failure so the badge can name it.
+        assert_eq!(rec.failure_reason.as_deref(), Some("timeout"));
         assert_eq!(rec.client_id, cid);
+
+        let bare = OutboxRecord::new_text(
+            format_client_id([0xcd; 16]),
+            ChatKey::new(Provider::Whatsapp, "personal", "2@s.whatsapp.net"),
+            "no detail",
+            None,
+            false,
+            2_000,
+        );
+        let held = apply_outcome(&bare, SendOutcome::Held, true, None, 3_000).unwrap();
+        assert_eq!(held.failure_reason.as_deref(), Some("delivery unconfirmed"));
     }
 
     #[test]

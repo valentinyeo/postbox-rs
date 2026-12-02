@@ -139,6 +139,20 @@ fn can_group(a: &Message, b: &Message) -> bool {
         && b.reply_to_id.is_none()
 }
 
+/// One-line failure text on a failed bubble. An ambiguous send keeps its server reason.
+pub fn failed_send_label(reason: &str, ambiguous: bool) -> String {
+    let reason = reason.trim();
+    if !ambiguous {
+        return format!("Failed: {reason} — click or press Enter to retry");
+    }
+    let generic = reason.is_empty() || reason == "delivery unconfirmed" || reason == "send failed";
+    if !generic {
+        format!("Delivery unconfirmed ({reason}) — click or press Enter to retry")
+    } else {
+        "Delivery unconfirmed — click or press Enter to retry".to_owned()
+    }
+}
+
 fn compute_read_tick_display(msg: &Message, provider: Provider, is_group: bool) -> ReadTickDisplay {
     if !msg.from_me || msg.deleted {
         return ReadTickDisplay::None;
@@ -824,5 +838,25 @@ mod tests {
     #[test]
     fn a_url_glued_to_a_word_is_not_a_link() {
         assert!(extract_links("xhttps://nope.dev").is_empty());
+    }
+
+    #[test]
+    fn ambiguous_failed_badge_names_the_server_reason() {
+        let label = failed_send_label("failed to get group members", true);
+        let head = "Delivery unconfirmed (failed to get group members)";
+        assert!(label.starts_with(head));
+        assert!(label.ends_with("click or press Enter to retry"));
+        assert_eq!(
+            failed_send_label("delivery unconfirmed", true),
+            "Delivery unconfirmed \u{2014} click or press Enter to retry"
+        );
+        assert_eq!(
+            failed_send_label("  ", true),
+            "Delivery unconfirmed \u{2014} click or press Enter to retry"
+        );
+        assert_eq!(
+            failed_send_label("boom", false),
+            "Failed: boom \u{2014} click or press Enter to retry"
+        );
     }
 }

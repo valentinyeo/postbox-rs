@@ -7,7 +7,9 @@ use crate::m6::VideoSizeStep;
 use crate::palette::PaletteMode;
 use crate::sync_bridge::{HubConnectionStatus, SyncBridge, SyncCommand, SyncEvent};
 use crate::theme::{ShadcnPalette, archived_row_color, archived_text_color};
-use crate::timeline::{OutboxBadge, ReadTickDisplay, TimelineItem, format_time_hm};
+use crate::timeline::{
+    OutboxBadge, ReadTickDisplay, TimelineItem, failed_send_label, format_time_hm,
+};
 use crate::viewmodel::{FocusTarget, PostboxLaunchContext, PostboxViewModel, SidebarChatRow};
 use crate::{BASE_FONT_PX, FONT_MONO, FONT_SANS, scaled_px};
 use gpui_kit::assets::AllAssets;
@@ -170,16 +172,21 @@ pub fn header_chat_title(chat: &postbox_core::Chat) -> String {
     }
 }
 
-/// Pill tag naming the provider and, when there is one, the account workspace.
-pub fn header_workspace_tag(provider: Provider, account_label: Option<&str>) -> String {
-    let name = provider_display_name(provider);
-    match account_label
-        .map(str::trim)
-        .filter(|label| !label.is_empty())
-    {
-        Some(label) => format!("{name} \u{00B7} {label}"),
-        None => name.to_owned(),
+/// Pill tag naming the provider, the account workspace, and non-Slack group chats.
+pub fn header_workspace_tag(
+    provider: Provider,
+    account_label: Option<&str>,
+    is_group: bool,
+) -> String {
+    let mut tag = provider_display_name(provider).to_owned();
+    if let Some(label) = account_label.map(str::trim).filter(|label| !label.is_empty()) {
+        tag.push_str(" \u{00B7} ");
+        tag.push_str(label);
     }
+    if is_group && provider != Provider::Slack {
+        tag.push_str(" \u{00B7} Group");
+    }
+    tag
 }
 
 /// Sub-label per rail tab: `None` when the provider appears once, else a distinct short tag.
@@ -2750,11 +2757,7 @@ impl PostboxShell {
                             );
                         }
                         OutboxBadge::Failed { reason, ambiguous } => {
-                            let label = if *ambiguous {
-                                "Delivery unconfirmed — click or press Enter to retry".to_owned()
-                            } else {
-                                format!("Failed: {reason} — click or press Enter to retry")
-                            };
+                            let label = failed_send_label(reason, *ambiguous);
                             let retry_id = message.msg_id.clone();
                             let shell_retry = shell.clone();
                             content_children.push(
@@ -3483,9 +3486,11 @@ impl PostboxShell {
             None => "Combined inbox".to_owned(),
         };
         let tag = match chat.as_ref() {
-            Some(chat) => {
-                header_workspace_tag(chat.key.provider, self.vm.selected_chat_account_label())
-            }
+            Some(chat) => header_workspace_tag(
+                chat.key.provider,
+                self.vm.selected_chat_account_label(),
+                chat.is_group,
+            ),
             None => self
                 .vm
                 .active_view()
@@ -5443,12 +5448,32 @@ mod radius_tests {
         assert_eq!(header_chat_title(&whatsapp), "BOSNA Imbi\u{00DF}");
         assert!(!is_slack_channel(&whatsapp));
         assert_eq!(
-            header_workspace_tag(Provider::Whatsapp, Some("Work")),
+            header_workspace_tag(Provider::Whatsapp, Some("Work"), false),
             "WhatsApp \u{00B7} Work"
         );
         // No account label, no dangling separator.
-        assert_eq!(header_workspace_tag(Provider::Whatsapp, None), "WhatsApp");
-        assert_eq!(header_workspace_tag(Provider::Slack, Some("  ")), "Slack");
+        assert_eq!(
+            header_workspace_tag(Provider::Whatsapp, None, false),
+            "WhatsApp"
+        );
+        assert_eq!(
+            header_workspace_tag(Provider::Slack, Some("  "), false),
+            "Slack"
+        );
+
+        // Non-Slack groups say so in the pill; a Slack channel is already `#name`.
+        assert_eq!(
+            header_workspace_tag(Provider::Whatsapp, Some("Work"), true),
+            "WhatsApp \u{00B7} Work \u{00B7} Group"
+        );
+        assert_eq!(
+            header_workspace_tag(Provider::Whatsapp, None, true),
+            "WhatsApp \u{00B7} Group"
+        );
+        assert_eq!(
+            header_workspace_tag(Provider::Slack, Some("Acme"), true),
+            "Slack \u{00B7} Acme"
+        );
 
         // Slack channels carry the `#` prefix the wireframe shows.
         let mut channel = whatsapp.clone();
@@ -6196,7 +6221,11 @@ mod desktop_tests {
             let chat = vm.selected_chat().unwrap();
             assert_eq!(header_chat_title(chat), "Bob");
             assert_eq!(
-                header_workspace_tag(chat.key.provider, vm.selected_chat_account_label()),
+                header_workspace_tag(
+                    chat.key.provider,
+                    vm.selected_chat_account_label(),
+                    chat.is_group
+                ),
                 "Slack \u{00B7} Acme Slack"
             );
             assert_eq!(vm.window_title(), "Bob - Postbox v0.1.0");

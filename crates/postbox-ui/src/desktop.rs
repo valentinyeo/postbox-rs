@@ -179,7 +179,10 @@ pub fn header_workspace_tag(
     is_group: bool,
 ) -> String {
     let mut tag = provider_display_name(provider).to_owned();
-    if let Some(label) = account_label.map(str::trim).filter(|label| !label.is_empty()) {
+    if let Some(label) = account_label
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+    {
         tag.push_str(" \u{00B7} ");
         tag.push_str(label);
     }

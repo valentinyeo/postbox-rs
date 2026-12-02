@@ -3536,7 +3536,10 @@ mod tests {
                             })
                             .unwrap_or_else(|| "00000000000000000000000000000000".to_owned());
                         if let Some(template) = g.send_reply_template.clone() {
-                            (g.send_status.unwrap_or(200), template.replace("{cid}", &cid))
+                            (
+                                g.send_status.unwrap_or(200),
+                                template.replace("{cid}", &cid),
+                            )
                         } else {
                             (
                                 200,

@@ -49,8 +49,19 @@ use postbox_platform::{ClipboardPayload, PlatformError, open_external_image};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+/// The text box a composer popup completes into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposerTarget {
+    Main,
+    Thread,
+}
+
+/// How many workspace senders a Slack mention roster keeps.
+const MAX_WORKSPACE_MENTION_SENDERS: usize = 500;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MentionPopupState {
+    pub target: ComposerTarget,
     pub span: MentionSpan,
     pub matches: Vec<MentionMatch>,
     pub selected: usize,
@@ -58,6 +69,7 @@ pub struct MentionPopupState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShortcodePopupState {
+    pub target: ComposerTarget,
     pub typing: ShortcodeTyping,
     pub matches: Vec<ShortcodeMatch>,
     pub selected: usize,
@@ -87,7 +99,8 @@ pub struct M3State {
     pub pending_reactions: PendingReactionQueue,
     pub mention_popup: Option<MentionPopupState>,
     pub shortcode_popup: Option<ShortcodePopupState>,
-    pub extra_mention_candidates: Vec<MentionCandidate>,
+    /// Senders from every chat of the open Slack workspace, loaded once per chat.
+    pub workspace_mention_roster: Option<(ChatKey, Vec<MentionCandidate>)>,
     pub unfurl_ring: UnfurlRingCache,
     pub unfurl_in_flight: HashSet<(UnfurlProvider, String)>,
     pub giphy_picker: GiphyPickerState,
@@ -119,7 +132,7 @@ impl Default for M3State {
             pending_reactions: PendingReactionQueue::new(),
             mention_popup: None,
             shortcode_popup: None,
-            extra_mention_candidates: Vec::new(),
+            workspace_mention_roster: None,
             unfurl_ring: UnfurlRingCache::new(),
             unfurl_in_flight: HashSet::new(),
             giphy_picker: GiphyPickerState::default(),
@@ -1266,31 +1279,110 @@ impl PostboxViewModel {
     }
 
     pub fn has_composer_popup(&self) -> bool {
-        self.m3.mention_popup.is_some() || self.m3.shortcode_popup.is_some()
+        self.composer_popup_target().is_some()
     }
 
-    pub fn set_extra_mention_candidates(&mut self, candidates: Vec<MentionCandidate>) {
-        self.m3.extra_mention_candidates = candidates;
+    /// The text box the open `@mention` or `:shortcode:` popup belongs to.
+    pub fn composer_popup_target(&self) -> Option<ComposerTarget> {
+        self.m3
+            .mention_popup
+            .as_ref()
+            .map(|m| m.target)
+            .or_else(|| self.m3.shortcode_popup.as_ref().map(|s| s.target))
     }
 
-    /// Evaluates composer `@mention` (priority 1) and `:shortcode:` (priority 2) popups at
-    /// `caret_byte`. Closed `:code:` shortcodes auto-replace immediately (`main.zig:13041-13050`).
+    pub fn has_composer_popup_for(&self, target: ComposerTarget) -> bool {
+        self.composer_popup_target() == Some(target)
+    }
+
+    fn popup_text(&self, target: ComposerTarget) -> String {
+        match target {
+            ComposerTarget::Main => self.composer_text().to_owned(),
+            ComposerTarget::Thread => self
+                .thread_panel
+                .as_ref()
+                .map(|p| p.composer_text.clone())
+                .unwrap_or_default(),
+        }
+    }
+
+    fn popup_chat(&self, target: ComposerTarget) -> Option<ChatKey> {
+        match target {
+            ComposerTarget::Main => self.selected_chat().map(|c| c.key.clone()),
+            ComposerTarget::Thread => self.thread_panel.as_ref().map(|p| p.chat.clone()),
+        }
+    }
+
+    /// Writes a completed popup back into its text box and puts the caret after it.
+    fn set_popup_text(&mut self, target: ComposerTarget, text: String, caret: usize) {
+        match target {
+            ComposerTarget::Main => self.set_composer_text_no_popup_recursion(text),
+            ComposerTarget::Thread => {
+                self.set_thread_composer_text_no_popup_recursion(text);
+                self.m5.pending_thread_selection = Some(caret..caret);
+            }
+        }
+    }
+
+    /// People to offer after `@`: recent senders in this chat first, then, in Slack, anyone
+    /// who has posted anywhere in the workspace.
+    fn mention_roster(&mut self, chat: Option<&ChatKey>) -> Vec<MentionCandidate> {
+        let mut roster = roster_from_messages(&self.messages);
+        let Some(chat) = chat.filter(|c| c.provider == Provider::Slack) else {
+            return roster;
+        };
+        let cached = self
+            .m3
+            .workspace_mention_roster
+            .as_ref()
+            .is_some_and(|(key, _)| key == chat);
+        if !cached {
+            let senders = self
+                .store
+                .list_account_senders(chat.provider, &chat.account, MAX_WORKSPACE_MENTION_SENDERS)
+                .unwrap_or_default();
+            let workspace = senders
+                .into_iter()
+                .map(|s| MentionCandidate {
+                    display_name: if s.sender_name.is_empty() {
+                        s.sender_id.clone()
+                    } else {
+                        s.sender_name
+                    },
+                    handle: s.sender_id,
+                    in_chat: false,
+                    online: false,
+                    active: true,
+                })
+                .collect();
+            self.m3.workspace_mention_roster = Some((chat.clone(), workspace));
+        }
+        if let Some((_, workspace)) = &self.m3.workspace_mention_roster {
+            for person in workspace {
+                if !roster.iter().any(|r| r.handle == person.handle) {
+                    roster.push(person.clone());
+                }
+            }
+        }
+        roster
+    }
+
+    /// Evaluates the main composer's `@mention` and `:shortcode:` popups at `caret_byte`.
     pub fn update_composer_popups_at_caret(&mut self, caret_byte: usize) {
-        let text = self.composer_text().to_owned();
-        let provider = self
-            .selected_chat()
-            .map(|c| c.key.provider)
-            .unwrap_or(Provider::Whatsapp);
+        self.update_popups_at_caret(ComposerTarget::Main, caret_byte);
+    }
+
+    /// Evaluates `@mention` (priority 1) and `:shortcode:` (priority 2) popups for `target` at
+    /// `caret_byte`. Closed `:code:` shortcodes auto-replace immediately (`main.zig:13041-13050`).
+    pub fn update_popups_at_caret(&mut self, target: ComposerTarget, caret_byte: usize) {
+        let text = self.popup_text(target);
+        let chat = self.popup_chat(target);
+        let provider = chat.as_ref().map_or(Provider::Whatsapp, |c| c.provider);
 
         // Priority 1: @mention autocomplete
         if let Some(span) = detect_mention_at_caret(&text, caret_byte) {
             self.m3.shortcode_popup = None;
-            let mut roster = roster_from_messages(&self.messages);
-            for extra in &self.m3.extra_mention_candidates {
-                if !roster.iter().any(|r| r.display_name == extra.display_name) {
-                    roster.push(extra.clone());
-                }
-            }
+            let roster = self.mention_roster(chat.as_ref());
             let mut matches = rank_mentions(&span.query, &roster, provider);
             matches.truncate(MAX_MENTION_POPUP_ROWS);
             if matches.is_empty() {
@@ -1299,6 +1391,7 @@ impl PostboxViewModel {
                 let status = format_mention_status(&matches);
                 self.set_status_notice(status);
                 self.m3.mention_popup = Some(MentionPopupState {
+                    target,
                     span,
                     matches,
                     selected: 0,
@@ -1314,8 +1407,8 @@ impl PostboxViewModel {
             if typing.closed {
                 self.m3.shortcode_popup = None;
                 if let Some(emoji) = catalog.resolve_shortcode(&typing.query) {
-                    let (replaced, _new_caret) = replace_shortcode_token(&text, &typing, emoji);
-                    self.set_composer_text_no_popup_recursion(replaced);
+                    let (replaced, new_caret) = replace_shortcode_token(&text, &typing, emoji);
+                    self.set_popup_text(target, replaced, new_caret);
                 }
                 return;
             }
@@ -1324,6 +1417,7 @@ impl PostboxViewModel {
                 self.m3.shortcode_popup = None;
             } else {
                 self.m3.shortcode_popup = Some(ShortcodePopupState {
+                    target,
                     typing,
                     matches,
                     selected: 0,
@@ -1370,27 +1464,27 @@ impl PostboxViewModel {
         false
     }
 
+    /// Inserts the highlighted suggestion into the text box the popup belongs to.
     pub fn accept_composer_popup(&mut self) -> bool {
-        let provider = self
-            .selected_chat()
-            .map(|c| c.key.provider)
-            .unwrap_or(Provider::Whatsapp);
         if let Some(popup) = self.m3.mention_popup.take()
             && let Some(chosen) = popup.matches.get(popup.selected)
         {
+            let provider = self
+                .popup_chat(popup.target)
+                .map_or(Provider::Whatsapp, |c| c.provider);
             let replacement = format_mention_insertion(provider, chosen);
-            let text = self.composer_text().to_owned();
-            let (replaced, _) = replace_mention_token(&text, &popup.span, &replacement);
-            self.set_composer_text_no_popup_recursion(replaced);
+            let text = self.popup_text(popup.target);
+            let (replaced, caret) = replace_mention_token(&text, &popup.span, &replacement);
+            self.set_popup_text(popup.target, replaced, caret);
             self.set_status_notice("Mention added");
             return true;
         }
         if let Some(popup) = self.m3.shortcode_popup.take()
             && let Some(chosen) = popup.matches.get(popup.selected)
         {
-            let text = self.composer_text().to_owned();
-            let (replaced, _) = replace_shortcode_token(&text, &popup.typing, chosen.emoji);
-            self.set_composer_text_no_popup_recursion(replaced);
+            let text = self.popup_text(popup.target);
+            let (replaced, caret) = replace_shortcode_token(&text, &popup.typing, chosen.emoji);
+            self.set_popup_text(popup.target, replaced, caret);
             return true;
         }
         false

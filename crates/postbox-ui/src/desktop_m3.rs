@@ -6,6 +6,7 @@ use crate::desktop::{
 };
 use crate::desktop_m6::ExternalMedia;
 use crate::geometry::{TYPE_LABEL_PX, TYPE_TIME_PX};
+use crate::m3::ComposerTarget;
 use crate::theme::ShadcnPalette;
 use crate::timeline::{TextSegment, is_safe_link_target, split_text_and_links};
 use gpui_kit::assets::IconName;
@@ -1702,14 +1703,23 @@ impl PostboxShell {
         Some(strip.into_any_element())
     }
 
+    /// The open `@mention` or `:shortcode:` popup, when it belongs to `target`'s text box.
     pub(crate) fn render_composer_popups(
         &self,
         p: &ShadcnPalette,
+        target: ComposerTarget,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        if !self.vm.has_composer_popup_for(target) {
+            return None;
+        }
+        let id_prefix = match target {
+            ComposerTarget::Main => "",
+            ComposerTarget::Thread => "thread-",
+        };
         if let Some(mp) = self.vm.mention_popup() {
             let mut list = div()
-                .id("mention-popup")
+                .id(SharedString::from(format!("{id_prefix}mention-popup")))
                 .test_support()
                 .w(px(300.0))
                 .p_1()
@@ -1729,7 +1739,7 @@ impl PostboxShell {
                 };
                 list = list.child(
                     div()
-                        .id(SharedString::from(format!("mention-row-{idx}")))
+                        .id(SharedString::from(format!("{id_prefix}mention-row-{idx}")))
                         .test_support()
                         .px_2p5()
                         .py_1()
@@ -1753,7 +1763,7 @@ impl PostboxShell {
 
         if let Some(sp) = self.vm.shortcode_popup() {
             let mut list = div()
-                .id("shortcode-popup")
+                .id(SharedString::from(format!("{id_prefix}shortcode-popup")))
                 .test_support()
                 .w(px(300.0))
                 .p_1()
@@ -1768,7 +1778,9 @@ impl PostboxShell {
                 let selected = idx == sp.selected;
                 list = list.child(
                     div()
-                        .id(SharedString::from(format!("shortcode-row-{idx}")))
+                        .id(SharedString::from(format!(
+                            "{id_prefix}shortcode-row-{idx}"
+                        )))
                         .test_support()
                         .px_2p5()
                         .py_1()

@@ -104,6 +104,13 @@ pub struct SearchHit {
     pub snippet: String,
 }
 
+/// One person who has posted somewhere in an account, under their latest name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountSender {
+    pub sender_id: String,
+    pub sender_name: String,
+}
+
 fn is_combining_diacritical_mark(ch: char) -> bool {
     matches!(
         ch,
@@ -1293,6 +1300,35 @@ impl Store {
                 msg_id: row.get(3)?,
                 sender_name: row.get(4)?,
                 snippet: row.get(5)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Everyone but the user who has posted in any chat of one account (a whole Slack
+    /// workspace), most recent poster first. SQLite fills a bare column from the row that
+    /// holds the `MAX`, so each sender comes back under the name on their newest message.
+    pub fn list_account_senders(
+        &self,
+        provider: Provider,
+        account: &str,
+        limit: usize,
+    ) -> Result<Vec<AccountSender>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT sender_id, sender_name, MAX(ts_key) AS last_key
+            FROM messages
+            WHERE provider = ?1 AND account_id = ?2 AND from_me = 0 AND sender_id != ''
+            GROUP BY sender_id
+            ORDER BY last_key DESC, sender_id ASC
+            LIMIT ?3
+            "#,
+        )?;
+        let rows = stmt.query_map(params![provider.as_str(), account, limit as i64], |row| {
+            Ok(AccountSender {
+                sender_id: row.get(0)?,
+                sender_name: row.get(1)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -3242,5 +3278,90 @@ mod tests {
         assert_eq!(recent.len(), 2);
         assert_eq!(recent[0].key, chat_a);
         assert_eq!(recent[1].key, chat_slack_space);
+    }
+
+    #[test]
+    fn list_account_senders_spans_one_workspace_newest_first_without_self() {
+        let mut store = Store::open_in_memory().unwrap();
+        let general = ChatKey::new(Provider::Slack, "T1", "slack:T1:C-general");
+        let random = ChatKey::new(Provider::Slack, "T1", "slack:T1:C-random");
+        let other_team = ChatKey::new(Provider::Slack, "T2", "slack:T2:C-general");
+        let mk =
+            |chat: &ChatKey, id: &str, sender: (&str, &str), from_me: bool, ts: &str| Message {
+                chat: chat.clone(),
+                msg_id: id.into(),
+                sender_id: sender.0.into(),
+                sender_name: sender.1.into(),
+                from_me,
+                ts: ts.into(),
+                body: id.into(),
+                reply_to_id: None,
+                reply_broadcast: false,
+                media_kind: None,
+                mime_type: None,
+                filename: None,
+                file_size: None,
+                reactions: vec![],
+                read_status: ReadStatus::None,
+                deleted: false,
+            };
+        store
+            .upsert_messages_batch(&[
+                mk(
+                    &general,
+                    "g1",
+                    ("U1", "Old Paula"),
+                    false,
+                    "2026-11-26T10:00:00Z",
+                ),
+                mk(
+                    &general,
+                    "g2",
+                    ("U2", "Carol"),
+                    false,
+                    "2026-11-26T11:00:00Z",
+                ),
+                mk(
+                    &random,
+                    "r1",
+                    ("U1", "Paula"),
+                    false,
+                    "2026-11-26T12:00:00Z",
+                ),
+                mk(&random, "r2", ("UME", "Me"), true, "2026-11-26T13:00:00Z"),
+                mk(&random, "r3", ("", "Bot"), false, "2026-11-26T14:00:00Z"),
+                mk(
+                    &other_team,
+                    "o1",
+                    ("U9", "Stranger"),
+                    false,
+                    "2026-11-26T15:00:00Z",
+                ),
+            ])
+            .unwrap();
+
+        let senders = store
+            .list_account_senders(Provider::Slack, "T1", 50)
+            .unwrap();
+        assert_eq!(
+            senders,
+            vec![
+                AccountSender {
+                    sender_id: "U1".into(),
+                    sender_name: "Paula".into(),
+                },
+                AccountSender {
+                    sender_id: "U2".into(),
+                    sender_name: "Carol".into(),
+                },
+            ]
+        );
+        assert_eq!(
+            store
+                .list_account_senders(Provider::Slack, "T1", 1)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

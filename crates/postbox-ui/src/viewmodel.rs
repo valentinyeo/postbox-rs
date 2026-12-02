@@ -1,7 +1,7 @@
 mod archive_undo;
 
 use crate::geometry::RowGeometry;
-use crate::m3::M3State;
+use crate::m3::{ComposerTarget, M3State};
 use crate::m4::M4State;
 use crate::m5::M5State;
 use crate::m6::M6State;
@@ -2288,6 +2288,9 @@ impl PostboxViewModel {
         if root_msg_id.is_empty() {
             return false;
         }
+        if self.has_composer_popup_for(ComposerTarget::Thread) {
+            self.close_composer_popup();
+        }
         self.thread_panel = Some(ThreadPanelState {
             chat: chat.key.clone(),
             root_msg_id: root_msg_id.to_owned(),
@@ -2360,6 +2363,9 @@ impl PostboxViewModel {
     }
 
     pub fn close_thread_panel(&mut self) {
+        if self.has_composer_popup_for(ComposerTarget::Thread) {
+            self.close_composer_popup();
+        }
         if let Some(mut panel) = self.thread_panel.take() {
             panel.broadcast = false;
             if matches!(
@@ -2372,12 +2378,21 @@ impl PostboxViewModel {
         }
     }
 
-    pub fn set_thread_composer_text(&mut self, text: impl Into<String>) {
+    pub(crate) fn set_thread_composer_text_no_popup_recursion(&mut self, text: impl Into<String>) {
         let next = text.into();
         if let Some(panel) = &mut self.thread_panel {
             panel.composer_text = next.clone();
         }
         self.on_composer_user_edit(true, &next);
+    }
+
+    pub fn set_thread_composer_text(&mut self, text: impl Into<String>) {
+        self.set_thread_composer_text_no_popup_recursion(text);
+        let caret = self
+            .thread_panel
+            .as_ref()
+            .map_or(0, |p| p.composer_text.len());
+        self.update_popups_at_caret(ComposerTarget::Thread, caret);
     }
 
     pub fn set_thread_broadcast(&mut self, enabled: bool) {
@@ -3925,6 +3940,15 @@ impl PostboxViewModel {
             Action::CloseShortcodePopup => {
                 self.close_composer_popup();
             }
+            // Escape, Tab and Enter finish an open thread popup before they act on the panel.
+            Action::CloseThreadPanel if self.has_composer_popup_for(ComposerTarget::Thread) => {
+                self.close_composer_popup();
+            }
+            Action::CycleThreadFocus | Action::SendThreadReply
+                if self.has_composer_popup_for(ComposerTarget::Thread) =>
+            {
+                self.accept_composer_popup();
+            }
             Action::CloseThreadPanel => self.close_thread_panel(),
             Action::CycleThreadFocus => self.cycle_thread_focus(),
             Action::ToggleThreadBroadcast => self.toggle_thread_broadcast(),
@@ -3934,7 +3958,7 @@ impl PostboxViewModel {
             Action::OpenLinksAndMedia => self.open_links_palette(),
             Action::FocusComposer => self.set_focus(FocusTarget::Composer),
             Action::SendMessage => {
-                if self.has_composer_popup() {
+                if self.has_composer_popup_for(ComposerTarget::Main) {
                     self.accept_composer_popup();
                 } else {
                     self.submit_composer_message();

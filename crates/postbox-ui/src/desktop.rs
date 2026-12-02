@@ -3,6 +3,7 @@ use crate::geometry::{
     CHAT_COLUMN_MAX_WIDTH_PX, SIDEBAR_WIDTH_PX, TYPE_CHAT_NAME_PX, TYPE_LABEL_PX, TYPE_PREVIEW_PX,
     TYPE_TIME_PX, VIEW_RAIL_WIDTH_PX,
 };
+use crate::m3::ComposerTarget;
 use crate::m6::VideoSizeStep;
 use crate::palette::PaletteMode;
 use crate::sync_bridge::{HubConnectionStatus, SyncBridge, SyncCommand, SyncEvent};
@@ -1011,7 +1012,7 @@ impl PostboxShell {
                         cx.notify();
                     }
                     InputEvent::PressEnter { shift, .. } if !shift => {
-                        if this.vm.has_composer_popup() {
+                        if this.vm.has_composer_popup_for(ComposerTarget::Main) {
                             this.vm.accept_composer_popup();
                             this.sync_after_vm_change(window, cx);
                         } else if this.vm.submit_composer_message() {
@@ -1051,13 +1052,27 @@ impl PostboxShell {
                         };
                         this.vm.set_thread_selection(sel);
                         this.vm.set_thread_composer_text(value);
+                        // A closed `:shortcode:` auto-replaces, so write the vm text back.
+                        let updated = this
+                            .vm
+                            .thread_panel()
+                            .map(|p| p.composer_text.clone())
+                            .unwrap_or_default();
+                        if state.read(cx).value().as_ref() != updated.as_str() {
+                            this.applying_dictation_sync = true;
+                            state.update(cx, |input, cx| input.set_value(updated, window, cx));
+                            this.applying_dictation_sync = false;
+                        }
                         cx.notify();
                     }
-                    InputEvent::PressEnter { shift, .. }
-                        if !shift && this.vm.submit_thread_reply() =>
-                    {
-                        state.update(cx, |input, cx| input.clean(window, cx));
-                        this.sync_after_vm_change(window, cx);
+                    InputEvent::PressEnter { shift, .. } if !shift => {
+                        if this.vm.has_composer_popup_for(ComposerTarget::Thread) {
+                            this.vm.accept_composer_popup();
+                            this.sync_after_vm_change(window, cx);
+                        } else if this.vm.submit_thread_reply() {
+                            state.update(cx, |input, cx| input.clean(window, cx));
+                            this.sync_after_vm_change(window, cx);
+                        }
                     }
                     InputEvent::Focus => {
                         this.vm.set_focus(FocusTarget::ThreadComposer);
@@ -3721,6 +3736,7 @@ impl PostboxShell {
         if let Some(pill) = self.render_dictation_mic_pill(true, p, cx) {
             footer = footer.child(pill);
         }
+        footer = footer.children(self.render_composer_popups(p, ComposerTarget::Thread, cx));
 
         footer = footer.child(
             div()
@@ -3832,14 +3848,16 @@ impl PostboxShell {
                 .into_any_element()
         });
 
-        let thread_key_ctx = if self
-            .vm
-            .live_dictation()
-            .is_some_and(|d| d.in_thread && d.phase.is_active())
-        {
-            "PostboxThreadPanel PostboxDictating"
-        } else {
-            "PostboxThreadPanel"
+        let thread_key_ctx = match (
+            self.vm.has_composer_popup_for(ComposerTarget::Thread),
+            self.vm
+                .live_dictation()
+                .is_some_and(|d| d.in_thread && d.phase.is_active()),
+        ) {
+            (true, true) => "PostboxThreadPanel PostboxShortcodePopup PostboxDictating",
+            (true, false) => "PostboxThreadPanel PostboxShortcodePopup",
+            (false, true) => "PostboxThreadPanel PostboxDictating",
+            (false, false) => "PostboxThreadPanel",
         };
 
         Some(
@@ -4571,7 +4589,7 @@ impl Render for PostboxShell {
             .key_context(
                 match (
                     self.vm.composer_text().is_empty(),
-                    self.vm.has_composer_popup(),
+                    self.vm.has_composer_popup_for(ComposerTarget::Main),
                     self.vm
                         .live_dictation()
                         .is_some_and(|d| !d.in_thread && d.phase.is_active()),
@@ -4767,7 +4785,7 @@ impl Render for PostboxShell {
         // PORU-24: the timeline and the floating composer share one relative container, so
         // the timeline runs right behind the floating card instead of stopping above a
         // full-width opaque footer.
-        let composer_popups = self.render_composer_popups(&p, cx);
+        let composer_popups = self.render_composer_popups(&p, ComposerTarget::Main, cx);
         let composer_plus_menu = if self.composer_menu_open {
             Some(self.render_composer_plus_menu(&p, cx))
         } else {
@@ -8544,6 +8562,82 @@ mod desktop_tests {
             assert_eq!(shell.read(cx).vm.focus(), FocusTarget::Composer);
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn slack_thread_composer_mention_popup_tab_enter_click_and_escape(cx: &mut TestAppContext) {
+        let (handle, shell) = open_shell_with_ctx(cx, seeded_launch_ctx());
+        let type_in_thread = |text: &'static str, cx: &mut TestAppContext| {
+            cx.update_window(handle.into(), |_, window, cx| {
+                shell.update(cx, |this, cx| {
+                    this.vm.set_thread_composer_text(text);
+                    this.sync_after_vm_change(window, cx);
+                });
+                window.render_frame(cx);
+                assert!(window.try_find("thread-mention-popup").is_some());
+                assert!(window.try_find("mention-popup").is_none());
+            })
+            .unwrap();
+        };
+        let thread_text = |cx: &mut TestAppContext| {
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                assert!(window.try_find("thread-mention-popup").is_none());
+                let vm = &shell.read(cx).vm;
+                assert!(vm.thread_panel().is_some());
+                assert_eq!(vm.composer_text(), "");
+                vm.thread_panel().unwrap().composer_text.clone()
+            })
+            .unwrap()
+        };
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                let bob = ChatKey::new(Provider::Slack, "T1", "slack:T1:C-bob");
+                assert!(this.vm.select_chat_key(&bob));
+                assert!(this.vm.open_thread("1700.1"));
+                this.sync_after_vm_change(window, cx);
+            });
+        })
+        .unwrap();
+
+        // Tab accepts the highlighted person as a Slack `<@id>` mention.
+        type_in_thread("hi @car", cx);
+        cx.update_window(handle.into(), |_, window, cx| window.press("tab", cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(thread_text(cx), "hi <@U2>");
+        cx.update_window(handle.into(), |_, _, cx| {
+            assert_eq!(shell.read(cx).vm.focus(), FocusTarget::ThreadComposer);
+        })
+        .unwrap();
+
+        // Enter accepts too and sends nothing.
+        type_in_thread("@car", cx);
+        cx.update_window(handle.into(), |_, window, cx| window.press("enter", cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(thread_text(cx), "<@U2>");
+        cx.update_window(handle.into(), |_, _, cx| {
+            assert!(shell.read(cx).vm.store().list_outbox().unwrap().is_empty());
+        })
+        .unwrap();
+
+        // Clicking a row inserts that person.
+        type_in_thread("@car", cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("thread-mention-row-0", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(thread_text(cx), "<@U2>");
+
+        // Escape closes the popup and leaves the thread panel open.
+        type_in_thread("@car", cx);
+        cx.update_window(handle.into(), |_, window, cx| window.press("escape", cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(thread_text(cx), "@car");
     }
 
     #[gpui_kit::test]

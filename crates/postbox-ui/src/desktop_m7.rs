@@ -968,12 +968,12 @@ pub fn relaunch_args(state: &postbox_platform::WindowState) -> Vec<String> {
     ]
 }
 
-/// Window bounds for a launch: the remembered geometry, maximized when it was maximized.
+/// Window bounds for a launch: the remembered geometry on relaunch, or maximized by default.
 pub fn initial_window_bounds(
     state: Option<postbox_platform::WindowState>,
 ) -> gpui_kit::WindowBounds {
     let Some(state) = state else {
-        return gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds {
+        return gpui_kit::WindowBounds::Maximized(gpui_kit::Bounds {
             origin: gpui_kit::Point::default(),
             size: gpui_kit::size(px(1240.0), px(820.0)),
         });
@@ -1168,10 +1168,13 @@ mod update_scheduling_tests {
             }
             other => panic!("expected a windowed launch, got {other:?}"),
         }
-        assert!(matches!(
-            initial_window_bounds(None),
-            gpui_kit::WindowBounds::Windowed(_)
-        ));
+        match initial_window_bounds(None) {
+            gpui_kit::WindowBounds::Maximized(bounds) => {
+                assert_eq!(f32::from(bounds.size.width), 1240.0);
+                assert_eq!(f32::from(bounds.size.height), 820.0);
+            }
+            other => panic!("expected a maximized default launch, got {other:?}"),
+        }
     }
 
     #[test]

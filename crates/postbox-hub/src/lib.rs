@@ -12,7 +12,7 @@ pub use client::{
 };
 pub use error::{
     HubError, SignalSendFailure, TelegramSendFailure, classify_signal_send_failure,
-    classify_telegram_send_failure,
+    classify_telegram_send_failure, extract_hub_error_detail, send_failure_reason,
 };
 pub use normalize::{
     is_real_message, lid_alias, merge_archived_chats, normalize_chats, normalize_messages,

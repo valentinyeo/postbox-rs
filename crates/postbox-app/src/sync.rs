@@ -14,8 +14,8 @@ use postbox_core::{Account, ChatKey, MediaKind, Message, Provider, ReadStatus};
 use postbox_hub::{
     ArchiveOutcome, AvatarFetchState, Endpoint, EventStream, HubChat, HubClient, HubError,
     HubMessage, MAX_ROWS, OLDER_PAGE_LIMIT, SendFileRequest, SseEvent, SseParser,
-    SseReconnectState, classify_signal_send_failure, classify_telegram_send_failure,
-    is_real_message, read_message_id, should_run_safety_poll,
+    SseReconnectState, is_real_message, read_message_id, send_failure_reason,
+    should_run_safety_poll,
 };
 use postbox_media::MEDIA_EVICTION_DAYS;
 use postbox_media::age::{evict_expired_media_cache, format_utc_rfc3339};
@@ -2452,21 +2452,10 @@ impl SyncEngine {
                 }
                 Err(err) => {
                     let (status, detail) = match &err {
-                        HubError::HttpStatus { status, body } => {
-                            let classified = if claimed.chat.provider == Provider::Signal {
-                                classify_signal_send_failure(*status, body)
-                                    .map(|f| f.reason().to_owned())
-                            } else if claimed.chat.provider == Provider::Telegram {
-                                classify_telegram_send_failure(*status, body)
-                                    .map(|f| f.reason().to_owned())
-                            } else {
-                                None
-                            };
-                            (
-                                *status,
-                                classified.unwrap_or_else(|| format!("HTTP {status}")),
-                            )
-                        }
+                        HubError::HttpStatus { status, body } => (
+                            *status,
+                            send_failure_reason(claimed.chat.provider, *status, body),
+                        ),
                         HubError::SendNotConfirmed => (200, "delivery unconfirmed".to_owned()),
                         _ => (0, err.to_string()),
                     };
@@ -3434,6 +3423,8 @@ mod tests {
         send_count: usize,
         /// Reply body for `/v1/wazig/send`; `{cid}` is replaced with the request's client id.
         send_reply_template: Option<String>,
+        /// Status for `/v1/wazig/send`; `None` answers 200.
+        send_status: Option<u16>,
         delete_bodies: Vec<String>,
         /// Status for `/v1/wazig/delete`; `None` answers 200.
         delete_status: Option<u16>,
@@ -3545,7 +3536,10 @@ mod tests {
                             })
                             .unwrap_or_else(|| "00000000000000000000000000000000".to_owned());
                         if let Some(template) = g.send_reply_template.clone() {
-                            (200, template.replace("{cid}", &cid))
+                            (
+                                g.send_status.unwrap_or(200),
+                                template.replace("{cid}", &cid),
+                            )
                         } else {
                             (
                                 200,
@@ -4490,6 +4484,61 @@ mod tests {
 
         let _ = std::fs::remove_file(&voice_path);
         let _ = std::fs::remove_file(&file_path);
+        server.abort();
+    }
+
+    /// PORU-54: the hub's own JSON error reaches the failed bubble. A 409 that says why gets
+    /// that sentence stored as the failure reason, not a bare `HTTP 409`.
+    #[tokio::test]
+    async fn failed_send_keeps_the_hub_error_text_for_the_bubble_poru_54() {
+        let chat = ChatKey::new(Provider::Whatsapp, "personal", "group:120363@g.us");
+        let state = Arc::new(Mutex::new(MockState {
+            send_status: Some(409),
+            send_reply_template: Some(
+                r#"{"success":false,"error":"failed to get group members: not a participant"}"#
+                    .to_owned(),
+            ),
+            ..Default::default()
+        }));
+        let (endpoint, server) = start_mock_server(state.clone()).await;
+
+        let mut store = Store::open_in_memory().unwrap();
+        let cid = format_client_id([0x7E; 16]);
+        store
+            .enqueue_outbox(&OutboxRecord::new_text(
+                cid.clone(),
+                chat.clone(),
+                "into the void",
+                None,
+                false,
+                1_000,
+            ))
+            .unwrap();
+
+        let client = HubClient::new(endpoint, "test-token").unwrap();
+        let (bridge, worker) = create_sync_bridge();
+        let mut engine = SyncEngine::new(client, store, worker);
+        while bridge.event_rx.try_recv().is_ok() {}
+        engine.drain_outbox().await;
+
+        let held = engine.store.get_outbox(&cid).unwrap().unwrap();
+        assert_eq!(held.phase, OutboxPhase::Held);
+        assert!(held.ambiguous);
+        assert_eq!(
+            held.failure_reason.as_deref(),
+            Some("failed to get group members: not a participant")
+        );
+
+        let notices: Vec<String> = std::iter::from_fn(|| bridge.event_rx.try_recv().ok())
+            .filter_map(|event| match event {
+                SyncEvent::OutboxUpdated { notice, .. } => notice,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            notices,
+            vec!["failed to get group members: not a participant".to_owned()]
+        );
         server.abort();
     }
 

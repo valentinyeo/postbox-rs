@@ -6,7 +6,7 @@ use postbox_media::paste::{PasteStageResult, encode_png};
 use postbox_media::unfurl::{UnfurlCard, UnfurlProvider, classify_url};
 use postbox_platform::ClipboardPayload;
 use postbox_store::Store;
-use postbox_ui::{PostboxViewModel, SyncCommand, SyncEvent, TimelineItem};
+use postbox_ui::{ComposerTarget, PostboxViewModel, SyncCommand, SyncEvent, TimelineItem};
 
 fn mk_chat(provider: Provider, account: &str, id: &str, title: &str, ts: &str) -> Chat {
     Chat {
@@ -2292,4 +2292,96 @@ fn m3_regression_insert_emoji_picker_captures_post_dismiss_origin_chat() {
             origin_chat: Some(chat.key),
         })
     );
+}
+
+#[test]
+fn slack_thread_reply_mentions_use_the_workspace_roster_and_finish_before_panel_keys() {
+    let mut store = Store::open_in_memory().unwrap();
+    let general = mk_chat(
+        Provider::Slack,
+        "T1",
+        "slack:T1:C-general",
+        "General",
+        "2026-11-26T12:05:00Z",
+    );
+    let random = mk_chat(
+        Provider::Slack,
+        "T1",
+        "slack:T1:C-random",
+        "Random",
+        "2026-11-26T09:00:00Z",
+    );
+    store.upsert_chat(&general, 1000).unwrap();
+    store.upsert_chat(&random, 900).unwrap();
+    let root = mk_media_msg(
+        &general.key,
+        "m_root",
+        false,
+        "2026-11-26T12:00:00Z",
+        "Thread root",
+        None,
+    );
+    let mut carol_reply = mk_media_msg(
+        &general.key,
+        "m_reply",
+        false,
+        "2026-11-26T12:05:00Z",
+        "Thread reply",
+        None,
+    );
+    carol_reply.reply_to_id = Some("m_root".into());
+    carol_reply.sender_id = "U2".into();
+    carol_reply.sender_name = "Carol".into();
+    // Dave never posted in #general, only elsewhere in the workspace.
+    let mut dave = mk_media_msg(
+        &random.key,
+        "m_dave",
+        false,
+        "2026-11-26T09:00:00Z",
+        "Hi from random",
+        None,
+    );
+    dave.sender_id = "U3".into();
+    dave.sender_name = "Dave".into();
+    store.upsert_message(&root).unwrap();
+    store.upsert_message(&carol_reply).unwrap();
+    store.upsert_message(&dave).unwrap();
+
+    let mut vm = PostboxViewModel::new(store, Keymap::postbox_defaults(), "0.1.0");
+    assert!(vm.select_chat_key(&general.key));
+    assert!(vm.open_thread("m_root"));
+    let thread_text = |vm: &PostboxViewModel| vm.thread_panel().unwrap().composer_text.clone();
+
+    // A bare `@` lists this channel's people before the rest of the workspace.
+    vm.set_thread_composer_text("@");
+    let popup = vm.mention_popup().expect("thread mention popup");
+    assert_eq!(popup.target, ComposerTarget::Thread);
+    assert!(!vm.has_composer_popup_for(ComposerTarget::Main));
+    let labels: Vec<&str> = popup.matches.iter().map(|m| m.display_label()).collect();
+    assert_eq!(labels, vec!["Carol", "Paula", "Dave", "@here"]);
+
+    // A workspace member outside the channel can be mentioned from the thread.
+    vm.set_thread_composer_text("thanks @dav");
+    assert!(vm.accept_composer_popup());
+    assert_eq!(thread_text(&vm), "thanks <@U3>");
+    assert_eq!(vm.composer_text(), "");
+    assert!(vm.mention_popup().is_none());
+
+    // Tab and Enter insert the mention instead of moving focus or sending.
+    vm.set_thread_composer_text("@car");
+    vm.handle_action(Action::CycleThreadFocus, 0);
+    assert_eq!(thread_text(&vm), "<@U2>");
+    vm.set_thread_composer_text("@car");
+    vm.handle_action(Action::SendThreadReply, 0);
+    assert_eq!(thread_text(&vm), "<@U2>");
+    assert!(vm.store().list_outbox().unwrap().is_empty());
+
+    // Escape closes only the popup; a second Escape closes the thread panel.
+    vm.set_thread_composer_text("@car");
+    assert!(vm.has_composer_popup_for(ComposerTarget::Thread));
+    vm.handle_action(Action::CloseThreadPanel, 0);
+    assert!(vm.mention_popup().is_none());
+    assert!(vm.thread_panel().is_some());
+    vm.handle_action(Action::CloseThreadPanel, 0);
+    assert!(vm.thread_panel().is_none());
 }

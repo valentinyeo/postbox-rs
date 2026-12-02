@@ -28,7 +28,7 @@ pub mod desktop_m7;
 
 pub use control::{LiveTelemetry, handle as handle_control, resolve_chat, status_report};
 pub use geometry::RowGeometry;
-pub use m3::{M3State, MentionPopupState, ShortcodePopupState};
+pub use m3::{ComposerTarget, M3State, MentionPopupState, ShortcodePopupState};
 pub use m4::M4State;
 pub use m5::{
     DICTATION_METER_BARS, DICTATION_METER_TICK_MS, DictationContextSnapshot, DictationPhase,

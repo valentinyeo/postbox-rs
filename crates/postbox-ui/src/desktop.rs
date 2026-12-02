@@ -3,6 +3,7 @@ use crate::geometry::{
     CHAT_COLUMN_MAX_WIDTH_PX, SIDEBAR_WIDTH_PX, TYPE_CHAT_NAME_PX, TYPE_LABEL_PX, TYPE_PREVIEW_PX,
     TYPE_TIME_PX, VIEW_RAIL_WIDTH_PX,
 };
+use crate::m6::VideoSizeStep;
 use crate::palette::PaletteMode;
 use crate::sync_bridge::{HubConnectionStatus, SyncBridge, SyncCommand, SyncEvent};
 use crate::theme::{ShadcnPalette, archived_row_color, archived_text_color};
@@ -775,6 +776,12 @@ pub struct PostboxShell {
     pub(crate) audio_backend: Option<std::sync::Arc<dyn postbox_platform::AudioBackend>>,
     pub(crate) video_thumb_cache: Option<postbox_media::VideoThumbnailCache>,
     pub(crate) video_runtime: Option<crate::desktop_m6::VideoRuntime>,
+    /// The player put the OS window into fullscreen, so leaving the player's fullscreen
+    /// must undo it. A window the user made fullscreen is left alone.
+    pub(crate) video_entered_os_fullscreen: bool,
+    /// Hands a cached photo or video to the OS default app. Tests swap in a recorder so no
+    /// real viewer opens on a CI runner.
+    pub(crate) external_launcher: crate::desktop_m6::ExternalLauncher,
     /// M5.5 RAM diet: chat whose media is currently resident, so a chat switch can evict the
     /// previous chat's inline images/GIF frames before decoding the next chat's.
     pub(crate) resident_chat_id: Option<String>,
@@ -1145,6 +1152,8 @@ impl PostboxShell {
             audio_backend: None,
             video_thumb_cache: None,
             video_runtime: None,
+            video_entered_os_fullscreen: false,
+            external_launcher: crate::desktop_m6::launch_with_os,
             resident_chat_id,
             memory_platform,
             memory_trim_count: 0,
@@ -1491,7 +1500,8 @@ impl PostboxShell {
             }
         }
         if let Some(path) = self.vm.take_pending_external_video_path() {
-            let notice = if postbox_platform::open_external_video(&path).is_ok() {
+            let video = crate::desktop_m6::ExternalMedia::Video;
+            let notice = if (self.external_launcher)(&path, video).is_ok() {
                 "Opened video externally"
             } else {
                 "Windows could not open the video"
@@ -1707,8 +1717,9 @@ impl PostboxShell {
         let mods = event.keystroke.modifiers;
         let now = self.now_ms();
 
-        // Milestone 6: while the inline player is open, `Space` plays/pauses and `M` mutes,
-        // mirroring every desktop video player. `F11`/`Esc` come from the keymap.
+        // Milestone 6: while the inline player is open, `Space` plays/pauses, `M` mutes, `F`
+        // toggles fullscreen and `+`/`-`/`0` resize, mirroring every desktop video player.
+        // `F11`/`Esc` come from the keymap.
         if self.vm.video_player_is_open()
             && self.vm.focus() == FocusTarget::VideoPlayer
             && !mods.control
@@ -1722,6 +1733,22 @@ impl PostboxShell {
                 }
                 "m" if !mods.shift => {
                     self.toggle_video_mute_ui(cx);
+                    return;
+                }
+                "f" if !mods.shift => {
+                    self.toggle_video_fullscreen_ui(window, cx);
+                    return;
+                }
+                "+" | "=" => {
+                    self.resize_video_player_ui(VideoSizeStep::Larger, window, cx);
+                    return;
+                }
+                "-" => {
+                    self.resize_video_player_ui(VideoSizeStep::Smaller, window, cx);
+                    return;
+                }
+                "0" => {
+                    self.resize_video_player_ui(VideoSizeStep::Reset, window, cx);
                     return;
                 }
                 _ => {}
@@ -5178,8 +5205,8 @@ impl Render for PostboxShell {
             .on_action(cx.listener(|this, _: &MoveViewDown, window, cx| {
                 this.dispatch_vm_action(PbAction::MoveViewDown, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &ToggleVideoFullscreen, _, cx| {
-                this.toggle_video_fullscreen_ui(cx);
+            .on_action(cx.listener(|this, _: &ToggleVideoFullscreen, window, cx| {
+                this.toggle_video_fullscreen_ui(window, cx);
             }))
             .on_action(cx.listener(|this, _: &CloseVideoPlayer, window, cx| {
                 this.handle_video_escape(window, cx);
@@ -5198,7 +5225,8 @@ impl Render for PostboxShell {
             root = root.child(thread_panel);
         }
 
-        if let Some(player) = self.render_video_player_overlay(&p, &self.video_player_focus, cx) {
+        let player = self.render_video_player_overlay(&p, &self.video_player_focus, window, cx);
+        if let Some(player) = player {
             root = root.child(player);
         }
 
@@ -7309,6 +7337,7 @@ mod desktop_tests {
                 ("lightbox-zoom-reset", "Reset zoom"),
                 ("lightbox-zoom-in", "Zoom in"),
                 ("lightbox-download", "Download photo"),
+                ("lightbox-open-external", "Open externally"),
                 ("lightbox-close", "Close"),
             ] {
                 assert_eq!(window.find(id).label(), Some(label), "{id}");
@@ -7391,6 +7420,27 @@ mod desktop_tests {
         })
         .unwrap();
 
+        // Open externally hands the cached photo to the OS viewer and keeps the viewer open.
+        // The recorder stands in for the Windows shell, so CI never starts a real app.
+        let _ = crate::desktop_m6::test_launcher::take();
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, _| {
+                this.external_launcher = crate::desktop_m6::test_launcher::record;
+            });
+            window.render_frame(cx);
+            window.click("lightbox-open-external", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let launched = crate::desktop_m6::test_launcher::take();
+        let photo_media = crate::desktop_m6::ExternalMedia::Photo;
+        assert_eq!(launched, [(photo.clone(), photo_media)]);
+        cx.update(|cx| {
+            let lb = shell.read(cx).vm.lightbox().expect("lightbox stays open");
+            let notice = lb.notice.as_deref();
+            assert_eq!(notice, Some("Opened in your photo viewer"));
+        });
+
         // A photo that has not finished downloading says so instead of saving.
         cx.update_window(handle.into(), |_, window, cx| {
             shell.update(cx, |this, cx| {
@@ -7399,10 +7449,25 @@ mod desktop_tests {
                 assert_eq!(result, Err("Image still downloading...".to_owned()));
                 let notice = this.vm.status_notice();
                 assert_eq!(notice, Some("Image still downloading..."));
+                assert!(this.vm.clear_lightbox_notice());
                 this.sync_after_vm_change(window, cx);
             });
         })
         .unwrap();
+
+        // Open externally on that photo says so too, and opens nothing.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("lightbox-open-external", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(crate::desktop_m6::test_launcher::take().is_empty());
+        cx.update(|cx| {
+            let lb = shell.read(cx).vm.lightbox().expect("lightbox open");
+            let notice = lb.notice.as_deref();
+            assert_eq!(notice, Some("Image still downloading..."));
+        });
 
         let _ = std::fs::remove_dir_all(&data_dir);
     }

@@ -13,18 +13,24 @@ pub fn pick_attachment_file() -> Result<Option<PathBuf>, PlatformError> {
     }
 }
 
-pub fn open_external_video(path: &Path) -> Result<(), PlatformError> {
-    let raw = path.to_str().ok_or(PlatformError::InvalidPath)?;
+/// Video extensions the OS player may be handed: never an executable or an NTFS stream.
+pub fn external_video_extension_allowed(path: &Path) -> bool {
+    let Some(raw) = path.to_str() else {
+        return false;
+    };
     let filename = raw.rsplit(['/', '\\']).next().unwrap_or("");
     let extension = filename.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
-    if raw.contains('\0')
-        || filename.contains(':')
-        || ![
+    !raw.contains('\0')
+        && !filename.contains(':')
+        && [
             "mp4", "m4v", "mov", "webm", "mkv", "avi", "wmv", "mpeg", "mpg", "3gp",
         ]
         .iter()
         .any(|allowed| extension.eq_ignore_ascii_case(allowed))
-    {
+}
+
+pub fn open_external_video(path: &Path) -> Result<(), PlatformError> {
+    if !external_video_extension_allowed(path) {
         return Err(PlatformError::InvalidPath);
     }
     #[cfg(windows)]
@@ -50,6 +56,20 @@ mod tests {
             "clip.mp4\0.mp4",
         ] {
             assert!(open_external_video(Path::new(path)).is_err(), "{path:?}");
+            assert!(
+                !external_video_extension_allowed(Path::new(path)),
+                "{path:?}"
+            );
+        }
+        for path in [
+            "clip.MP4",
+            "C:\\Users\\me\\Downloads\\talk.webm",
+            "media/a.b.mov",
+        ] {
+            assert!(
+                external_video_extension_allowed(Path::new(path)),
+                "{path:?}"
+            );
         }
     }
 

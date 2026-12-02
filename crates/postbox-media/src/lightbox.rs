@@ -1,5 +1,5 @@
 use postbox_core::{ChatKey, MediaKind, Message};
-use postbox_platform::external_image_extension_allowed;
+use postbox_platform::{external_image_extension_allowed, external_video_extension_allowed};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -369,22 +369,52 @@ pub fn default_downloads_dir() -> PathBuf {
     }
 }
 
-/// Copies the untouched bytes of `src` into `dest_dir` and returns the path written.
-///
-/// The name comes from the sender's `preferred_name` when one survives sanitising, else
-/// `postbox-photo-<msg_id>`. The extension always comes from `src`, the file Postbox decoded,
-/// so a sender cannot turn a photo into `evil.exe`. An existing file is never overwritten:
-/// `photo.jpg` becomes `photo (1).jpg`, `photo (2).jpg`, and so on.
+/// Kind of cached media a save names its fallback file after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SavedMediaKind {
+    Photo,
+    Video,
+}
+
+impl SavedMediaKind {
+    fn fallback_prefix(self) -> &'static str {
+        match self {
+            Self::Photo => "postbox-photo",
+            Self::Video => "postbox-video",
+        }
+    }
+}
+
+/// Saves a lightbox photo; see [`save_media_to_dir`].
 pub fn save_lightbox_image_to_dir(
     src: &Path,
     preferred_name: Option<&str>,
     msg_id: &str,
     dest_dir: &Path,
 ) -> io::Result<PathBuf> {
+    let kind = SavedMediaKind::Photo;
+    save_media_to_dir(src, preferred_name, kind, msg_id, dest_dir)
+}
+
+/// Copies the untouched bytes of `src` into `dest_dir` and returns the path written.
+///
+/// The name comes from the sender's `preferred_name` when one survives sanitising, else
+/// `postbox-photo-<msg_id>` or `postbox-video-<msg_id>`. The extension always comes from
+/// `src`, the file Postbox decoded, so a sender cannot turn a photo into `evil.exe`. An
+/// existing file is never overwritten: `photo.jpg` becomes `photo (1).jpg`, `photo (2).jpg`,
+/// and so on.
+pub fn save_media_to_dir(
+    src: &Path,
+    preferred_name: Option<&str>,
+    kind: SavedMediaKind,
+    msg_id: &str,
+    dest_dir: &Path,
+) -> io::Result<PathBuf> {
     let preferred = preferred_name.map(sanitize_file_name).unwrap_or_default();
     let preferred_stem = file_stem_of(&preferred);
+    let prefix = kind.fallback_prefix();
     let stem = if preferred_stem.is_empty() {
-        format!("postbox-photo-{}", sanitize_file_name(msg_id))
+        format!("{prefix}-{}", sanitize_file_name(msg_id))
     } else {
         preferred_stem.to_owned()
     };
@@ -393,7 +423,7 @@ pub fn save_lightbox_image_to_dir(
         stem.push('_');
     }
     let ext = safe_extension(src)
-        .or_else(|| sender_image_extension(&preferred))
+        .or_else(|| sender_media_extension(&preferred))
         .map(|ext| format!(".{ext}"))
         .unwrap_or_default();
 
@@ -462,10 +492,10 @@ fn safe_extension(path: &Path) -> Option<String> {
     Some(ext.to_ascii_lowercase())
 }
 
-/// The extension of a sender-supplied name, only when it is on the image allowlist.
-fn sender_image_extension(name: &str) -> Option<String> {
+/// The extension of a sender-supplied name, only when it is on the image or video allowlist.
+fn sender_media_extension(name: &str) -> Option<String> {
     let path = Path::new(name);
-    if external_image_extension_allowed(path) {
+    if external_image_extension_allowed(path) || external_video_extension_allowed(path) {
         safe_extension(path)
     } else {
         None
@@ -738,6 +768,30 @@ mod tests {
         assert_eq!(save(&bare, Some("cat.exe"), "m1"), "cat");
         let missing = save_lightbox_image_to_dir(&dir.join("gone.jpg"), None, "m1", &downloads);
         assert!(missing.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn video_save_keeps_the_video_extension_and_suffixes_collisions() {
+        let dir = scratch_dir("video");
+        let (clip, bytes) = cached_photo(&dir, "9f8e7d.mp4");
+        let downloads = dir.join("Downloads");
+        let save = |src: &Path, name: Option<&str>, msg_id: &str| {
+            let kind = SavedMediaKind::Video;
+            let path = save_media_to_dir(src, name, kind, msg_id, &downloads).unwrap();
+            path.file_name().unwrap().to_string_lossy().into_owned()
+        };
+
+        assert_eq!(save(&clip, Some("clip.mp4"), "m1"), "clip.mp4");
+        assert_eq!(save(&clip, Some("clip.mp4"), "m1"), "clip (1).mp4");
+        let saved = std::fs::read(downloads.join("clip (1).mp4")).unwrap();
+        assert_eq!(saved, bytes);
+        assert_eq!(save(&clip, Some("..\\clip?.exe"), "m1"), "clip_.mp4");
+        assert_eq!(save(&clip, None, "3EB0:CD"), "postbox-video-3EB0_CD.mp4");
+
+        let (bare, _) = cached_photo(&dir, "no-extension");
+        assert_eq!(save(&bare, Some("talk.webm"), "m1"), "talk.webm");
+        assert_eq!(save(&bare, Some("talk.bat"), "m1"), "talk");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

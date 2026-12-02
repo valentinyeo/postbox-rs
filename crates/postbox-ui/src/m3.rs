@@ -45,7 +45,7 @@ use postbox_media::paste::{PasteStageResult, SendCapability, StagedAttachments};
 use postbox_media::unfurl::{
     ClassifiedUrl, UnfurlCard, UnfurlProvider, UnfurlRingCache, extract_first_unfurl_url,
 };
-use postbox_platform::{ClipboardPayload, open_external_image};
+use postbox_platform::{ClipboardPayload, PlatformError, open_external_image};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -92,6 +92,8 @@ pub struct M3State {
     pub unfurl_in_flight: HashSet<(UnfurlProvider, String)>,
     pub giphy_picker: GiphyPickerState,
     pub giphy_preview_paths: HashMap<usize, PathBuf>,
+    /// Where Download saves photos and videos: the user's `Downloads` folder.
+    pub downloads_dir: PathBuf,
 }
 
 impl Default for M3State {
@@ -122,6 +124,7 @@ impl Default for M3State {
             unfurl_in_flight: HashSet::new(),
             giphy_picker: GiphyPickerState::default(),
             giphy_preview_paths: HashMap::new(),
+            downloads_dir: default_downloads_dir(),
         }
     }
 }
@@ -137,7 +140,7 @@ impl M3State {
 }
 
 /// Last path component for a status line, e.g. `photo (1).jpg` or `Downloads`.
-fn display_file_name(path: &Path) -> String {
+pub(crate) fn display_file_name(path: &Path) -> String {
     match path.file_name() {
         Some(name) => name.to_string_lossy().into_owned(),
         None => path.display().to_string(),
@@ -790,7 +793,8 @@ impl PostboxViewModel {
 
     /// Copies the photo open in the lightbox into the user's `Downloads` folder.
     pub fn download_current_lightbox_image(&mut self) -> Result<PathBuf, String> {
-        self.download_current_lightbox_image_to(&default_downloads_dir())
+        let dir = self.m3.downloads_dir.clone();
+        self.download_current_lightbox_image_to(&dir)
     }
 
     /// Copies the original bytes of the open photo into `dir` without overwriting anything,
@@ -822,6 +826,31 @@ impl PostboxViewModel {
             lb.notice = Some(chip);
         }
         outcome
+    }
+
+    /// Hands the open photo's cached file to the OS photo viewer through `launch` and reports
+    /// the outcome in the lightbox bar. The lightbox stays open.
+    pub fn open_lightbox_photo_externally(
+        &mut self,
+        launch: impl FnOnce(&Path) -> Result<(), PlatformError>,
+    ) -> bool {
+        let item = self.m3.lightbox.as_ref().and_then(|lb| lb.current());
+        let Some(item) = item.cloned() else {
+            return false;
+        };
+        let (opened, notice) = match item.local_path {
+            None => (false, "Image still downloading..."),
+            Some(path) if external_preview_allowed(&path) => match launch(&path) {
+                Ok(()) => (true, "Opened in your photo viewer"),
+                Err(_) => (false, "Windows could not open the photo"),
+            },
+            Some(_) => (false, "This file type cannot open outside Postbox"),
+        };
+        self.set_status_notice(notice);
+        if let Some(lb) = self.m3.lightbox.as_mut() {
+            lb.notice = Some(notice.to_owned());
+        }
+        opened
     }
 
     pub fn open_selected_image_externally(&mut self) -> bool {

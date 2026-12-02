@@ -1,6 +1,7 @@
 //! Milestone 6 GPUI desktop UI: cached video thumbnails in the timeline plus the inline video
-//! player (thumbnail + play badge + duration chip, `F11` fullscreen, `Esc` exits fullscreen
-//! first, `Space` play/pause, scrubber, mute, `elapsed / total` clock, hardware badge).
+//! player (thumbnail + play badge + duration chip, `F`/`F11`/double-click fullscreen that fills
+//! the whole screen, `Esc` exits fullscreen first, `Space` play/pause, `+`/`-`/`0` resize,
+//! scrubber, mute, Download, Open externally, `elapsed / total` clock, hardware badge).
 //!
 //! Frames are pulled from the open `VideoPlaybackSession` on a `16 ms` timer that only exists
 //! while a video is playing and the window is active, uploaded through the existing
@@ -10,12 +11,17 @@
 //! the render stream and releases the frame buffer.
 
 use crate::desktop::{PostboxShell, RADIUS_BUBBLE_PX, RADIUS_CHIP_PX, RADIUS_MODAL_PX};
-use crate::m6::{VIDEO_PLAYER_TICK_MS, VideoThumbReady};
+use crate::desktop_m3::{lightbox_control_fg, lightbox_icon};
+use crate::m6::{
+    VIDEO_CONTROL_BAR_PX, VIDEO_PLAYER_TICK_MS, VideoPlayerUiState, VideoSizeStep, VideoThumbReady,
+};
 use crate::theme::ShadcnPalette;
 use crate::{FONT_MONO, scaled_px};
+use gpui_kit::assets::IconName;
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ObjectFit,
+    AnyElement, ClickEvent, Context, InteractiveElement as _, IntoElement, MouseButton, ObjectFit,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
     div, img, px, rgb,
 };
@@ -23,8 +29,10 @@ use postbox_core::Message;
 use postbox_media::decode::{DecodedFrame, DecodedImage};
 use postbox_media::video::VideoThumbnailCache;
 use postbox_media::{PREVIEW_MAX_H, PREVIEW_MAX_W};
-use postbox_platform::{AudioBackend, AudioRenderStream, VideoFrame, VideoPlaybackSession};
-use std::path::PathBuf;
+use postbox_platform::{
+    AudioBackend, AudioRenderStream, PlatformError, VideoFrame, VideoPlaybackSession,
+};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Texture key prefix for video bubble thumbnails (transient: purged on chat switch/minimize).
@@ -37,6 +45,29 @@ pub(crate) const VIDEO_SCRUB_SEGMENTS: usize = 20;
 pub(crate) const MAX_AUDIO_CHUNKS_PER_TICK: usize = 25;
 const AUDIO_BUFFER_TARGET_MS: u64 = 120;
 const MAX_VIDEO_DECODE_PER_TICK: usize = 8;
+/// Control bar buttons, as in the photo lightbox bar.
+const VIDEO_BUTTON_PX: f32 = 32.0;
+/// The floating player never gets narrower than its control bar, so a portrait clip sits on
+/// black bars instead of squeezing the buttons.
+const VIDEO_PANEL_MIN_W_PX: f32 = 600.0;
+
+/// Which OS handler an "Open externally" button hands a cached file to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExternalMedia {
+    Photo,
+    Video,
+}
+
+/// Opens a cached file in the OS default app; see `PostboxShell::external_launcher`.
+pub(crate) type ExternalLauncher = fn(&Path, ExternalMedia) -> Result<(), PlatformError>;
+
+/// The real launcher: the Windows shell, behind the platform's extension allowlists.
+pub(crate) fn launch_with_os(path: &Path, media: ExternalMedia) -> Result<(), PlatformError> {
+    match media {
+        ExternalMedia::Photo => postbox_platform::open_external_image(path),
+        ExternalMedia::Video => postbox_platform::open_external_video(path),
+    }
+}
 
 pub(crate) fn video_thumb_tex_key(chat_id: &str, msg_id: &str, path: &std::path::Path) -> String {
     format!(
@@ -293,6 +324,7 @@ impl PostboxShell {
 
     /// Releases the decoder, the render stream and the resident player frame.
     pub(crate) fn release_video_runtime(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_video_window_fullscreen(window);
         let Some(mut runtime) = self.video_runtime.take() else {
             return;
         };
@@ -323,6 +355,7 @@ impl PostboxShell {
         match self.vm.video_escape() {
             crate::m6::VideoEscapeOutcome::Ignored => false,
             crate::m6::VideoEscapeOutcome::ExitedFullscreen => {
+                self.sync_video_window_fullscreen(window);
                 cx.notify();
                 true
             }
@@ -334,12 +367,97 @@ impl PostboxShell {
         }
     }
 
-    pub(crate) fn toggle_video_fullscreen_ui(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn toggle_video_fullscreen_ui(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let changed = self.vm.toggle_video_fullscreen();
         if changed {
+            self.sync_video_window_fullscreen(window);
             cx.notify();
         }
         changed
+    }
+
+    /// Keeps the OS window fullscreen exactly while the player is, and only undoes a
+    /// fullscreen the player itself entered.
+    ///
+    /// Windows applies the toggle on a later task, so `is_fullscreen` can still report the old
+    /// state; leaving trusts our own flag instead.
+    pub(crate) fn sync_video_window_fullscreen(&mut self, window: &Window) {
+        let wanted = self.vm.video_player().is_some_and(|p| p.fullscreen);
+        if wanted && !self.video_entered_os_fullscreen && !window.is_fullscreen() {
+            window.toggle_fullscreen();
+            self.video_entered_os_fullscreen = true;
+        } else if !wanted && self.video_entered_os_fullscreen {
+            self.video_entered_os_fullscreen = false;
+            window.toggle_fullscreen();
+        }
+    }
+
+    pub(crate) fn resize_video_player_ui(
+        &mut self,
+        step: VideoSizeStep,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.vm.resize_video_player(step, viewport_size(window)) {
+            cx.notify();
+        }
+    }
+
+    /// Saves the playing video to Downloads; the notice over the picture hides itself.
+    pub(crate) fn download_video_ui(&mut self, cx: &mut Context<Self>) {
+        let _ = self.vm.download_video_player_file();
+        Self::clear_media_notices_later(cx);
+        cx.notify();
+    }
+
+    /// Pauses the inline copy, so its sound never plays over the external player, then hands
+    /// the cached file to the OS video player.
+    pub(crate) fn open_video_in_external_player_ui(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let playing = self
+            .vm
+            .video_player()
+            .is_some_and(|p| p.playing && !p.is_at_end());
+        if playing {
+            self.toggle_video_play_pause_ui(window, cx);
+        }
+        let launch = self.external_launcher;
+        self.vm
+            .open_video_player_externally(|path| launch(path, ExternalMedia::Video));
+        Self::clear_media_notices_later(cx);
+        cx.notify();
+    }
+
+    fn run_video_control(
+        &mut self,
+        control: VideoControl,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match control {
+            VideoControl::PlayPause => {
+                self.toggle_video_play_pause_ui(window, cx);
+            }
+            VideoControl::Mute => {
+                self.toggle_video_mute_ui(cx);
+            }
+            VideoControl::Size(step) => self.resize_video_player_ui(step, window, cx),
+            VideoControl::Download => self.download_video_ui(cx),
+            VideoControl::OpenExternal => self.open_video_in_external_player_ui(window, cx),
+            VideoControl::Fullscreen => {
+                self.toggle_video_fullscreen_ui(window, cx);
+            }
+            VideoControl::Close => {
+                self.close_video_player_ui(window, cx);
+            }
+        }
     }
 
     pub(crate) fn toggle_video_play_pause_ui(
@@ -873,11 +991,13 @@ impl PostboxShell {
             .into_any_element()
     }
 
-    /// The inline player: frame + controls, or a fullscreen overlay when `F11` is active.
+    /// The player: a floating panel the user can grow and shrink, or the whole window in
+    /// fullscreen, with the same icon control bar in both.
     pub(crate) fn render_video_player_overlay(
         &self,
         p: &ShadcnPalette,
         focus: &gpui_kit::FocusHandle,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let player = self.vm.video_player()?.clone();
@@ -890,35 +1010,20 @@ impl PostboxShell {
             .gpu_textures
             .peek(&frame_key)
             .and_then(|e| e.frame_at(0));
+        let viewport = viewport_size(window);
+        let (frame_w, frame_h) = player.display_size(viewport);
 
-        let (max_w, max_h) = if player.fullscreen {
-            (1600.0, 900.0)
-        } else {
-            (760.0, 420.0)
-        };
-        let (frame_w, frame_h) = fit_display(player.width, player.height, max_w, max_h);
-
-        let video_area: AnyElement = match frame {
-            Some(frame) => div()
+        let picture: AnyElement = match frame {
+            Some(frame) => img(frame)
                 .w(px(frame_w))
                 .h(px(frame_h))
-                .bg(rgb(0x000000))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    img(frame)
-                        .w(px(frame_w))
-                        .h(px(frame_h))
-                        .object_fit(ObjectFit::Contain),
-                )
+                .object_fit(ObjectFit::Contain)
                 .into_any_element(),
             None => div()
                 .id("video-player-frame-placeholder")
                 .test_support()
                 .w(px(frame_w))
                 .h(px(frame_h))
-                .bg(rgb(0x000000))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -927,6 +1032,27 @@ impl PostboxShell {
                 .child("Buffering")
                 .into_any_element(),
         };
+        let notice = player.notice.clone().map(|t| video_notice(t, label_px));
+        let surface = div()
+            .id("video-surface")
+            .test_support()
+            .relative()
+            .w_full()
+            .bg(rgb(0x000000))
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(player.fullscreen, |el| el.flex_1())
+            .when(!player.fullscreen, |el| el.h(px(frame_h)))
+            // A double-click toggles fullscreen, as in YouTube, VLC and QuickTime.
+            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                if event.click_count() == 2 {
+                    this.toggle_video_fullscreen_ui(window, cx);
+                }
+            }))
+            .child(picture)
+            .children(notice);
 
         // Scrubber: 20 clickable segments spanning the clip.
         let mut scrubber = div()
@@ -937,7 +1063,7 @@ impl PostboxShell {
             .items_center()
             .gap(px(1.0))
             .h(px(14.0))
-            .flex_1()
+            .w_full()
             .cursor_pointer();
         let progress = player.progress_fraction();
         for segment in 0..VIDEO_SCRUB_SEGMENTS {
@@ -960,182 +1086,264 @@ impl PostboxShell {
             scrubber = scrubber.child(seg);
         }
 
-        let play_label = if player.playing { "❚❚" } else { "▶" };
-        let mute_label = if player.muted { "Unmute" } else { "Mute" };
-        let fullscreen_label = if player.fullscreen { "Exit F11" } else { "F11" };
-
-        let controls = div()
-            .w_full()
-            .px_3()
-            .py_2()
-            .bg(rgb(p.card))
-            .border_t_1()
-            .border_color(rgb(p.border))
+        let btn = |c, cx: &mut Context<Self>| video_control(c, &player, viewport, p, cx);
+        let divider = || div().w(px(1.0)).h(px(20.0)).mx_1().bg(rgb(p.border));
+        let clock = div()
+            .id("video-clock")
+            .test_support()
+            .px_1()
+            .font_family(FONT_MONO)
+            .child(player.clock_label());
+        let badge = div()
+            .id("video-hw-badge")
+            .test_support()
+            .px_1p5()
+            .py_0p5()
+            .rounded(px(RADIUS_CHIP_PX))
+            .bg(rgb(p.secondary))
+            .text_color(rgb(p.muted_foreground))
+            .child(player.decode_badge());
+        let mut buttons = div()
             .flex()
             .flex_row()
             .items_center()
-            .gap_2()
-            .child(
-                div()
-                    .id("video-play-pause")
-                    .test_support()
-                    .w(px(28.0))
-                    .h(px(28.0))
-                    .rounded(px(RADIUS_CHIP_PX))
-                    .bg(rgb(p.primary))
-                    .text_color(rgb(p.primary_foreground))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_video_play_pause_ui(window, cx);
-                    }))
-                    .child(play_label),
-            )
-            .child(
-                div()
-                    .id("video-clock")
-                    .test_support()
-                    .font_family(FONT_MONO)
-                    .text_size(px(label_px))
-                    .text_color(rgb(p.foreground))
-                    .child(player.clock_label()),
-            )
-            .child(scrubber)
-            .child(
-                div()
-                    .id("video-hw-badge")
-                    .test_support()
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded(px(RADIUS_CHIP_PX))
-                    .bg(rgb(p.secondary))
-                    .text_size(px(label_px))
-                    .text_color(rgb(p.muted_foreground))
-                    .child(player.decode_badge()),
-            )
-            .child(
-                div()
-                    .id("video-mute")
-                    .test_support()
-                    .px_2()
-                    .py_0p5()
-                    .rounded(px(RADIUS_CHIP_PX))
-                    .bg(rgb(p.muted))
-                    .text_size(px(label_px))
-                    .text_color(rgb(p.foreground))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_video_mute_ui(cx);
-                    }))
-                    .child(mute_label),
-            )
-            .child(
-                div()
-                    .id("video-fullscreen")
-                    .test_support()
-                    .px_2()
-                    .py_0p5()
-                    .rounded(px(RADIUS_CHIP_PX))
-                    .bg(rgb(p.muted))
-                    .text_size(px(label_px))
-                    .text_color(rgb(p.foreground))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_video_fullscreen_ui(cx);
-                    }))
-                    .child(fullscreen_label),
-            )
-            .child(
-                div()
-                    .id("video-close")
-                    .test_support()
-                    .px_2()
-                    .py_0p5()
-                    .rounded(px(RADIUS_CHIP_PX))
-                    .bg(rgb(p.muted))
-                    .text_size(px(label_px))
-                    .text_color(rgb(p.foreground))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.close_video_player_ui(window, cx);
-                    }))
-                    .child("Esc"),
-            );
+            .gap_1()
+            .child(btn(VideoControl::PlayPause, cx))
+            .child(clock)
+            .child(badge)
+            .child(div().flex_1())
+            .child(btn(VideoControl::Mute, cx));
+        // Fullscreen always fills the window, so the size buttons only show inline.
+        if !player.fullscreen {
+            buttons = buttons
+                .child(divider())
+                .child(btn(VideoControl::Size(VideoSizeStep::Smaller), cx))
+                .child(btn(VideoControl::Size(VideoSizeStep::Reset), cx))
+                .child(btn(VideoControl::Size(VideoSizeStep::Larger), cx));
+        }
+        let buttons = buttons
+            .child(divider())
+            .child(btn(VideoControl::Download, cx))
+            .child(btn(VideoControl::OpenExternal, cx))
+            .child(btn(VideoControl::Fullscreen, cx))
+            .child(btn(VideoControl::Close, cx));
 
-        let body = div()
+        let controls = div()
+            .w_full()
+            .h(px(VIDEO_CONTROL_BAR_PX))
+            .flex_none()
+            .px_2()
             .flex()
             .flex_col()
-            .rounded(px(RADIUS_MODAL_PX))
-            .overflow_hidden()
-            .bg(rgb(p.background))
-            .border_1()
+            .justify_center()
+            .gap(px(2.0))
+            .bg(rgb(p.card))
+            .border_t_1()
             .border_color(rgb(p.border))
-            .child(video_area)
-            .child(controls);
+            .text_size(px(label_px))
+            .text_color(rgb(p.foreground))
+            .child(scrubber)
+            .child(buttons);
 
-        let wrapper = if player.fullscreen {
-            div()
-                .id("video-player-overlay")
-                .test_support()
-                .absolute()
-                .inset_0()
-                .bg(gpui_kit::hsla(0.0, 0.0, 0.0, 0.92))
-                .track_focus(focus)
-                .key_context("PostboxVideoPlayer")
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_click(cx.listener(|this, _, window, cx| {
-                    // Click outside the player exits fullscreen first (Esc semantics).
-                    this.handle_video_escape(window, cx);
-                }))
-                .child(body)
-        } else {
-            div()
-                .id("video-player-overlay")
-                .test_support()
-                .absolute()
-                .right(px(24.0))
-                .bottom(px(96.0))
-                .track_focus(focus)
-                .key_context("PostboxVideoPlayer")
-                .rounded(px(RADIUS_MODAL_PX))
-                .shadow_lg()
-                .child(body)
-        };
-        Some(wrapper.into_any_element())
+        let panel_w = frame_w.max(VIDEO_PANEL_MIN_W_PX);
+        let overlay = div()
+            .id("video-player-overlay")
+            .test_support()
+            .track_focus(focus)
+            .key_context("PostboxVideoPlayer")
+            .occlude()
+            .absolute()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            // True fullscreen: edge to edge on black, no panel chrome.
+            .when(player.fullscreen, |el| el.inset_0().bg(rgb(0x000000)))
+            .when(!player.fullscreen, |panel| {
+                panel
+                    .right(px(24.0))
+                    .bottom(px(96.0))
+                    .w(px(panel_w))
+                    .rounded(px(RADIUS_MODAL_PX))
+                    .bg(rgb(p.background))
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .shadow_lg()
+            })
+            .child(surface)
+            .child(controls);
+        Some(overlay.into_any_element())
     }
 }
 
-/// Fits a decoded frame into the player's display box without upscaling past the panel.
-pub(crate) fn fit_display(width: u32, height: u32, max_w: f32, max_h: f32) -> (f32, f32) {
-    if width == 0 || height == 0 {
-        return (max_w.min(320.0), max_h.min(180.0));
+/// A button in the video player's control bar.
+#[derive(Clone, Copy)]
+enum VideoControl {
+    PlayPause,
+    Mute,
+    Size(VideoSizeStep),
+    Download,
+    OpenExternal,
+    Fullscreen,
+    Close,
+}
+
+impl VideoControl {
+    fn id(self) -> &'static str {
+        match self {
+            Self::PlayPause => "video-play-pause",
+            Self::Mute => "video-mute",
+            Self::Size(VideoSizeStep::Smaller) => "video-size-down",
+            Self::Size(VideoSizeStep::Reset) => "video-size-reset",
+            Self::Size(VideoSizeStep::Larger) => "video-size-up",
+            Self::Download => "video-download",
+            Self::OpenExternal => "video-open-external",
+            Self::Fullscreen => "video-fullscreen",
+            Self::Close => "video-close",
+        }
     }
-    let scale_w = max_w / width as f32;
-    let scale_h = max_h / height as f32;
-    let scale = scale_w.min(scale_h);
-    (
-        (width as f32 * scale).round(),
-        (height as f32 * scale).round(),
-    )
+
+    fn aria_label(self, player: &VideoPlayerUiState) -> &'static str {
+        match self {
+            Self::PlayPause if player.playing => "Pause",
+            Self::PlayPause => "Play",
+            Self::Mute if player.muted => "Unmute",
+            Self::Mute => "Mute",
+            Self::Size(VideoSizeStep::Smaller) => "Smaller video",
+            Self::Size(VideoSizeStep::Reset) => "Reset video size",
+            Self::Size(VideoSizeStep::Larger) => "Larger video",
+            Self::Download => "Download video",
+            Self::OpenExternal => "Open in external player",
+            Self::Fullscreen if player.fullscreen => "Exit fullscreen",
+            Self::Fullscreen => "Fullscreen",
+            Self::Close => "Close video",
+        }
+    }
+
+    /// `None` for the size pill, which shows its percentage instead.
+    fn icon(self, player: &VideoPlayerUiState) -> Option<IconName> {
+        let icon = match self {
+            Self::PlayPause if player.playing => IconName::Pause,
+            Self::PlayPause => IconName::Play,
+            Self::Mute if player.muted => IconName::VolumeX,
+            Self::Mute => IconName::Volume2,
+            Self::Size(VideoSizeStep::Smaller) => IconName::ZoomOut,
+            Self::Size(VideoSizeStep::Reset) => return None,
+            Self::Size(VideoSizeStep::Larger) => IconName::ZoomIn,
+            Self::Download => IconName::Download,
+            Self::OpenExternal => IconName::ExternalLink,
+            Self::Fullscreen if player.fullscreen => IconName::Minimize2,
+            Self::Fullscreen => IconName::Maximize2,
+            Self::Close => IconName::X,
+        };
+        Some(icon)
+    }
+
+    fn enabled(self, player: &VideoPlayerUiState, viewport: (f32, f32)) -> bool {
+        match self {
+            Self::Size(VideoSizeStep::Smaller) => player.can_shrink(),
+            Self::Size(VideoSizeStep::Larger) => player.can_grow(viewport),
+            _ => true,
+        }
+    }
+}
+
+/// One control bar button. Like the lightbox buttons it hides what is under it from the
+/// mouse and keeps the click to itself.
+fn video_control(
+    control: VideoControl,
+    player: &VideoPlayerUiState,
+    viewport: (f32, f32),
+    p: &ShadcnPalette,
+    cx: &mut Context<PostboxShell>,
+) -> AnyElement {
+    let hover_bg = rgb(p.muted);
+    let fg = lightbox_control_fg(control.enabled(player, viewport), p);
+    let button = div()
+        .id(control.id())
+        .test_support()
+        .aria_label(control.aria_label(player))
+        .occlude()
+        .h(px(VIDEO_BUTTON_PX))
+        .min_w(px(VIDEO_BUTTON_PX))
+        .flex_none()
+        .rounded(px(RADIUS_CHIP_PX))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(rgb(fg))
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover_bg))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            cx.stop_propagation();
+            this.run_video_control(control, window, cx);
+        }));
+    match control.icon(player) {
+        Some(icon) => button.child(lightbox_icon(icon)).into_any_element(),
+        None => button.px_2().child(player.size_label()).into_any_element(),
+    }
+}
+
+/// "Saved to Downloads" and friends, floating over the bottom of the picture.
+fn video_notice(text: String, text_px: f32) -> AnyElement {
+    let chip = div()
+        .id("video-notice")
+        .test_support()
+        .px_3()
+        .py_1()
+        .rounded(px(RADIUS_CHIP_PX))
+        .bg(gpui_kit::hsla(0.0, 0.0, 0.0, 0.75))
+        .text_size(px(text_px))
+        .text_color(rgb(0xffffff))
+        .child(text);
+    div()
+        .absolute()
+        .left(px(0.0))
+        .right(px(0.0))
+        .bottom(px(12.0))
+        .flex()
+        .justify_center()
+        .child(chip)
+        .into_any_element()
+}
+
+fn viewport_size(window: &Window) -> (f32, f32) {
+    let size = window.viewport_size();
+    (f32::from(size.width), f32::from(size.height))
 }
 
 /// Local alias so this module does not need the fully-qualified chat key type everywhere.
 use postbox_core::ChatKey;
 
+/// Stand-in for `launch_with_os` in desktop tests: records what would have opened, so no
+/// real photo viewer or video player starts on a CI runner.
+#[cfg(all(test, feature = "desktop-test"))]
+pub(crate) mod test_launcher {
+    use super::ExternalMedia;
+    use postbox_platform::PlatformError;
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    type Launches = Vec<(PathBuf, ExternalMedia)>;
+
+    thread_local! {
+        static LAUNCHED: RefCell<Launches> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) fn record(path: &Path, media: ExternalMedia) -> Result<(), PlatformError> {
+        let entry = (path.to_path_buf(), media);
+        LAUNCHED.with_borrow_mut(|launched| launched.push(entry));
+        Ok(())
+    }
+
+    /// Everything recorded on this test thread so far, emptying the list.
+    pub(crate) fn take() -> Launches {
+        LAUNCHED.take()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn display_fit_keeps_aspect_and_handles_zero_sizes() {
-        assert_eq!(fit_display(640, 360, 760.0, 420.0), (747.0, 420.0));
-        assert_eq!(fit_display(360, 640, 760.0, 420.0), (236.0, 420.0));
-        assert_eq!(fit_display(0, 0, 760.0, 420.0), (320.0, 180.0));
-    }
 
     #[test]
     fn decoded_conversion_swaps_red_and_blue() {
@@ -1674,6 +1882,7 @@ mod desktop_tests {
         cx.update(|cx| {
             assert!(h.shell.read(cx).vm.video_player().unwrap().fullscreen);
         });
+        assert!(os_fullscreen(cx, &h), "F11 fullscreens the window");
         cx.update_window(h.handle.into(), |_, window, cx| {
             window.press("escape", cx);
         })
@@ -1684,6 +1893,7 @@ mod desktop_tests {
             assert!(player.is_some(), "Esc must exit fullscreen before closing");
             assert!(!player.unwrap().fullscreen);
         });
+        assert!(!os_fullscreen(cx, &h), "Esc restores the window");
         cx.update_window(h.handle.into(), |_, window, cx| {
             window.press("escape", cx);
         })
@@ -1696,6 +1906,173 @@ mod desktop_tests {
         });
 
         let _ = std::fs::remove_dir_all(&h.data_dir);
+    }
+
+    fn os_fullscreen(cx: &mut TestAppContext, h: &Harness) -> bool {
+        cx.update_window(h.handle.into(), |_, window, _| window.is_fullscreen())
+            .unwrap()
+    }
+
+    fn player(cx: &mut TestAppContext, h: &Harness) -> crate::m6::VideoPlayerUiState {
+        cx.update(|cx| h.shell.read(cx).vm.video_player().cloned())
+            .expect("player open")
+    }
+
+    /// Renders and returns the height of the picture area and whether `id` is on screen.
+    fn surface_height(cx: &mut TestAppContext, h: &Harness, id: &'static str) -> (f32, bool) {
+        cx.update_window(h.handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let surface = window.find("video-surface").bounds();
+            (
+                f32::from(surface.size.height),
+                window.try_find(id).is_some(),
+            )
+        })
+        .unwrap()
+    }
+
+    fn press(cx: &mut TestAppContext, h: &Harness, key: &str) {
+        cx.update_window(h.handle.into(), |_, window, cx| window.press(key, cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn click(cx: &mut TestAppContext, h: &Harness, id: &'static str) {
+        cx.update_window(h.handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    /// PORU-52: the player grows and shrinks, goes truly fullscreen, saves to Downloads and
+    /// opens in the external player, all from its own control bar and keys.
+    #[gpui_kit::test]
+    fn control_bar_resizes_fullscreens_downloads_and_opens_externally(cx: &mut TestAppContext) {
+        let h = open_harness(cx);
+        let downloads = h.data_dir.join("Downloads");
+        let downloads_dir = downloads.clone();
+        let _ = test_launcher::take();
+        cx.update_window(h.handle.into(), |_, window, cx| {
+            h.shell.update(cx, |this, cx| {
+                this.external_launcher = test_launcher::record;
+                this.vm.m3.downloads_dir = downloads_dir;
+                assert!(this.open_video_player_for("vid1", window, cx));
+            });
+            window.render_frame(cx);
+            for (id, label) in [
+                ("video-play-pause", "Pause"),
+                ("video-mute", "Mute"),
+                ("video-size-down", "Smaller video"),
+                ("video-size-reset", "Reset video size"),
+                ("video-size-up", "Larger video"),
+                ("video-download", "Download video"),
+                ("video-open-external", "Open in external player"),
+                ("video-fullscreen", "Fullscreen"),
+                ("video-close", "Close video"),
+            ] {
+                assert_eq!(window.find(id).label(), Some(label), "{id}");
+            }
+        })
+        .unwrap();
+        cx.run_until_parked();
+        // 1280x720 in the 1200x800 window: 420 px tall at 100%.
+        assert_eq!(surface_height(cx, &h, "video-size-up"), (420.0, true));
+
+        // `=` and `+` grow, `-` shrinks, `0` resets, in 25% steps.
+        for (key, pct, height) in [("=", 125, 525.0), ("-", 100, 420.0), ("-", 75, 315.0)] {
+            press(cx, &h, key);
+            assert_eq!(player(cx, &h).size_pct, pct, "after {key}");
+            let (shown_h, _) = surface_height(cx, &h, "video-size-up");
+            assert_eq!(shown_h, height, "after {key}");
+        }
+        press(cx, &h, "0");
+        assert_eq!(player(cx, &h).size_pct, 100);
+        click(cx, &h, "video-size-up");
+        assert_eq!(player(cx, &h).size_pct, 125);
+
+        // `F` fills the whole window above the bar and puts the window in fullscreen.
+        press(cx, &h, "f");
+        assert!(player(cx, &h).fullscreen);
+        assert!(os_fullscreen(cx, &h));
+        assert_eq!(surface_height(cx, &h, "video-size-up"), (736.0, false));
+        cx.update_window(h.handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let overlay = window.find("video-player-overlay").bounds();
+            assert_eq!(overlay.size, gpui_kit::size(px(1200.0), px(800.0)));
+            let fullscreen = window.find("video-fullscreen");
+            assert_eq!(fullscreen.label(), Some("Exit fullscreen"));
+        })
+        .unwrap();
+
+        // The fullscreen button leaves fullscreen without closing the player.
+        click(cx, &h, "video-fullscreen");
+        assert!(!player(cx, &h).fullscreen);
+        assert!(!os_fullscreen(cx, &h));
+        assert_eq!(surface_height(cx, &h, "video-size-up"), (525.0, true));
+
+        // A double-click on the picture toggles fullscreen; Esc comes back.
+        cx.update_window(h.handle.into(), |_, window, cx| {
+            window.double_click("video-surface", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(player(cx, &h).fullscreen);
+        assert!(os_fullscreen(cx, &h));
+        press(cx, &h, "escape");
+        assert!(!player(cx, &h).fullscreen);
+        assert!(!os_fullscreen(cx, &h));
+
+        // Download saves the original file and says so over the picture.
+        click(cx, &h, "video-download");
+        let saved = std::fs::read(downloads.join("clip.mp4")).unwrap();
+        assert_eq!(saved, b"fake-mp4-bytes");
+        let notice = player(cx, &h).notice;
+        assert_eq!(notice.as_deref(), Some("Saved to Downloads"));
+        assert!(surface_height(cx, &h, "video-notice").1);
+
+        // Open externally pauses the inline copy and its sound, then hands the file over.
+        assert!(player(cx, &h).playing);
+        click(cx, &h, "video-open-external");
+        let after = player(cx, &h);
+        assert!(!after.playing, "the inline copy pauses");
+        let notice = after.notice.unwrap_or_default();
+        assert_eq!(notice, "Opened in your video player");
+        let launched = test_launcher::take();
+        assert_eq!(launched, [(h.video_path.clone(), ExternalMedia::Video)]);
+        assert!(h.audio.render_snapshots().iter().any(|s| s.paused));
+
+        // Closing from fullscreen also gives the window back.
+        press(cx, &h, "f");
+        assert!(os_fullscreen(cx, &h));
+        click(cx, &h, "video-close");
+        cx.update(|cx| {
+            let shell = h.shell.read(cx);
+            assert!(shell.vm.video_player().is_none());
+            assert!(!shell.video_entered_os_fullscreen);
+        });
+        assert!(!os_fullscreen(cx, &h));
+        std::fs::remove_dir_all(&h.data_dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_window_the_user_made_fullscreen_stays_fullscreen(cx: &mut TestAppContext) {
+        let h = open_harness(cx);
+        cx.update_window(h.handle.into(), |_, window, cx| {
+            window.toggle_fullscreen();
+            h.shell.update(cx, |this, cx| {
+                assert!(this.open_video_player_for("vid1", window, cx));
+                assert!(this.toggle_video_fullscreen_ui(window, cx));
+                assert!(!this.video_entered_os_fullscreen);
+                assert!(this.handle_video_escape(window, cx));
+                assert!(this.vm.video_player_is_open());
+                this.close_video_player_ui(window, cx);
+            });
+            assert!(window.is_fullscreen(), "the user's fullscreen stays");
+        })
+        .unwrap();
+        std::fs::remove_dir_all(&h.data_dir).unwrap();
     }
 
     #[gpui_kit::test]

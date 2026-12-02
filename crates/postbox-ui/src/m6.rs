@@ -1,7 +1,8 @@
 //! Milestone 6 headless state & controller for Features #33/#34:
 //! disk-cached video thumbnails plus the inline video player (double-click to open, `Space`
-//! play/pause, scrubber seek, mute, `F11` fullscreen, `Esc` exits fullscreen before closing),
-//! A/V sync against the WASAPI playback clock, pause-when-occluded, and chat-switch cleanup.
+//! play/pause, scrubber seek, mute, `+`/`-` resize, `F`/`F11` fullscreen, `Esc` exits
+//! fullscreen before closing, Download and Open externally), A/V sync against the WASAPI
+//! playback clock, pause-when-occluded, and chat-switch cleanup.
 //!
 //! Everything here is pure state so it is fully testable headless; `desktop_m6.rs` only paints
 //! it and pumps frames/audio from the open `VideoPlaybackSession`.
@@ -9,10 +10,11 @@
 use crate::viewmodel::{PostboxViewModel, now_epoch_millis_public};
 use postbox_core::{ChatKey, Message};
 use postbox_media::drain::media_cache_key;
+use postbox_media::lightbox::{SavedMediaKind, save_media_to_dir};
 use postbox_media::{CachedVideoThumbnail, format_duration_chip};
-use postbox_platform::VideoMetadata;
+use postbox_platform::{PlatformError, VideoMetadata, external_video_extension_allowed};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Frame presentation tick while the player is playing (`16 ms`, one 60 Hz frame). The timer is
 /// armed only while playing, never at idle (`0.0%` idle CPU/GPU).
@@ -20,6 +22,17 @@ pub const VIDEO_PLAYER_TICK_MS: u64 = 16;
 /// Hard cap on one decoded frame held by the player (`PREVIEW_MAX_W` x `PREVIEW_MAX_H` x 4 is
 /// ~420 KiB; anything far beyond that is a decode bug, not a real frame).
 pub const MAX_VIDEO_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// Picture box of the floating player at `100%`, the size it has always opened at.
+pub const VIDEO_INLINE_BOX_PX: (f32, f32) = (760.0, 420.0);
+/// Room the floating player keeps from the window edges: its `24 px` right and `96 px` bottom
+/// offsets plus the same gutter on the far sides.
+pub const VIDEO_INLINE_GUTTER_PX: (f32, f32) = (48.0, 120.0);
+/// Control bar under the picture: the scrubber row plus the button row.
+pub const VIDEO_CONTROL_BAR_PX: f32 = 64.0;
+pub const VIDEO_SIZE_MIN_PCT: u16 = 75;
+pub const VIDEO_SIZE_DEFAULT_PCT: u16 = 100;
+pub const VIDEO_SIZE_MAX_PCT: u16 = 200;
+pub const VIDEO_SIZE_STEP_PCT: u16 = 25;
 
 /// Thumbnail state for one video message bubble.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +91,50 @@ pub enum VideoEscapeOutcome {
     Closed,
 }
 
+/// One press of the player's size buttons (`-`, `0`, `+`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoSizeStep {
+    Smaller,
+    Reset,
+    Larger,
+}
+
+/// Fits a decoded frame into a display box, keeping its aspect ratio.
+pub fn fit_display(width: u32, height: u32, max_w: f32, max_h: f32) -> (f32, f32) {
+    if width == 0 || height == 0 {
+        return (max_w.min(320.0), max_h.min(180.0));
+    }
+    let scale_w = max_w / width as f32;
+    let scale_h = max_h / height as f32;
+    let scale = scale_w.min(scale_h);
+    (
+        (width as f32 * scale).round(),
+        (height as f32 * scale).round(),
+    )
+}
+
+/// Picture size for a `width x height` clip in a `viewport` (window size in px).
+///
+/// Fullscreen fills the window above the control bar. Inline scales the `760 x 420` box by
+/// `size_pct` and never lets the floating player leave the window.
+pub fn video_display_size(
+    (width, height): (u32, u32),
+    (viewport_w, viewport_h): (f32, f32),
+    size_pct: u16,
+    fullscreen: bool,
+) -> (f32, f32) {
+    let room_h = (viewport_h - VIDEO_CONTROL_BAR_PX).max(1.0);
+    if fullscreen {
+        return fit_display(width, height, viewport_w.max(1.0), room_h);
+    }
+    let scale = f32::from(size_pct) / 100.0;
+    let (box_w, box_h) = VIDEO_INLINE_BOX_PX;
+    let (gutter_w, gutter_h) = VIDEO_INLINE_GUTTER_PX;
+    let max_w = (box_w * scale).min(viewport_w - gutter_w).max(1.0);
+    let max_h = (box_h * scale).min(room_h - gutter_h).max(1.0);
+    fit_display(width, height, max_w, max_h)
+}
+
 /// Live inline-player state (one player at a time).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VideoPlayerUiState {
@@ -92,6 +149,10 @@ pub struct VideoPlayerUiState {
     pub playing: bool,
     pub muted: bool,
     pub fullscreen: bool,
+    /// Floating player size, `75..=200` in `25` steps; fullscreen ignores it.
+    pub size_pct: u16,
+    /// "Saved to Downloads" and friends, shown over the picture for a few seconds.
+    pub notice: Option<String>,
     /// Paused because the window was minimized/occluded.
     pub occluded: bool,
     /// Presentation clock the scrubber and frame selection follow (`ms`).
@@ -155,6 +216,51 @@ impl VideoPlayerUiState {
 
     pub fn is_at_end(&self) -> bool {
         self.duration_ms > 0 && self.presentation_ms() >= self.duration_ms
+    }
+
+    /// Picture size in the current window; see [`video_display_size`].
+    pub fn display_size(&self, viewport: (f32, f32)) -> (f32, f32) {
+        let source = (self.width, self.height);
+        video_display_size(source, viewport, self.size_pct, self.fullscreen)
+    }
+
+    /// Size pill text (`125%`).
+    pub fn size_label(&self) -> String {
+        format!("{}%", self.size_pct)
+    }
+
+    pub fn can_shrink(&self) -> bool {
+        !self.fullscreen && self.size_pct > VIDEO_SIZE_MIN_PCT
+    }
+
+    pub fn can_grow(&self, viewport: (f32, f32)) -> bool {
+        let step = VideoSizeStep::Larger;
+        self.next_size_pct(step, viewport).is_some()
+    }
+
+    /// The size one step away, or `None` in fullscreen, at a limit, or when the window has no
+    /// room left for a bigger picture.
+    fn next_size_pct(&self, step: VideoSizeStep, viewport: (f32, f32)) -> Option<u16> {
+        if self.fullscreen {
+            return None;
+        }
+        let next = match step {
+            VideoSizeStep::Smaller => self.size_pct.saturating_sub(VIDEO_SIZE_STEP_PCT),
+            VideoSizeStep::Reset => VIDEO_SIZE_DEFAULT_PCT,
+            VideoSizeStep::Larger => self.size_pct.saturating_add(VIDEO_SIZE_STEP_PCT),
+        };
+        let next = next.clamp(VIDEO_SIZE_MIN_PCT, VIDEO_SIZE_MAX_PCT);
+        if next == self.size_pct {
+            return None;
+        }
+        if step == VideoSizeStep::Larger {
+            let (w, h) = self.display_size(viewport);
+            let bigger = video_display_size((self.width, self.height), viewport, next, false);
+            if bigger.0 <= w && bigger.1 <= h {
+                return None;
+            }
+        }
+        Some(next)
     }
 }
 
@@ -392,6 +498,8 @@ impl PostboxViewModel {
             playing: true,
             muted: false,
             fullscreen: false,
+            size_pct: VIDEO_SIZE_DEFAULT_PCT,
+            notice: None,
             occluded: false,
             position_ms: 0,
             wall_clock_ms: 0,
@@ -481,6 +589,85 @@ impl PostboxViewModel {
         };
         player.fullscreen = !player.fullscreen;
         true
+    }
+
+    /// Grows, shrinks or resets the floating player. `viewport` is the window size, so `+`
+    /// stops once the picture cannot get any bigger.
+    pub fn resize_video_player(&mut self, step: VideoSizeStep, viewport: (f32, f32)) -> bool {
+        let Some(player) = self.m6.player.as_mut() else {
+            return false;
+        };
+        let Some(next) = player.next_size_pct(step, viewport) else {
+            return false;
+        };
+        player.size_pct = next;
+        true
+    }
+
+    /// Hides the notice shown over the picture.
+    pub fn clear_video_notice(&mut self) -> bool {
+        self.m6
+            .player
+            .as_mut()
+            .is_some_and(|player| player.notice.take().is_some())
+    }
+
+    /// Copies the playing video into the user's `Downloads` folder.
+    pub fn download_video_player_file(&mut self) -> Result<PathBuf, String> {
+        let dir = self.m3.downloads_dir.clone();
+        self.download_video_player_file_to(&dir)
+    }
+
+    /// Copies the original bytes of the playing video into `dir` under the sender's file name,
+    /// never overwriting anything, and reports the outcome over the picture.
+    pub fn download_video_player_file_to(&mut self, dir: &Path) -> Result<PathBuf, String> {
+        let Some(player) = self.m6.player.as_ref() else {
+            return Err("No video open".to_owned());
+        };
+        let (src, msg_id) = (player.path.clone(), player.msg_id.clone());
+        let name = self
+            .messages
+            .iter()
+            .find(|m| m.msg_id == msg_id)
+            .and_then(|m| m.filename.clone());
+        let kind = SavedMediaKind::Video;
+        let outcome = save_media_to_dir(&src, name.as_deref(), kind, &msg_id, dir)
+            .map_err(|err| format!("Could not save video: {err}"));
+        let folder = crate::m3::display_file_name(dir);
+        let (status, chip) = match &outcome {
+            Ok(path) => (
+                format!("Saved {} to {folder}", crate::m3::display_file_name(path)),
+                format!("Saved to {folder}"),
+            ),
+            Err(err) => (err.clone(), err.clone()),
+        };
+        self.set_status_notice(status);
+        if let Some(player) = self.m6.player.as_mut() {
+            player.notice = Some(chip);
+        }
+        outcome
+    }
+
+    /// Hands the playing video's cached file to the OS video player through `launch` and
+    /// reports the outcome over the picture. The caller pauses inline playback first.
+    pub fn open_video_player_externally(
+        &mut self,
+        launch: impl FnOnce(&Path) -> Result<(), PlatformError>,
+    ) -> bool {
+        let Some(player) = self.m6.player.as_mut() else {
+            return false;
+        };
+        let (opened, notice) = if external_video_extension_allowed(&player.path) {
+            match launch(&player.path) {
+                Ok(()) => (true, "Opened in your video player"),
+                Err(_) => (false, "Windows could not open the video"),
+            }
+        } else {
+            (false, "This file type cannot open outside Postbox")
+        };
+        player.notice = Some(notice.to_owned());
+        self.set_status_notice(notice);
+        opened
     }
 
     pub fn toggle_video_mute(&mut self) -> bool {
@@ -1072,6 +1259,161 @@ mod tests {
         // Second call after the state is set does not re-queue.
         vm.set_video_thumbnail_extracting(&chat, "vid1");
         assert!(vm.video_thumbnails_to_extract().is_empty());
+    }
+
+    #[test]
+    fn display_fit_keeps_aspect_and_handles_zero_sizes() {
+        assert_eq!(fit_display(640, 360, 760.0, 420.0), (747.0, 420.0));
+        assert_eq!(fit_display(360, 640, 760.0, 420.0), (236.0, 420.0));
+        assert_eq!(fit_display(0, 0, 760.0, 420.0), (320.0, 180.0));
+    }
+
+    #[test]
+    fn inline_size_scales_by_step_and_stays_inside_the_window() {
+        let hd = (1280, 720);
+        let window = (1200.0, 800.0);
+        assert_eq!(video_display_size(hd, window, 75, false), (560.0, 315.0));
+        assert_eq!(video_display_size(hd, window, 100, false), (747.0, 420.0));
+        assert_eq!(video_display_size(hd, window, 125, false), (933.0, 525.0));
+        // From 150% the window is full: 800 - 64 bar - 120 gutter leaves 616 px of height.
+        let capped = video_display_size(hd, window, 200, false);
+        assert_eq!(capped, (1095.0, 616.0));
+        assert_eq!(video_display_size(hd, window, 150, false), capped);
+        // A tiny window still gets a picture, never a negative size.
+        let tiny = video_display_size(hd, (100.0, 100.0), 200, false);
+        assert!(tiny.0 >= 1.0 && tiny.1 >= 1.0);
+        // Portrait clips keep their shape.
+        let portrait = video_display_size((360, 640), window, 100, false);
+        assert_eq!(portrait, (236.0, 420.0));
+    }
+
+    #[test]
+    fn fullscreen_fills_the_window_above_the_control_bar() {
+        let window = (1200.0, 800.0);
+        let room_h = window.1 - VIDEO_CONTROL_BAR_PX;
+        for (source, expected) in [
+            ((1280, 720), (1200.0, 675.0)),
+            ((720, 1280), (414.0, 736.0)),
+            ((1000, 1000), (736.0, 736.0)),
+        ] {
+            let size = video_display_size(source, window, 100, true);
+            assert_eq!(size, expected, "{source:?}");
+            assert!(size.0 <= window.0 && size.1 <= room_h);
+            // The inline size step never changes the fullscreen picture.
+            assert_eq!(video_display_size(source, window, 75, true), size);
+        }
+    }
+
+    #[test]
+    fn size_steps_clamp_and_stop_when_the_window_is_full() {
+        let (mut vm, chat) = seeded_vm();
+        seed_media_path(&mut vm, &chat, PathBuf::from("/tmp/clip.mp4"));
+        assert!(open_player(&mut vm, 4_000));
+        let window = (1200.0, 800.0);
+        let size = |vm: &PostboxViewModel| vm.video_player().unwrap().size_pct;
+        assert_eq!(size(&vm), VIDEO_SIZE_DEFAULT_PCT);
+        assert_eq!(vm.video_player().unwrap().size_label(), "100%");
+
+        assert!(vm.resize_video_player(VideoSizeStep::Smaller, window));
+        assert_eq!(size(&vm), 75);
+        assert!(!vm.video_player().unwrap().can_shrink());
+        assert!(!vm.resize_video_player(VideoSizeStep::Smaller, window));
+
+        // A 640x360 clip grows up to 150%; past that this window has no more room.
+        for expected in [100, 125, 150] {
+            assert!(vm.resize_video_player(VideoSizeStep::Larger, window));
+            assert_eq!(size(&vm), expected);
+        }
+        assert!(!vm.video_player().unwrap().can_grow(window));
+        assert!(!vm.resize_video_player(VideoSizeStep::Larger, window));
+        // A big window lets it reach the 200% ceiling and no further.
+        let big = (4000.0, 3000.0);
+        for expected in [175, 200] {
+            assert!(vm.resize_video_player(VideoSizeStep::Larger, big));
+            assert_eq!(size(&vm), expected);
+        }
+        assert_eq!(size(&vm), VIDEO_SIZE_MAX_PCT);
+        assert!(!vm.resize_video_player(VideoSizeStep::Larger, big));
+
+        assert!(vm.resize_video_player(VideoSizeStep::Reset, window));
+        assert_eq!(size(&vm), VIDEO_SIZE_DEFAULT_PCT);
+        assert!(!vm.resize_video_player(VideoSizeStep::Reset, window));
+
+        // Fullscreen ignores the size buttons.
+        assert!(vm.toggle_video_fullscreen());
+        assert!(!vm.resize_video_player(VideoSizeStep::Smaller, window));
+        assert!(!vm.video_player().unwrap().can_shrink());
+    }
+
+    #[test]
+    fn download_saves_the_video_under_its_name_and_shows_a_notice() {
+        let name = format!("postbox-m6-download-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("a1b2c3.mp4");
+        std::fs::write(&src, b"video-bytes").unwrap();
+        let downloads = dir.join("Downloads");
+
+        let (mut vm, chat) = seeded_vm();
+        assert_eq!(
+            vm.download_video_player_file_to(&downloads),
+            Err("No video open".to_owned())
+        );
+        seed_media_path(&mut vm, &chat, src);
+        assert!(open_player(&mut vm, 4_000));
+        let first = vm.download_video_player_file_to(&downloads);
+        assert_eq!(first, Ok(downloads.join("clip.mp4")));
+        let saved = std::fs::read(downloads.join("clip.mp4")).unwrap();
+        assert_eq!(saved, b"video-bytes");
+        let second = vm.download_video_player_file_to(&downloads);
+        assert_eq!(second, Ok(downloads.join("clip (1).mp4")));
+        let status = vm.status_notice();
+        assert_eq!(status, Some("Saved clip (1).mp4 to Downloads"));
+        let notice = vm.video_player().unwrap().notice.clone();
+        assert_eq!(notice.as_deref(), Some("Saved to Downloads"));
+        assert!(vm.clear_video_notice());
+        assert!(!vm.clear_video_notice());
+
+        vm.m3.downloads_dir = downloads.clone();
+        assert_eq!(
+            vm.download_video_player_file(),
+            Ok(downloads.join("clip (2).mp4"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_externally_launches_only_safe_files_and_reports_the_outcome() {
+        let (mut vm, chat) = seeded_vm();
+        let mut launched = Vec::new();
+        assert!(!vm.open_video_player_externally(|path| {
+            launched.push(path.to_path_buf());
+            Ok(())
+        }));
+        assert!(launched.is_empty(), "no player, nothing to open");
+
+        seed_media_path(&mut vm, &chat, PathBuf::from("/tmp/clip.mp4"));
+        assert!(open_player(&mut vm, 4_000));
+        assert!(vm.open_video_player_externally(|path| {
+            launched.push(path.to_path_buf());
+            Ok(())
+        }));
+        assert_eq!(launched, [PathBuf::from("/tmp/clip.mp4")]);
+        let chip = |vm: &PostboxViewModel| vm.video_player().unwrap().notice.clone().unwrap();
+        assert_eq!(chip(&vm), "Opened in your video player");
+
+        let fail = |_: &Path| Err(PlatformError::OsUnavailable);
+        assert!(!vm.open_video_player_externally(fail));
+        assert_eq!(chip(&vm), "Windows could not open the video");
+
+        vm.m6.player.as_mut().unwrap().path = PathBuf::from("/tmp/clip.mp4.exe");
+        assert!(!vm.open_video_player_externally(|path| {
+            launched.push(path.to_path_buf());
+            Ok(())
+        }));
+        assert_eq!(launched.len(), 1, "unsafe files never reach the OS");
+        assert_eq!(chip(&vm), "This file type cannot open outside Postbox");
     }
 
     #[test]

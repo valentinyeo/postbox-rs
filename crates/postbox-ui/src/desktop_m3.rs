@@ -4,6 +4,7 @@ use crate::desktop::{
     PostboxShell, RADIUS_BUBBLE_PX, RADIUS_CHIP_PX, RADIUS_MODAL_PX, RADIUS_ROW_PX,
     SLACK_AVATAR_GUTTER_PX,
 };
+use crate::desktop_m6::ExternalMedia;
 use crate::geometry::{TYPE_LABEL_PX, TYPE_TIME_PX};
 use crate::theme::ShadcnPalette;
 use crate::timeline::{TextSegment, is_safe_link_target, split_text_and_links};
@@ -1839,13 +1840,29 @@ impl PostboxShell {
     /// Saves the open photo to Downloads and hides the confirmation chip a few seconds later.
     pub(crate) fn download_lightbox_image_ui(&mut self, cx: &mut Context<Self>) {
         let _ = self.vm.download_current_lightbox_image();
+        Self::clear_media_notices_later(cx);
         cx.notify();
+    }
+
+    /// Opens the photo in the OS photo viewer and keeps the lightbox open behind it.
+    pub(crate) fn open_lightbox_externally_ui(&mut self, cx: &mut Context<Self>) {
+        let launch = self.external_launcher;
+        self.vm
+            .open_lightbox_photo_externally(|path| launch(path, ExternalMedia::Photo));
+        Self::clear_media_notices_later(cx);
+        cx.notify();
+    }
+
+    /// Hides the lightbox and video player notices a few seconds after an action shows one.
+    pub(crate) fn clear_media_notices_later(cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(LIGHTBOX_NOTICE_MS))
                 .await;
             let _ = this.update(cx, |shell, cx| {
-                if shell.vm.clear_lightbox_notice() {
+                let lightbox = shell.vm.clear_lightbox_notice();
+                let video = shell.vm.clear_video_notice();
+                if lightbox || video {
                     cx.notify();
                 }
             });
@@ -1885,6 +1902,7 @@ impl PostboxShell {
                 self.apply_lightbox_zoom(PbAction::ZoomInLightbox, window, cx);
             }
             LightboxControl::Download => self.download_lightbox_image_ui(cx),
+            LightboxControl::OpenExternal => self.open_lightbox_externally_ui(cx),
         }
     }
 
@@ -2011,7 +2029,8 @@ impl PostboxShell {
         }
     }
 
-    /// Bottom pill with the counter, zoom controls and Download, as in Slack and WhatsApp.
+    /// Bottom pill with the counter, zoom controls, Download and Open externally, as in Slack
+    /// and WhatsApp.
     fn render_lightbox_controls(
         &self,
         lb: &LightboxState,
@@ -2039,6 +2058,12 @@ impl PostboxShell {
             .hover(move |style| style.bg(hover_bg))
             .child(lightbox_icon(IconName::Download))
             .child("Download");
+        let open_external = lightbox_control(LightboxControl::OpenExternal, cx)
+            .px_3()
+            .gap_1p5()
+            .hover(move |style| style.bg(hover_bg))
+            .child(lightbox_icon(IconName::ExternalLink))
+            .child("Open externally");
         let mut bar = div()
             .id("lightbox-controls")
             .test_support()
@@ -2066,7 +2091,8 @@ impl PostboxShell {
             .child(zoom_reset)
             .child(zoom_in)
             .child(divider())
-            .child(download);
+            .child(download)
+            .child(open_external);
         if let Some(notice) = lb.notice.clone() {
             bar = bar.child(
                 div()
@@ -2561,6 +2587,7 @@ enum LightboxControl {
     ResetZoom,
     ZoomIn,
     Download,
+    OpenExternal,
 }
 
 impl LightboxControl {
@@ -2573,6 +2600,7 @@ impl LightboxControl {
             Self::ResetZoom => "lightbox-zoom-reset",
             Self::ZoomIn => "lightbox-zoom-in",
             Self::Download => "lightbox-download",
+            Self::OpenExternal => "lightbox-open-external",
         }
     }
 
@@ -2585,6 +2613,7 @@ impl LightboxControl {
             Self::ResetZoom => "Reset zoom",
             Self::ZoomIn => "Zoom in",
             Self::Download => "Download photo",
+            Self::OpenExternal => "Open externally",
         }
     }
 }
@@ -2614,7 +2643,7 @@ fn lightbox_control(
         }))
 }
 
-fn lightbox_control_fg(enabled: bool, p: &ShadcnPalette) -> u32 {
+pub(crate) fn lightbox_control_fg(enabled: bool, p: &ShadcnPalette) -> u32 {
     if enabled {
         p.foreground
     } else {
@@ -2622,7 +2651,7 @@ fn lightbox_control_fg(enabled: bool, p: &ShadcnPalette) -> u32 {
     }
 }
 
-fn lightbox_icon(name: IconName) -> gpui_kit::component::Icon {
+pub(crate) fn lightbox_icon(name: IconName) -> gpui_kit::component::Icon {
     gpui_kit::component::Icon::new(name)
         .w(px(LIGHTBOX_ICON_PX))
         .h(px(LIGHTBOX_ICON_PX))

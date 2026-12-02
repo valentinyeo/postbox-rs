@@ -1013,7 +1013,11 @@ pub fn relaunch_window_state(
     if monitors.is_empty() {
         return postbox_platform::WindowState::default();
     }
-    let bounds = window.bounds();
+    // Quitting during fullscreen video keeps the size the window returns to, not the monitor.
+    let bounds = match window.window_bounds() {
+        gpui_kit::WindowBounds::Fullscreen(restore) => restore,
+        _ => window.bounds(),
+    };
     let maximized = matches!(window.window_bounds(), gpui_kit::WindowBounds::Maximized(_));
     let host = monitors
         .iter()

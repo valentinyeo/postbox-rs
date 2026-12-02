@@ -382,6 +382,9 @@ impl PostboxShell {
 
     /// Keeps the OS window fullscreen exactly while the player is, and only undoes a
     /// fullscreen the player itself entered.
+    ///
+    /// Windows applies the toggle on a later task, so `is_fullscreen` can still report the old
+    /// state; leaving trusts our own flag instead.
     pub(crate) fn sync_video_window_fullscreen(&mut self, window: &Window) {
         let wanted = self.vm.video_player().is_some_and(|p| p.fullscreen);
         if wanted && !self.video_entered_os_fullscreen && !window.is_fullscreen() {
@@ -389,9 +392,7 @@ impl PostboxShell {
             self.video_entered_os_fullscreen = true;
         } else if !wanted && self.video_entered_os_fullscreen {
             self.video_entered_os_fullscreen = false;
-            if window.is_fullscreen() {
-                window.toggle_fullscreen();
-            }
+            window.toggle_fullscreen();
         }
     }
 

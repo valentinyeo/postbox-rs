@@ -358,7 +358,7 @@ enum BackgroundTaskResult {
     },
     SlackEmojiIndexFetched {
         team: String,
-        result: Result<serde_json::Value, HubError>,
+        index: Option<SlackEmojiIndex>,
     },
     SlackEmojiMediaFetched {
         team: String,
@@ -911,7 +911,12 @@ impl SyncEngine {
                 .then(|| self.store.next_pending_archive_ready_at_ms().ok().flatten())
                 .flatten(),
             (!self.mark_read_in_flight)
-                .then(|| self.store.next_pending_read_ready_at_ms(now_ms).ok().flatten())
+                .then(|| {
+                    self.store
+                        .next_pending_read_ready_at_ms(now_ms)
+                        .ok()
+                        .flatten()
+                })
                 .flatten(),
         ];
         match candidates.into_iter().flatten().min() {
@@ -1093,11 +1098,15 @@ impl SyncEngine {
                     let client = Arc::clone(&self.client);
                     let bg_tx = self.bg_tx.clone();
                     tokio::spawn(async move {
-                        let result = client.fetch_slack_emoji_index(&team).await;
-                        let _ = bg_tx.send(BackgroundTaskResult::SlackEmojiIndexFetched {
-                            team,
-                            result,
-                        });
+                        let index = client
+                            .fetch_slack_emoji_index(&team)
+                            .await
+                            .ok()
+                            .map(|json_val| {
+                                SlackEmojiIndex::from_hub_json(&team, &json_val, now_epoch_secs())
+                            });
+                        let _ = bg_tx
+                            .send(BackgroundTaskResult::SlackEmojiIndexFetched { team, index });
                     });
                 }
             }
@@ -1640,8 +1649,7 @@ impl SyncEngine {
             if !matches!(
                 event.kind.as_str(),
                 "msg" | "send" | "delete" | "edit" | "reaction"
-            )
-                || event.chat.is_empty()
+            ) || event.chat.is_empty()
                 || self
                     .open_chat
                     .as_ref()
@@ -1718,10 +1726,8 @@ impl SyncEngine {
                     }
                     Err(err) => {
                         let detail = match &err {
-                            HubError::HttpStatus { status, body } => {
-                                extract_hub_error_detail(body)
-                                    .unwrap_or_else(|| format!("HTTP {status}"))
-                            }
+                            HubError::HttpStatus { status, body } => extract_hub_error_detail(body)
+                                .unwrap_or_else(|| format!("HTTP {status}")),
                             _ => err.to_string(),
                         };
                         self.emit(SyncEvent::Notice(format!("Delete failed: {detail}")));
@@ -1965,10 +1971,9 @@ impl SyncEngine {
                     self.emit(SyncEvent::WorkspaceIconReady { team, path });
                 }
             }
-            BackgroundTaskResult::SlackEmojiIndexFetched { team, result } => {
+            BackgroundTaskResult::SlackEmojiIndexFetched { team, index } => {
                 self.slack_emoji_index_in_flight.remove(&team);
-                if let Ok(json_val) = result {
-                    let index = SlackEmojiIndex::from_hub_json(&team, &json_val, now_epoch_secs());
+                if let Some(index) = index {
                     self.slack_emoji_cache.insert(team.clone(), index.clone());
                     self.emit(SyncEvent::SlackEmojiIndexReady { team, index });
                 }
@@ -2533,12 +2538,8 @@ impl SyncEngine {
                 .list_messages(&chat.key, 1, None)
                 .unwrap_or_default();
             let cached_lags = cached.last().is_none_or(|newest| {
-                postbox_core::views::compare_message_order(
-                    &chat.last_msg_ts,
-                    "",
-                    &newest.ts,
-                    "",
-                ) == std::cmp::Ordering::Greater
+                postbox_core::views::compare_message_order(&chat.last_msg_ts, "", &newest.ts, "")
+                    == std::cmp::Ordering::Greater
             });
             if Some(&chat.key) == self.open_chat.as_ref() {
                 let preview_changed = previous
@@ -2712,12 +2713,11 @@ impl SyncEngine {
                         let bytes = match bytes {
                             Ok(bytes) => bytes,
                             Err(notice) => {
-                                let _ = bg_tx.send(
-                                    BackgroundTaskResult::OutboxAttachmentUnavailable {
+                                let _ =
+                                    bg_tx.send(BackgroundTaskResult::OutboxAttachmentUnavailable {
                                         claimed,
                                         notice,
-                                    },
-                                );
+                                    });
                                 return;
                             }
                         };
@@ -2818,9 +2818,7 @@ impl SyncEngine {
         let first = &rows[0];
         let rows: Vec<_> = if first.chat.provider == Provider::Whatsapp {
             rows.iter()
-                .filter(|row| {
-                    row.chat.provider == Provider::Whatsapp && row.intent == first.intent
-                })
+                .filter(|row| row.chat.provider == Provider::Whatsapp && row.intent == first.intent)
                 .cloned()
                 .collect()
         } else {
@@ -3713,7 +3711,9 @@ mod tests {
                         g.delete_bodies.push(body);
                         (
                             g.delete_status.unwrap_or(200),
-                            g.delete_error_body.clone().unwrap_or_else(|| "{}".to_owned()),
+                            g.delete_error_body
+                                .clone()
+                                .unwrap_or_else(|| "{}".to_owned()),
                         )
                     } else if method == "POST" && target == "/v1/wazig/archive" {
                         (200, "{}".to_owned())
@@ -3917,7 +3917,11 @@ mod tests {
             assert!(matches!(exit, StreamExit::Shutdown));
             let messages = engine.store.list_messages(&chat, 10, None).unwrap();
             assert_eq!(messages.len(), 2);
-            assert!(messages.iter().any(|message| message.body == "another from Matt"));
+            assert!(
+                messages
+                    .iter()
+                    .any(|message| message.body == "another from Matt")
+            );
             if sending {
                 assert!(engine.outbox_in_flight);
                 engine.kick_outbox();
@@ -4011,10 +4015,16 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(matches!(result, BackgroundTaskResult::MessagesFetched { .. }));
+            assert!(matches!(
+                result,
+                BackgroundTaskResult::MessagesFetched { .. }
+            ));
             engine.handle_bg_result(result);
             assert_eq!(state.lock().unwrap().message_fetches.len(), 1);
-            assert_eq!(engine.store.list_messages(&chat, 10, None).unwrap().len(), 2);
+            assert_eq!(
+                engine.store.list_messages(&chat, 10, None).unwrap().len(),
+                2
+            );
             assert!(engine.store.get_message(&chat, "new").unwrap().is_some());
             assert!(
                 std::iter::from_fn(|| bridge.event_rx.try_recv().ok()).any(|event| {
@@ -4127,7 +4137,13 @@ mod tests {
             .unwrap();
         engine.handle_bg_result(result);
         assert!(!engine.archive_in_flight);
-        assert!(engine.store.list_ready_pending_archives(i64::MAX).unwrap().is_empty());
+        assert!(
+            engine
+                .store
+                .list_ready_pending_archives(i64::MAX)
+                .unwrap()
+                .is_empty()
+        );
         server.abort();
     }
 
@@ -4426,7 +4442,10 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(matches!(result, BackgroundTaskResult::MessageDeleted { .. }));
+            assert!(matches!(
+                result,
+                BackgroundTaskResult::MessageDeleted { .. }
+            ));
             engine.handle_bg_result(result);
 
             // The row is gone the moment the Hub confirms, before any refresh lands.
@@ -5180,7 +5199,13 @@ mod tests {
         assert_eq!(engine.workspace_icon_in_flight.len(), 1);
         assert_eq!(engine.slack_emoji_index_in_flight.len(), 1);
         assert_eq!(engine.slack_emoji_media_in_flight.len(), 1);
-        assert!(engine.store.get_fetch_marker("wsicon:slack:T1:").unwrap().is_none());
+        assert!(
+            engine
+                .store
+                .get_fetch_marker("wsicon:slack:T1:")
+                .unwrap()
+                .is_none()
+        );
         gate.add_permits(3);
         for _ in 0..3 {
             let result = tokio::time::timeout(Duration::from_secs(3), engine.bg_rx.recv())

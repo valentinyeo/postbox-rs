@@ -582,7 +582,11 @@ mod tests {
             ("personal:2@s.whatsapp.net", "business:1@lid", false),
             ("business:1@lid", "business:2@g.us", false),
             ("business:2@g.us", "business:1@lid", false),
-            ("business:1@s.whatsapp.net", "business:2@s.whatsapp.net", false),
+            (
+                "business:1@s.whatsapp.net",
+                "business:2@s.whatsapp.net",
+                false,
+            ),
         ] {
             let raw = json!([{
                 "MsgID": "business:m1",

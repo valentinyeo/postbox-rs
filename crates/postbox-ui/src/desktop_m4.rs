@@ -1,11 +1,12 @@
 //! Milestone 4 GPUI + `gpui-kit` desktop views:
 //! - Persistent top voice playback bar (`voice-playback-bar`, rendered ONLY while active -> 0% idle)
-//! - Voice-note waveform pill (play/pause zone, `1x`/`1.5x`/`2x` speed zone, clickable waveform scrubber, `m:ss` clock, `"✓ played"`, inline `Ctrl+T` transcript toggle & body)
+//! - Voice-note pill inside the message bubble: one row of play/pause, clickable waveform scrubber,
+//!   `m:ss` clock, `Played` check and `1x`/`1.5x`/`2x` speed, then the inline `Ctrl+T` transcript
 //! - `Ctrl+Shift+M` inline 16-bar recording pill (`voice-recording-strip`, `PostboxVoiceRecording` key context)
 
-use crate::desktop::{PostboxShell, RADIUS_BUBBLE_PX, RADIUS_CHIP_PX};
+use crate::desktop::{PostboxShell, RADIUS_CHIP_PX};
 use crate::geometry::{LINE_HEIGHT_FACTOR, TYPE_LABEL_PX, TYPE_TRANSCRIPT_PX};
-use crate::theme::ShadcnPalette;
+use crate::theme::{ShadcnPalette, blend_rgb};
 use crate::{FONT_MONO, scaled_px};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
@@ -51,6 +52,63 @@ pub(crate) fn transcript_needs_collapse(dur_ms: u64, text: &str) -> bool {
         dur_ms > TRANSCRIPT_COLLAPSE_AFTER_DURATION_MS && chars > TRANSCRIPT_LONG_PREVIEW_CHARS
     } else {
         chars > TRANSCRIPT_FALLBACK_COLLAPSE_CHARS
+    }
+}
+
+/// Colours of a voice note's controls, picked against the bubble the transparent pill sits on
+/// (the light theme's sent bubble is the same colour as `primary`).
+struct VoiceTones {
+    /// Play button fill, played bars, speed text and transcript text.
+    ink: u32,
+    /// Play button icon.
+    on_ink: u32,
+    /// Unplayed bars.
+    unplayed: u32,
+    /// Clock, `Played` check and transcript status.
+    meta: u32,
+    /// Speed chip fill and the hairline above the transcript.
+    chip: u32,
+}
+
+/// Tones for a voice note in a sent bubble (`from_me` outside flat Slack rows), a received bubble,
+/// or a flat Slack row on the card surface.
+fn voice_tones(p: &ShadcnPalette, from_me: bool, flat: bool) -> VoiceTones {
+    let (surface, ink, on_ink, meta) = if flat {
+        (p.card, p.primary, p.primary_foreground, p.muted_foreground)
+    } else if from_me {
+        (
+            p.bubble_outgoing,
+            p.bubble_outgoing_foreground,
+            p.bubble_outgoing,
+            p.bubble_outgoing_muted,
+        )
+    } else {
+        (
+            p.bubble_incoming,
+            p.primary,
+            p.primary_foreground,
+            p.muted_foreground,
+        )
+    };
+    VoiceTones {
+        ink,
+        on_ink,
+        unplayed: blend_rgb(ink, surface, 100),
+        meta,
+        chip: blend_rgb(ink, surface, 36),
+    }
+}
+
+/// Clock beside the waveform: the note length while idle, `pos / length` once playing or scrubbed.
+fn voice_clock_label(pos_ms: u64, dur_ms: u64, is_active: bool) -> String {
+    if is_active || pos_ms > 0 {
+        format!(
+            "{} / {}",
+            format_voice_clock(pos_ms.min(dur_ms)),
+            format_voice_clock(dur_ms)
+        )
+    } else {
+        format_voice_clock(dur_ms)
     }
 }
 
@@ -265,8 +323,8 @@ impl PostboxShell {
         )
     }
 
-    /// Voice-note waveform pill with play/pause zone, speed cycle zone, clickable waveform scrubber,
-    /// `m:ss` clock, `"✓ played"` indicator, and collapsible inline transcript (`Ctrl+T`).
+    /// Voice-note pill: one row of play/pause, clickable waveform scrubber, clock, `Played` check
+    /// and speed, then the collapsible inline transcript (`Ctrl+T`) under a hairline.
     pub(crate) fn render_voice_note_pill(
         &self,
         msg: &Message,
@@ -278,6 +336,12 @@ impl PostboxShell {
         let scale = self.vm.font_scale().percent();
         let label_px = scaled_px(TYPE_LABEL_PX, scale);
         let transcript_px = scaled_px(TYPE_TRANSCRIPT_PX, scale);
+        let flat = crate::desktop::uses_flat_slack_rows(
+            id_prefix,
+            self.vm.chat_replies_fold(),
+            msg.chat.provider,
+        );
+        let tones = voice_tones(p, msg.from_me, flat);
         let active_pb = self
             .vm
             .voice_playback()
@@ -307,20 +371,16 @@ impl PostboxShell {
         };
 
         let speed_label = self.vm.playback_speed().label();
-        let play_glyph = if !has_local {
-            "DL"
+        let (play_icon, play_label) = if !has_local {
+            (IconName::Download, "Download voice note")
         } else if is_playing {
-            "||"
+            (IconName::Pause, "Pause voice note")
         } else {
-            ">"
+            (IconName::Play, "Play voice note")
         };
 
         let clock_text = if dur_ms > 0 {
-            format!(
-                "{} / {}",
-                format_voice_clock(pos_ms.min(dur_ms)),
-                format_voice_clock(dur_ms)
-            )
+            voice_clock_label(pos_ms, dur_ms, is_active)
         } else if !has_local {
             self.vm.attachment_display_label(msg)
         } else {
@@ -347,9 +407,9 @@ impl PostboxShell {
             let bar_h = (4.0 + (f32::from(level) / 100.0) * 18.0).clamp(4.0, 22.0);
             let frac = (bucket as f32 + 0.5) / PILL_WAVE_BUCKETS as f32;
             let bar_color = if frac <= progress {
-                p.primary
+                tones.ink
             } else {
-                p.muted_foreground
+                tones.unplayed
             };
 
             let shell_scrub = shell.clone();
@@ -386,19 +446,110 @@ impl PostboxShell {
 
         let shell_speed = shell.clone();
 
-        let mut footer_row = div()
+        let mut controls = div()
             .flex()
             .flex_row()
             .items_center()
-            .justify_between()
-            .text_size(px(label_px))
-            .text_color(rgb(p.muted_foreground))
-            .child(clock_text);
+            .gap_2()
+            .child(
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-voice-play-{ix}")))
+                    .test_support()
+                    .aria_label(play_label)
+                    .w(px(30.0))
+                    .h(px(30.0))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(rgb(tones.ink))
+                    .text_color(rgb(tones.on_ink))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        shell_play.update(cx, |this, cx| {
+                            this.vm.click_voice_bubble_play(&chat_play, &msg_play);
+                            this.sync_after_vm_change(window, cx);
+                        });
+                    })
+                    .child(Icon::new(play_icon).w(px(14.0)).h(px(14.0))),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-voice-wave-{ix}")))
+                    .test_support()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(22.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.0))
+                    .children(bar_elements),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-voice-clock-{ix}")))
+                    .test_support()
+                    .aria_label(clock_text.clone())
+                    .flex_shrink_0()
+                    .max_w(px(120.0))
+                    .truncate()
+                    .font_family(FONT_MONO)
+                    .text_size(px(label_px))
+                    .text_color(rgb(tones.meta))
+                    .child(clock_text),
+            );
 
         if !is_active && played {
-            footer_row = footer_row.child("\u{2713} played");
+            controls = controls.child(
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-voice-played-{ix}")))
+                    .test_support()
+                    .aria_label("Played")
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_0p5()
+                    .text_size(px(label_px))
+                    .text_color(rgb(tones.meta))
+                    .child(Icon::new(IconName::Check).w(px(11.0)).h(px(11.0)))
+                    .child("Played"),
+            );
         }
 
+        controls = controls.child(
+            div()
+                .id(SharedString::from(format!("{id_prefix}-voice-speed-{ix}")))
+                .test_support()
+                .aria_label(speed_label)
+                .flex_shrink_0()
+                .px_1p5()
+                .rounded_full()
+                .bg(rgb(tones.chip))
+                .text_size(px(label_px))
+                .text_color(rgb(tones.ink))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    shell_speed.update(cx, |this, cx| {
+                        this.vm.cycle_playback_speed();
+                        this.sync_after_vm_change(window, cx);
+                    });
+                })
+                .child(speed_label),
+        );
+
+        // The message bubble already draws the background, border and padding, so the pill
+        // stays transparent: one control row plus the transcript under a hairline.
         let mut container = div()
             .id(SharedString::from(format!("{id_prefix}-voice-{ix}")))
             .test_support()
@@ -406,87 +557,10 @@ impl PostboxShell {
             .max_w_full()
             .min_w_0()
             .flex_shrink_0()
-            .px_2p5()
-            .py_2()
-            .rounded(px(RADIUS_BUBBLE_PX))
-            .bg(rgb(p.secondary))
-            .border_1()
-            .border_color(rgb(if is_active { p.primary } else { p.border }))
             .flex()
             .flex_col()
             .gap_1p5()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("{id_prefix}-voice-play-{ix}")))
-                            .test_support()
-                            .w(px(30.0))
-                            .h(px(28.0))
-                            .rounded(px(RADIUS_CHIP_PX))
-                            .bg(rgb(p.primary))
-                            .text_color(rgb(p.primary_foreground))
-                            .text_size(px(label_px))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(move |_, window, cx| {
-                                cx.stop_propagation();
-                                shell_play.update(cx, |this, cx| {
-                                    this.vm.click_voice_bubble_play(&chat_play, &msg_play);
-                                    this.sync_after_vm_change(window, cx);
-                                });
-                            })
-                            .child(play_glyph),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("{id_prefix}-voice-speed-{ix}")))
-                            .test_support()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded(px(RADIUS_CHIP_PX))
-                            .bg(rgb(p.card))
-                            .border_1()
-                            .border_color(rgb(p.border))
-                            .text_size(px(label_px))
-                            .text_color(rgb(p.foreground))
-                            .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(move |_, window, cx| {
-                                cx.stop_propagation();
-                                shell_speed.update(cx, |this, cx| {
-                                    this.vm.cycle_playback_speed();
-                                    this.sync_after_vm_change(window, cx);
-                                });
-                            })
-                            .child(speed_label),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("{id_prefix}-voice-wave-{ix}")))
-                            .test_support()
-                            .flex_1()
-                            .min_w_0()
-                            .h(px(26.0))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(2.0))
-                            .children(bar_elements),
-                    ),
-            )
-            .child(footer_row);
+            .child(controls);
 
         // Inline transcript display (`Ctrl+T` expand/collapse, status, or error).
         match self.vm.transcript_status(&msg.chat, &msg.msg_id) {
@@ -498,11 +572,11 @@ impl PostboxShell {
                             "{id_prefix}-transcript-body-{ix}"
                         )))
                         .test_support()
-                        .pt_1()
+                        .pt_1p5()
                         .border_t_1()
-                        .border_color(rgb(p.border))
+                        .border_color(rgb(tones.chip))
                         .text_size(px(label_px))
-                        .text_color(rgb(p.muted_foreground))
+                        .text_color(rgb(tones.meta))
                         .child("Transcribing\u{2026}"),
                 );
             }
@@ -513,9 +587,9 @@ impl PostboxShell {
                             "{id_prefix}-transcript-body-{ix}"
                         )))
                         .test_support()
-                        .pt_1()
+                        .pt_1p5()
                         .border_t_1()
-                        .border_color(rgb(p.border))
+                        .border_color(rgb(tones.chip))
                         .text_size(px(label_px))
                         .text_color(rgb(p.destructive))
                         .child(err.user_message()),
@@ -532,9 +606,9 @@ impl PostboxShell {
                         full_text.to_owned()
                     };
                     let mut transcript = div()
-                        .pt_1()
+                        .pt_1p5()
                         .border_t_1()
-                        .border_color(rgb(p.border))
+                        .border_color(rgb(tones.chip))
                         .flex()
                         .flex_col()
                         .gap_1()
@@ -548,7 +622,7 @@ impl PostboxShell {
                                 .min_w_0()
                                 .text_size(px(transcript_px))
                                 .line_height(px(transcript_px * LINE_HEIGHT_FACTOR))
-                                .text_color(rgb(p.foreground))
+                                .text_color(rgb(tones.ink))
                                 .child(shown_text),
                         );
                     if collapsible {
@@ -564,7 +638,7 @@ impl PostboxShell {
                                 .test_support()
                                 .aria_label(toggle_label)
                                 .text_size(px(label_px))
-                                .text_color(rgb(p.primary))
+                                .text_color(rgb(tones.ink))
                                 .cursor_pointer()
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation();
@@ -709,6 +783,44 @@ mod tests {
         assert!(!transcript_needs_collapse(0, &"a".repeat(3_500)));
         assert!(!transcript_needs_collapse(0, &"a".repeat(4_000)));
         assert!(transcript_needs_collapse(0, &"a".repeat(4_500)));
+    }
+
+    #[test]
+    fn clock_shows_length_when_idle_and_position_once_started() {
+        assert_eq!(voice_clock_label(0, 83_000, false), "1:23");
+        assert_eq!(voice_clock_label(0, 83_000, true), "0:00 / 1:23");
+        assert_eq!(voice_clock_label(12_000, 83_000, false), "0:12 / 1:23");
+        assert_eq!(voice_clock_label(99_000, 83_000, true), "1:23 / 1:23");
+    }
+
+    #[test]
+    fn voice_controls_stand_out_on_every_bubble() {
+        use crate::theme::contrast_ratio;
+        use postbox_core::ThemeChoice;
+
+        for choice in [
+            ThemeChoice::ZincDark,
+            ThemeChoice::Amoled,
+            ThemeChoice::Light,
+        ] {
+            let p = ShadcnPalette::for_choice(choice);
+            for (from_me, flat, surface) in [
+                (true, false, p.bubble_outgoing),
+                (false, false, p.bubble_incoming),
+                (true, true, p.card),
+                (false, true, p.card),
+            ] {
+                let t = voice_tones(&p, from_me, flat);
+                let case = format!("{choice:?} from_me={from_me} flat={flat}");
+                assert!(contrast_ratio(t.ink, surface) >= 4.5, "{case}: play");
+                assert!(contrast_ratio(t.on_ink, t.ink) >= 4.5, "{case}: icon");
+                assert!(contrast_ratio(t.ink, t.unplayed) >= 3.0, "{case}: played");
+                assert!(contrast_ratio(t.unplayed, surface) >= 2.0, "{case}: dim");
+                assert!(contrast_ratio(t.meta, surface) >= 4.5, "{case}: clock");
+                assert!(contrast_ratio(t.ink, t.chip) >= 4.5, "{case}: chip text");
+                assert_ne!(t.chip, surface, "{case}: chip fill");
+            }
+        }
     }
 
     #[test]

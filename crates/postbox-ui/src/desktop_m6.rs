@@ -11,7 +11,7 @@
 //! the render stream and releases the frame buffer.
 
 use crate::desktop::{PostboxShell, RADIUS_BUBBLE_PX, RADIUS_CHIP_PX, RADIUS_MODAL_PX};
-use crate::desktop_m3::{lightbox_control_fg, lightbox_icon};
+use crate::desktop_m3::{lightbox_control_fg, lightbox_icon, sized_icon};
 use crate::m6::{
     VIDEO_CONTROL_BAR_PX, VIDEO_PLAYER_TICK_MS, VideoPlayerUiState, VideoSizeStep, VideoThumbReady,
 };
@@ -942,12 +942,8 @@ impl PostboxShell {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(
-                        div()
-                            .text_size(px(chip_px + 2.0))
-                            .text_color(rgb(0xffffff))
-                            .child("▶"),
-                    ),
+                    .text_color(rgb(0xffffff))
+                    .child(sized_icon(IconName::Play, 18.0)),
             )
             .child(
                 div()

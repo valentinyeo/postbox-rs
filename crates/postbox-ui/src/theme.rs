@@ -168,7 +168,11 @@ pub fn contrast_ratio(a: u32, b: u32) -> f64 {
 /// Blends `fg` toward `bg` with integer weight `180 / 255` per RGB channel,
 /// matching Zig `theme.zig:113-124` (`archivedRowColor`).
 pub const fn archived_row_color(fg: u32, bg: u32) -> u32 {
-    let w = ARCHIVED_ROW_FOREGROUND_WEIGHT;
+    blend_rgb(fg, bg, ARCHIVED_ROW_FOREGROUND_WEIGHT)
+}
+
+/// Mixes `w / 255` of `fg` into `bg` per RGB channel (`w` is at most 255).
+pub const fn blend_rgb(fg: u32, bg: u32, w: u32) -> u32 {
     let inv = 255 - w;
     let r = (((fg >> 16) & 0xff) * w + ((bg >> 16) & 0xff) * inv) / 255;
     let g = (((fg >> 8) & 0xff) * w + ((bg >> 8) & 0xff) * inv) / 255;

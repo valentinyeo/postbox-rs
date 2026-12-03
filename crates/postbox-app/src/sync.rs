@@ -6,23 +6,24 @@ use crate::audio_service::{
 use postbox_audio::{DeepgramRestClient, TranscriptFormatter};
 use postbox_core::archive::{IncomingProbeMessage, PendingArchiveIntent, unix_seconds};
 use postbox_core::outbox::{
-    OutboxKind, OutboxPhase, classify_http_outcome, verify_attachment_bytes,
+    OutboxKind, OutboxPhase, OutboxRecord, classify_http_outcome, verify_attachment_bytes,
 };
-use postbox_core::read::select_read_message_id;
+use postbox_core::read::{PendingReadEntry, select_read_message_id};
 use postbox_core::views::{format_account_label, resolve_slack_workspace_name};
 use postbox_core::{Account, ChatKey, MediaKind, Message, Provider, ReadStatus};
 use postbox_hub::{
     ArchiveOutcome, AvatarFetchState, Endpoint, EventStream, HubChat, HubClient, HubError,
-    HubMessage, MAX_ROWS, OLDER_PAGE_LIMIT, SendFileRequest, SseEvent, SseParser,
-    SseReconnectState, is_real_message, read_message_id, send_failure_reason,
-    should_run_safety_poll,
+    HubMessage, MAX_ROWS, OLDER_PAGE_LIMIT, SendFileRequest, SendReply, SseEvent, SseParser,
+    SseReconnectState, extract_hub_error_detail, is_real_message, read_message_id,
+    send_failure_reason, should_run_safety_poll,
 };
 use postbox_media::MEDIA_EVICTION_DAYS;
 use postbox_media::age::{evict_expired_media_cache, format_utc_rfc3339};
 use postbox_media::avatar::{
     AvatarCacheLookup, SlackEmojiIndex, commit_avatar_fetch_result,
-    default_wacli_remote_avatars_dir, fetch_or_load_slack_emoji_media,
-    fetch_or_load_workspace_icon, resolve_avatar_cache_or_seed,
+    commit_workspace_icon_fetch_result, default_wacli_remote_avatars_dir,
+    fetch_or_load_slack_emoji_media, resolve_avatar_cache_or_seed, resolve_workspace_icon_cache,
+    slack_emoji_media_path,
 };
 use postbox_media::drain::{
     BACKGROUND_MEDIA_LIMIT, CachedDownloadResult, DownloadOutcome, MAX_BACKGROUND_READ_FAILURES,
@@ -35,7 +36,7 @@ use postbox_media::giphy::{
 };
 use postbox_media::unfurl::{ClassifiedUrl, UnfurlCard, UnfurlService};
 use postbox_platform::{AudioBackend, FormatProviderConfig, NativePlatform, VideoBackend};
-use postbox_store::{MediaCacheEntry, Store};
+use postbox_store::{MediaCacheEntry, PendingArchiveRow, Store};
 use postbox_ui::{
     HubConnectionStatus, MediaDownloadTarget, SyncCommand, SyncEvent, SyncWorkerHandle,
 };
@@ -181,7 +182,8 @@ pub(crate) fn sse_batch_hits_open_chat(events: &[SseEvent], open_chat: &ChatKey)
             && (e.chat == open_chat.id
                 || (open_chat.provider == Provider::Whatsapp
                     && (e.account.is_empty() || e.account == open_chat.account)
-                    && postbox_hub::lid_alias(&e.chat, &open_chat.id)))
+                    && (postbox_hub::lid_alias(&e.chat, &open_chat.id)
+                        || postbox_hub::lid_alias(&open_chat.id, &e.chat))))
     })
 }
 
@@ -323,6 +325,46 @@ pub fn spawn_sync_engine(
 }
 
 enum BackgroundTaskResult {
+    MessageDeleted {
+        chat: ChatKey,
+        msg_id: String,
+        result: Result<(), HubError>,
+    },
+    ReactionDone {
+        chat: ChatKey,
+        msg_id: String,
+        emoji: String,
+        result: Result<SendReply, HubError>,
+    },
+    OutboxSendDone {
+        claimed: OutboxRecord,
+        send_res: Result<SendReply, HubError>,
+    },
+    OutboxAttachmentUnavailable {
+        claimed: OutboxRecord,
+        notice: &'static str,
+    },
+    MarkReadDone {
+        item: PendingReadEntry,
+        result: Result<(), HubError>,
+    },
+    ArchiveBatchDone {
+        rows: Vec<PendingArchiveRow>,
+        results: Vec<bool>,
+    },
+    WorkspaceIconFetched {
+        team: String,
+        outcome: Result<Option<Vec<u8>>, HubError>,
+    },
+    SlackEmojiIndexFetched {
+        team: String,
+        result: Result<serde_json::Value, HubError>,
+    },
+    SlackEmojiMediaFetched {
+        team: String,
+        name: String,
+        result: Result<Option<PathBuf>, postbox_media::MediaError>,
+    },
     MessagesFetched {
         chat: ChatKey,
         limit: usize,
@@ -381,6 +423,12 @@ struct SyncEngine {
     giphy_api_key: Option<String>,
     giphy_cancel_tx: Option<(u64, watch::Sender<bool>)>,
     slack_emoji_cache: HashMap<String, SlackEmojiIndex>,
+    workspace_icon_in_flight: HashSet<String>,
+    slack_emoji_index_in_flight: HashSet<String>,
+    slack_emoji_media_in_flight: HashSet<(String, String)>,
+    outbox_in_flight: bool,
+    mark_read_in_flight: bool,
+    archive_in_flight: bool,
     avatar_sem: Arc<tokio::sync::Semaphore>,
     avatar_in_flight: HashSet<ChatKey>,
     messages_in_flight: HashSet<(ChatKey, Option<String>)>,
@@ -497,6 +545,12 @@ impl SyncEngine {
             giphy_api_key,
             giphy_cancel_tx: None,
             slack_emoji_cache: HashMap::new(),
+            workspace_icon_in_flight: HashSet::new(),
+            slack_emoji_index_in_flight: HashSet::new(),
+            slack_emoji_media_in_flight: HashSet::new(),
+            outbox_in_flight: false,
+            mark_read_in_flight: false,
+            archive_in_flight: false,
             avatar_sem: Arc::new(tokio::sync::Semaphore::new(4)),
             avatar_in_flight: HashSet::new(),
             messages_in_flight: HashSet::new(),
@@ -597,9 +651,9 @@ impl SyncEngine {
                 return;
             }
         }
-        self.drain_outbox().await;
-        self.drain_pending_reads().await;
-        self.drain_pending_archives().await;
+        self.kick_outbox();
+        self.kick_pending_reads();
+        self.kick_pending_archives();
 
         loop {
             self.sse_parser.clear_buffer();
@@ -718,7 +772,7 @@ impl SyncEngine {
                         Ok(SyncCommand::Shutdown) | Err(_) => return false,
                         Ok(SyncCommand::RestartLiveSync) => return true,
                         Ok(other) => {
-                            self.handle_command(other).await;
+                            self.handle_command(other);
                         }
                     }
                 }
@@ -749,7 +803,7 @@ impl SyncEngine {
                         Ok(SyncCommand::Shutdown) | Err(_) => return false,
                         Ok(SyncCommand::RestartLiveSync) => return true,
                         Ok(other) => {
-                            self.handle_command(other).await;
+                            self.handle_command(other);
                         }
                     }
                 }
@@ -815,7 +869,7 @@ impl SyncEngine {
                         Ok(SyncCommand::Shutdown) | Err(_) => return StreamExit::Shutdown,
                         Ok(SyncCommand::RestartLiveSync) => return StreamExit::RestartRequested,
                         Ok(cmd) => {
-                            self.handle_command(cmd).await;
+                            self.handle_command(cmd);
                         }
                     }
                 }
@@ -826,9 +880,9 @@ impl SyncEngine {
                     self.process_media_timers();
                 }
                 _ = &mut outbox_sleep => {
-                    self.drain_outbox().await;
-                    self.drain_pending_reads().await;
-                    self.drain_pending_archives().await;
+                    self.kick_outbox();
+                    self.kick_pending_reads();
+                    self.kick_pending_archives();
                 }
                 _ = safety_interval.tick() => {
                     let mono_ms = self.last_sync_mono.elapsed().as_millis() as u64;
@@ -838,9 +892,9 @@ impl SyncEngine {
                         if let Some(chat) = self.open_chat.clone() {
                             self.spawn_chat_messages_fetch(&chat, OLDER_PAGE_LIMIT, None, true);
                         }
-                        self.drain_outbox().await;
-                        self.drain_pending_reads().await;
-                        self.drain_pending_archives().await;
+                        self.kick_outbox();
+                        self.kick_pending_reads();
+                        self.kick_pending_archives();
                     }
                 }
             }
@@ -850,11 +904,14 @@ impl SyncEngine {
     fn next_outbox_sleep_duration(&self) -> Duration {
         let now_ms = now_epoch_millis();
         let candidates = [
-            self.store.next_outbox_ready_at_ms().ok().flatten(),
-            self.store.next_pending_archive_ready_at_ms().ok().flatten(),
-            self.store
-                .next_pending_read_ready_at_ms(now_ms)
-                .ok()
+            (!self.outbox_in_flight)
+                .then(|| self.store.next_outbox_ready_at_ms().ok().flatten())
+                .flatten(),
+            (!self.archive_in_flight)
+                .then(|| self.store.next_pending_archive_ready_at_ms().ok().flatten())
+                .flatten(),
+            (!self.mark_read_in_flight)
+                .then(|| self.store.next_pending_read_ready_at_ms(now_ms).ok().flatten())
                 .flatten(),
         ];
         match candidates.into_iter().flatten().min() {
@@ -869,7 +926,7 @@ impl SyncEngine {
         }
     }
 
-    async fn handle_command(&mut self, cmd: SyncCommand) {
+    fn handle_command(&mut self, cmd: SyncCommand) {
         match cmd {
             SyncCommand::RefreshAll { open_chat } => {
                 if let Some(c) = open_chat {
@@ -879,13 +936,13 @@ impl SyncEngine {
                     self.spawn_chat_messages_fetch(&chat, OLDER_PAGE_LIMIT, None, true);
                 }
                 self.spawn_chats_fetch(true, None);
-                self.drain_outbox().await;
-                self.drain_pending_reads().await;
-                self.drain_pending_archives().await;
+                self.kick_outbox();
+                self.kick_pending_reads();
+                self.kick_pending_archives();
             }
             SyncCommand::FetchChatMessages { chat, limit } => {
                 self.open_chat = Some(chat.clone());
-                self.spawn_chat_messages_fetch(&chat, limit, None, false);
+                self.spawn_chat_messages_fetch(&chat, limit, None, true);
             }
             SyncCommand::FetchOlderMessages {
                 chat,
@@ -895,43 +952,29 @@ impl SyncEngine {
                 self.spawn_chat_messages_fetch(&chat, limit, Some(before_cursor), false);
             }
             SyncCommand::WakeOutbox => {
-                self.drain_outbox().await;
+                self.kick_outbox();
             }
             SyncCommand::WakeMarkRead => {
-                self.drain_pending_reads().await;
+                self.kick_pending_reads();
             }
             SyncCommand::WakeArchive => {
-                self.drain_pending_archives().await;
+                self.kick_pending_archives();
             }
             SyncCommand::DeleteMessage {
                 chat,
                 msg_id,
                 client_id,
             } => {
-                match self
-                    .client
-                    .delete_message(&chat.id, &msg_id, &client_id)
-                    .await
-                {
-                    Ok(()) => {
-                        // Slack hard-deletes, so the next fetch just omits the message. Drop
-                        // the row now, then refresh the chat and the sidebar preview.
-                        let _ = self
-                            .store
-                            .delete_messages_by_ids(&chat, std::slice::from_ref(&msg_id));
-                        self.emit(SyncEvent::MessagesUpdated {
-                            chat: chat.clone(),
-                            prepended: 0,
-                            exhausted: false,
-                        });
-                        self.spawn_chat_messages_fetch(&chat, OLDER_PAGE_LIMIT, None, true);
-                        self.spawn_chats_fetch(false, Some(chat.provider));
-                        self.emit(SyncEvent::Notice("Message deleted".into()));
-                    }
-                    Err(err) => {
-                        self.emit(SyncEvent::Notice(format!("Delete failed: {err}")));
-                    }
-                }
+                let client = Arc::clone(&self.client);
+                let bg_tx = self.bg_tx.clone();
+                tokio::spawn(async move {
+                    let result = client.delete_message(&chat.id, &msg_id, &client_id).await;
+                    let _ = bg_tx.send(BackgroundTaskResult::MessageDeleted {
+                        chat,
+                        msg_id,
+                        result,
+                    });
+                });
             }
             SyncCommand::DownloadChatMedia { chat, items } => {
                 self.open_chat = Some(chat.clone());
@@ -998,16 +1041,41 @@ impl SyncEngine {
             }
             SyncCommand::FetchWorkspaceIcon { team } => {
                 let avatar_dir = self.data_dir.join("avatars");
-                if let Ok(path) = fetch_or_load_workspace_icon(
-                    &self.client,
+                match resolve_workspace_icon_cache(
                     &self.store,
                     &avatar_dir,
                     &team,
                     now_epoch_secs(),
-                )
-                .await
-                {
-                    self.emit(SyncEvent::WorkspaceIconReady { team, path });
+                ) {
+                    Ok(AvatarCacheLookup::Ready(path)) => {
+                        self.emit(SyncEvent::WorkspaceIconReady {
+                            team,
+                            path: Some(path),
+                        });
+                    }
+                    Ok(AvatarCacheLookup::Missing) => {
+                        self.emit(SyncEvent::WorkspaceIconReady { team, path: None });
+                    }
+                    Ok(AvatarCacheLookup::NeedsFetch { fallback_path }) => {
+                        if let Some(path) = fallback_path {
+                            self.emit(SyncEvent::WorkspaceIconReady {
+                                team: team.clone(),
+                                path: Some(path),
+                            });
+                        }
+                        if self.workspace_icon_in_flight.insert(team.clone()) {
+                            let client = Arc::clone(&self.client);
+                            let bg_tx = self.bg_tx.clone();
+                            tokio::spawn(async move {
+                                let outcome = client.fetch_workspace_icon(&team).await;
+                                let _ = bg_tx.send(BackgroundTaskResult::WorkspaceIconFetched {
+                                    team,
+                                    outcome,
+                                });
+                            });
+                        }
+                    }
+                    Err(_) => {}
                 }
             }
             SyncCommand::EnsureSlackEmojiIndex { team } => {
@@ -1021,18 +1089,39 @@ impl SyncEngine {
                     });
                     return;
                 }
-                if let Ok(json_val) = self.client.fetch_slack_emoji_index(&team).await {
-                    let index = SlackEmojiIndex::from_hub_json(&team, &json_val, now);
-                    self.slack_emoji_cache.insert(team.clone(), index.clone());
-                    self.emit(SyncEvent::SlackEmojiIndexReady { team, index });
+                if self.slack_emoji_index_in_flight.insert(team.clone()) {
+                    let client = Arc::clone(&self.client);
+                    let bg_tx = self.bg_tx.clone();
+                    tokio::spawn(async move {
+                        let result = client.fetch_slack_emoji_index(&team).await;
+                        let _ = bg_tx.send(BackgroundTaskResult::SlackEmojiIndexFetched {
+                            team,
+                            result,
+                        });
+                    });
                 }
             }
             SyncCommand::FetchSlackEmojiMedia { team, name, url } => {
                 let dir = self.data_dir.join("slack-emoji");
-                if let Ok(Some(path)) =
-                    fetch_or_load_slack_emoji_media(&self.client, &dir, &team, &name, &url).await
-                {
+                let path = slack_emoji_media_path(&dir, &team, &name, &url);
+                if path.is_file() {
                     self.emit(SyncEvent::SlackEmojiMediaReady { team, name, path });
+                } else if self
+                    .slack_emoji_media_in_flight
+                    .insert((team.clone(), name.clone()))
+                {
+                    let client = Arc::clone(&self.client);
+                    let bg_tx = self.bg_tx.clone();
+                    tokio::spawn(async move {
+                        let result =
+                            fetch_or_load_slack_emoji_media(&client, &dir, &team, &name, &url)
+                                .await;
+                        let _ = bg_tx.send(BackgroundTaskResult::SlackEmojiMediaFetched {
+                            team,
+                            name,
+                            result,
+                        });
+                    });
                 }
             }
             SyncCommand::ReactToMessage {
@@ -1041,21 +1130,16 @@ impl SyncEngine {
                 emoji,
                 client_id,
             } => {
-                let res = self
-                    .client
-                    .react(&chat.id, &msg_id, &emoji, &client_id)
-                    .await;
-                let (ok, http_status) = match res {
-                    Ok(_) => (true, Some(200)),
-                    Err(HubError::HttpStatus { status, .. }) => (false, Some(status)),
-                    Err(_) => (false, None),
-                };
-                self.emit(SyncEvent::ReactionSettled {
-                    chat,
-                    msg_id,
-                    emoji,
-                    ok,
-                    http_status,
+                let client = Arc::clone(&self.client);
+                let bg_tx = self.bg_tx.clone();
+                tokio::spawn(async move {
+                    let result = client.react(&chat.id, &msg_id, &emoji, &client_id).await;
+                    let _ = bg_tx.send(BackgroundTaskResult::ReactionDone {
+                        chat,
+                        msg_id,
+                        emoji,
+                        result,
+                    });
                 });
             }
             SyncCommand::UnfurlUrl { target } => {
@@ -1553,7 +1637,10 @@ impl SyncEngine {
         let accounts = self.store.list_accounts().unwrap_or_default();
         let mut seen = HashSet::new();
         for event in events {
-            if !matches!(event.kind.as_str(), "msg" | "send")
+            if !matches!(
+                event.kind.as_str(),
+                "msg" | "send" | "delete" | "edit" | "reaction"
+            )
                 || event.chat.is_empty()
                 || self
                     .open_chat
@@ -1608,6 +1695,291 @@ impl SyncEngine {
 
     fn handle_bg_result(&mut self, bg: BackgroundTaskResult) {
         match bg {
+            BackgroundTaskResult::MessageDeleted {
+                chat,
+                msg_id,
+                result,
+            } => {
+                match result {
+                    Ok(()) => {
+                        // Slack hard-deletes, so the next fetch just omits the message. Drop
+                        // the row now, then refresh the chat and the sidebar preview.
+                        let _ = self
+                            .store
+                            .delete_messages_by_ids(&chat, std::slice::from_ref(&msg_id));
+                        self.emit(SyncEvent::MessagesUpdated {
+                            chat: chat.clone(),
+                            prepended: 0,
+                            exhausted: false,
+                        });
+                        self.spawn_chat_messages_fetch(&chat, OLDER_PAGE_LIMIT, None, true);
+                        self.spawn_chats_fetch(false, Some(chat.provider));
+                        self.emit(SyncEvent::Notice("Message deleted".into()));
+                    }
+                    Err(err) => {
+                        let detail = match &err {
+                            HubError::HttpStatus { status, body } => {
+                                extract_hub_error_detail(body)
+                                    .unwrap_or_else(|| format!("HTTP {status}"))
+                            }
+                            _ => err.to_string(),
+                        };
+                        self.emit(SyncEvent::Notice(format!("Delete failed: {detail}")));
+                    }
+                }
+            }
+            BackgroundTaskResult::ReactionDone {
+                chat,
+                msg_id,
+                emoji,
+                result,
+            } => {
+                let (ok, http_status) = match result {
+                    Ok(_) => (true, Some(200)),
+                    Err(HubError::HttpStatus { status, .. }) => (false, Some(status)),
+                    Err(_) => (false, None),
+                };
+                self.emit(SyncEvent::ReactionSettled {
+                    chat,
+                    msg_id,
+                    emoji,
+                    ok,
+                    http_status,
+                });
+            }
+            BackgroundTaskResult::OutboxAttachmentUnavailable { claimed, notice } => {
+                self.outbox_in_flight = false;
+                let _ = self
+                    .store
+                    .mark_outbox_attachment_unavailable(&claimed.client_id);
+                self.mark_optimistic_failed(&claimed.chat, &claimed.client_id);
+                self.emit(SyncEvent::OutboxUpdated {
+                    chat: claimed.chat,
+                    notice: Some(notice.into()),
+                });
+                self.kick_outbox();
+            }
+            BackgroundTaskResult::OutboxSendDone { claimed, send_res } => {
+                self.outbox_in_flight = false;
+                match send_res {
+                    Ok(reply) => {
+                        let _ = self
+                            .store
+                            .acknowledge_outbox(&claimed.client_id, claimed.attempt_serial);
+                        let confirmed = Message {
+                            chat: claimed.chat.clone(),
+                            msg_id: normalize_confirmed_msg_id(
+                                &claimed.chat,
+                                &reply.msg_id,
+                                &claimed.client_id,
+                            ),
+                            sender_id: "me".into(),
+                            sender_name: "You".into(),
+                            from_me: true,
+                            ts: if reply.ts.is_empty() {
+                                postbox_core::archive::format_utc_seconds(now_epoch_secs())
+                            } else {
+                                reply.ts
+                            },
+                            body: claimed.text_body.clone(),
+                            reply_to_id: claimed.reply_to_id.clone(),
+                            reply_broadcast: claimed.reply_broadcast,
+                            media_kind: match claimed.kind {
+                                OutboxKind::Voice => Some(MediaKind::Voice),
+                                OutboxKind::File => Some(MediaKind::Document),
+                                OutboxKind::Text | OutboxKind::React | OutboxKind::Delete => None,
+                            },
+                            mime_type: (claimed.kind == OutboxKind::Voice)
+                                .then(|| "audio/ogg".to_owned()),
+                            filename: if claimed.wire_filename.is_empty() {
+                                None
+                            } else {
+                                Some(claimed.wire_filename.clone())
+                            },
+                            file_size: (claimed.file_bytes > 0).then_some(claimed.file_bytes),
+                            reactions: Vec::new(),
+                            read_status: ReadStatus::Sent,
+                            deleted: false,
+                        };
+                        let _ = self.store.replace_optimistic_message(
+                            &claimed.chat,
+                            &claimed.client_id,
+                            &confirmed,
+                        );
+                        let mut downloaded_event = None;
+                        if claimed.kind == OutboxKind::Voice
+                            && let Some(staged) = claimed.staged_file_path.as_deref()
+                            && let Ok(bytes) = std::fs::read(staged)
+                        {
+                            let cache_key = media_cache_key(&claimed.chat, &confirmed.msg_id);
+                            let rel_path = format!("{cache_key}.bin.ogg");
+                            let dest_path = self.downloader.cache_dir().join(&rel_path);
+                            if let Some(parent) = dest_path.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            if atomic_write_file(&dest_path, &bytes).is_ok() {
+                                let sha_hex: String = claimed
+                                    .file_sha256
+                                    .map(|digest| {
+                                        digest.iter().map(|byte| format!("{byte:02x}")).collect()
+                                    })
+                                    .unwrap_or_default();
+                                let entry = MediaCacheEntry {
+                                    cache_key,
+                                    sha256: sha_hex.clone(),
+                                    rel_path,
+                                    mime_type: "audio/ogg".to_owned(),
+                                    byte_size: bytes.len() as u64,
+                                    last_accessed_at: now_epoch_secs(),
+                                };
+                                let _ = self.store.upsert_media_cache(&entry);
+                                downloaded_event = Some(SyncEvent::MediaDownloaded {
+                                    chat: claimed.chat.clone(),
+                                    msg_id: confirmed.msg_id.clone(),
+                                    path: dest_path,
+                                    mime_type: "audio/ogg".to_owned(),
+                                    sha256: sha_hex,
+                                });
+                            }
+                        }
+                        self.emit(SyncEvent::OutboxUpdated {
+                            chat: claimed.chat,
+                            notice: None,
+                        });
+                        if let Some(ev) = downloaded_event {
+                            self.emit(ev);
+                        }
+                    }
+                    Err(err) => {
+                        let (status, detail) = match &err {
+                            HubError::HttpStatus { status, body } => (
+                                *status,
+                                send_failure_reason(claimed.chat.provider, *status, body),
+                            ),
+                            HubError::SendNotConfirmed => (200, "delivery unconfirmed".to_owned()),
+                            _ => (0, err.to_string()),
+                        };
+
+                        let classified = classify_http_outcome(
+                            claimed.chat.provider,
+                            false,
+                            status,
+                            false,
+                            &detail,
+                        );
+                        let updated = match classified.outcome {
+                            postbox_core::outbox::SendOutcome::Held => self.store.mark_outbox_held(
+                                &claimed.client_id,
+                                claimed.attempt_serial,
+                                classified.ambiguous,
+                                classified.reason.as_deref().unwrap_or("send failed"),
+                            ),
+                            postbox_core::outbox::SendOutcome::Retryable => {
+                                self.store.mark_outbox_retryable(
+                                    &claimed.client_id,
+                                    claimed.attempt_serial,
+                                    classified.ambiguous,
+                                    classified.reason.as_deref().unwrap_or("send failed"),
+                                    now_epoch_millis(),
+                                )
+                            }
+                            postbox_core::outbox::SendOutcome::Acknowledged => Ok(None),
+                        };
+
+                        let mut notice = None;
+                        if let Ok(Some(rec)) = updated
+                            && rec.phase == OutboxPhase::Held
+                        {
+                            self.mark_optimistic_failed(&claimed.chat, &claimed.client_id);
+                            notice = rec.failure_reason.clone();
+                        }
+                        self.emit(SyncEvent::OutboxUpdated {
+                            chat: claimed.chat,
+                            notice,
+                        });
+                    }
+                }
+                self.kick_outbox();
+            }
+            BackgroundTaskResult::MarkReadDone { item, result } => {
+                self.mark_read_in_flight = false;
+                if let Ok(mut queue) = self.store.load_pending_reads()
+                    && queue.entries().first() == Some(&item)
+                {
+                    match result {
+                        Ok(()) | Err(HubError::NoIncomingMessage) => {
+                            queue.complete_head();
+                        }
+                        Err(_) => {
+                            queue.requeue_failed_head(now_epoch_millis().max(0) as u64);
+                        }
+                    }
+                    let _ = self.store.save_pending_reads(&queue);
+                }
+                self.kick_pending_reads();
+            }
+            BackgroundTaskResult::ArchiveBatchDone { rows, results } => {
+                self.archive_in_flight = false;
+                let current = self
+                    .store
+                    .list_ready_pending_archives(i64::MAX)
+                    .unwrap_or_default();
+                let mut table = self.store.load_archive_table().unwrap_or_default();
+                let mut table_dirty = false;
+                for (row, ok) in rows.iter().zip(results) {
+                    // A newer intent must survive a completion for the old request.
+                    if !current.contains(row) {
+                        continue;
+                    }
+                    if ok {
+                        let _ = self.store.delete_pending_archive(&row.chat);
+                        if row.chat.provider == Provider::Whatsapp
+                            && row.intent.archived()
+                            && table.confirm_archived(&row.chat)
+                        {
+                            table_dirty = true;
+                        }
+                    } else {
+                        let _ = self.store.delay_pending_archive(
+                            &row.chat,
+                            now_epoch_millis() + 3_000,
+                            row.retries.saturating_add(1),
+                        );
+                    }
+                }
+                if table_dirty {
+                    let _ = self.store.save_archive_table(&table);
+                }
+                self.kick_pending_archives();
+            }
+            BackgroundTaskResult::WorkspaceIconFetched { team, outcome } => {
+                self.workspace_icon_in_flight.remove(&team);
+                let avatar_dir = self.data_dir.join("avatars");
+                if let Ok(path) = commit_workspace_icon_fetch_result(
+                    &self.store,
+                    &avatar_dir,
+                    &team,
+                    now_epoch_secs(),
+                    outcome,
+                ) {
+                    self.emit(SyncEvent::WorkspaceIconReady { team, path });
+                }
+            }
+            BackgroundTaskResult::SlackEmojiIndexFetched { team, result } => {
+                self.slack_emoji_index_in_flight.remove(&team);
+                if let Ok(json_val) = result {
+                    let index = SlackEmojiIndex::from_hub_json(&team, &json_val, now_epoch_secs());
+                    self.slack_emoji_cache.insert(team.clone(), index.clone());
+                    self.emit(SyncEvent::SlackEmojiIndexReady { team, index });
+                }
+            }
+            BackgroundTaskResult::SlackEmojiMediaFetched { team, name, result } => {
+                self.slack_emoji_media_in_flight
+                    .remove(&(team.clone(), name.clone()));
+                if let Ok(Some(path)) = result {
+                    self.emit(SyncEvent::SlackEmojiMediaReady { team, name, path });
+                }
+            }
             BackgroundTaskResult::MessagesFetched {
                 chat,
                 limit,
@@ -2156,25 +2528,31 @@ impl SyncEngine {
                         "",
                     ) == std::cmp::Ordering::Greater
             });
+            let cached = self
+                .store
+                .list_messages(&chat.key, 1, None)
+                .unwrap_or_default();
+            let cached_lags = cached.last().is_none_or(|newest| {
+                postbox_core::views::compare_message_order(
+                    &chat.last_msg_ts,
+                    "",
+                    &newest.ts,
+                    "",
+                ) == std::cmp::Ordering::Greater
+            });
             if Some(&chat.key) == self.open_chat.as_ref() {
-                if advanced && !skip_open_chat_refetch {
+                let preview_changed = previous
+                    .as_ref()
+                    .is_some_and(|previous| previous.last_msg_preview != chat.last_msg_preview);
+                if !skip_open_chat_refetch && (advanced || preview_changed || cached_lags) {
                     open_chat_to_refetch = Some(chat.key.clone());
                 }
-            } else if advanced && (previous.is_some() || chat.unread_count > 0) {
-                let cached = self
-                    .store
-                    .list_messages(&chat.key, 1, None)
-                    .unwrap_or_default();
-                if cached.last().is_none_or(|newest| {
-                    postbox_core::views::compare_message_order(
-                        &chat.last_msg_ts,
-                        "",
-                        &newest.ts,
-                        "",
-                    ) == std::cmp::Ordering::Greater
-                }) {
-                    prefetch_candidates.push(chat);
-                }
+            } else if ((!chat.archived_local && !chat.archived_remote) || chat.unread_count > 0)
+                && cached_lags
+                && ((advanced && (previous.is_some() || chat.unread_count > 0))
+                    || (previous.is_some() && !cached.is_empty()))
+            {
+                prefetch_candidates.push(chat);
             }
         }
         let _ = self.store.upsert_chats_batch(&core_chats, now_s);
@@ -2283,217 +2661,92 @@ impl SyncEngine {
         added
     }
 
-    async fn drain_outbox(&mut self) {
+    fn kick_outbox(&mut self) {
+        if self.outbox_in_flight {
+            return;
+        }
         loop {
-            let now_ms = now_epoch_millis();
-            let claimed = match self.store.claim_next_ready_outbox(now_ms) {
+            let claimed = match self.store.claim_next_ready_outbox(now_epoch_millis()) {
                 Ok(Some(rec)) => rec,
-                _ => break,
+                _ => return,
             };
-
-            let send_res = match claimed.kind {
-                OutboxKind::Text => {
-                    self.client
-                        .send_text(
-                            &claimed.chat.id,
-                            &claimed.text_body,
-                            claimed.reply_to_id.as_deref(),
-                            claimed.reply_broadcast,
-                            &claimed.client_id,
-                        )
-                        .await
-                }
-                OutboxKind::File | OutboxKind::Voice => {
-                    let Some(path) = claimed.staged_file_path.as_deref() else {
-                        let _ = self
-                            .store
-                            .mark_outbox_attachment_unavailable(&claimed.client_id);
-                        self.mark_optimistic_failed(&claimed.chat, &claimed.client_id);
-                        self.emit(SyncEvent::OutboxUpdated {
-                            chat: claimed.chat,
-                            notice: Some("Attachment unavailable".into()),
-                        });
-                        continue;
-                    };
-                    let bytes = match std::fs::read(path) {
-                        Ok(b) => b,
-                        Err(_) => {
-                            let _ = self
-                                .store
-                                .mark_outbox_attachment_unavailable(&claimed.client_id);
-                            self.mark_optimistic_failed(&claimed.chat, &claimed.client_id);
-                            self.emit(SyncEvent::OutboxUpdated {
-                                chat: claimed.chat,
-                                notice: Some("Attachment unavailable".into()),
-                            });
-                            continue;
-                        }
-                    };
-                    let sha_ok = claimed.file_sha256.is_some_and(|sha| {
-                        verify_attachment_bytes(&bytes, claimed.file_bytes, &sha)
-                    });
-                    if !sha_ok {
-                        let _ = self
-                            .store
-                            .mark_outbox_attachment_unavailable(&claimed.client_id);
-                        self.mark_optimistic_failed(&claimed.chat, &claimed.client_id);
-                        self.emit(SyncEvent::OutboxUpdated {
-                            chat: claimed.chat,
-                            notice: Some("Attachment verification failed".into()),
-                        });
-                        continue;
+            if matches!(claimed.kind, OutboxKind::React | OutboxKind::Delete) {
+                let _ = self
+                    .store
+                    .acknowledge_outbox(&claimed.client_id, claimed.attempt_serial);
+                continue;
+            }
+            self.outbox_in_flight = true;
+            let client = Arc::clone(&self.client);
+            let bg_tx = self.bg_tx.clone();
+            tokio::spawn(async move {
+                let send_res = match claimed.kind {
+                    OutboxKind::Text => {
+                        client
+                            .send_text(
+                                &claimed.chat.id,
+                                &claimed.text_body,
+                                claimed.reply_to_id.as_deref(),
+                                claimed.reply_broadcast,
+                                &claimed.client_id,
+                            )
+                            .await
                     }
-                    self.client
-                        .send_file(SendFileRequest {
-                            chat: &claimed.chat.id,
-                            text: &claimed.text_body,
-                            reply_to: claimed.reply_to_id.as_deref().unwrap_or(""),
-                            client_id: &claimed.client_id,
-                            ptt: claimed.ptt,
-                            filename: &claimed.wire_filename,
-                            bytes: &bytes,
+                    OutboxKind::File | OutboxKind::Voice => {
+                        let path = claimed.staged_file_path.clone();
+                        let sha = claimed.file_sha256;
+                        let file_bytes = claimed.file_bytes;
+                        let bytes = tokio::task::spawn_blocking(move || {
+                            let path = path.ok_or("Attachment unavailable")?;
+                            let bytes =
+                                std::fs::read(path).map_err(|_| "Attachment unavailable")?;
+                            if !sha.is_some_and(|sha| {
+                                verify_attachment_bytes(&bytes, file_bytes, &sha)
+                            }) {
+                                return Err("Attachment verification failed");
+                            }
+                            Ok(bytes)
                         })
                         .await
-                }
-                OutboxKind::React | OutboxKind::Delete => {
-                    let _ = self
-                        .store
-                        .acknowledge_outbox(&claimed.client_id, claimed.attempt_serial);
-                    continue;
-                }
-            };
-
-            match send_res {
-                Ok(reply) => {
-                    let _ = self
-                        .store
-                        .acknowledge_outbox(&claimed.client_id, claimed.attempt_serial);
-                    let confirmed = Message {
-                        chat: claimed.chat.clone(),
-                        msg_id: normalize_confirmed_msg_id(
-                            &claimed.chat,
-                            &reply.msg_id,
-                            &claimed.client_id,
-                        ),
-                        sender_id: "me".into(),
-                        sender_name: "You".into(),
-                        from_me: true,
-                        ts: if reply.ts.is_empty() {
-                            postbox_core::archive::format_utc_seconds(now_epoch_secs())
-                        } else {
-                            reply.ts
-                        },
-                        body: claimed.text_body.clone(),
-                        reply_to_id: claimed.reply_to_id.clone(),
-                        reply_broadcast: claimed.reply_broadcast,
-                        media_kind: match claimed.kind {
-                            OutboxKind::Voice => Some(MediaKind::Voice),
-                            OutboxKind::File => Some(MediaKind::Document),
-                            OutboxKind::Text | OutboxKind::React | OutboxKind::Delete => None,
-                        },
-                        mime_type: (claimed.kind == OutboxKind::Voice)
-                            .then(|| "audio/ogg".to_owned()),
-                        filename: if claimed.wire_filename.is_empty() {
-                            None
-                        } else {
-                            Some(claimed.wire_filename.clone())
-                        },
-                        file_size: (claimed.file_bytes > 0).then_some(claimed.file_bytes),
-                        reactions: Vec::new(),
-                        read_status: ReadStatus::Sent,
-                        deleted: false,
-                    };
-                    let _ = self.store.replace_optimistic_message(
-                        &claimed.chat,
-                        &claimed.client_id,
-                        &confirmed,
-                    );
-                    let mut downloaded_event = None;
-                    if claimed.kind == OutboxKind::Voice
-                        && let Some(staged) = claimed.staged_file_path.as_deref()
-                        && let Ok(bytes) = std::fs::read(staged)
-                    {
-                        let cache_key = media_cache_key(&claimed.chat, &confirmed.msg_id);
-                        let rel_path = format!("{cache_key}.bin.ogg");
-                        let dest_path = self.downloader.cache_dir().join(&rel_path);
-                        if let Some(parent) = dest_path.parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                        if atomic_write_file(&dest_path, &bytes).is_ok() {
-                            let sha_hex = claimed
-                                .file_sha256
-                                .map(|d| d.iter().map(|b| format!("{b:02x}")).collect::<String>())
-                                .unwrap_or_default();
-                            let entry = MediaCacheEntry {
-                                cache_key,
-                                sha256: sha_hex.clone(),
-                                rel_path,
-                                mime_type: "audio/ogg".to_owned(),
-                                byte_size: bytes.len() as u64,
-                                last_accessed_at: now_epoch_secs(),
-                            };
-                            let _ = self.store.upsert_media_cache(&entry);
-                            downloaded_event = Some(SyncEvent::MediaDownloaded {
-                                chat: claimed.chat.clone(),
-                                msg_id: confirmed.msg_id.clone(),
-                                path: dest_path,
-                                mime_type: "audio/ogg".to_owned(),
-                                sha256: sha_hex,
-                            });
-                        }
+                        .unwrap_or(Err("Attachment unavailable"));
+                        let bytes = match bytes {
+                            Ok(bytes) => bytes,
+                            Err(notice) => {
+                                let _ = bg_tx.send(
+                                    BackgroundTaskResult::OutboxAttachmentUnavailable {
+                                        claimed,
+                                        notice,
+                                    },
+                                );
+                                return;
+                            }
+                        };
+                        client
+                            .send_file(SendFileRequest {
+                                chat: &claimed.chat.id,
+                                text: &claimed.text_body,
+                                reply_to: claimed.reply_to_id.as_deref().unwrap_or(""),
+                                client_id: &claimed.client_id,
+                                ptt: claimed.ptt,
+                                filename: &claimed.wire_filename,
+                                bytes: &bytes,
+                            })
+                            .await
                     }
-                    self.emit(SyncEvent::OutboxUpdated {
-                        chat: claimed.chat,
-                        notice: None,
-                    });
-                    if let Some(ev) = downloaded_event {
-                        self.emit(ev);
-                    }
-                }
-                Err(err) => {
-                    let (status, detail) = match &err {
-                        HubError::HttpStatus { status, body } => (
-                            *status,
-                            send_failure_reason(claimed.chat.provider, *status, body),
-                        ),
-                        HubError::SendNotConfirmed => (200, "delivery unconfirmed".to_owned()),
-                        _ => (0, err.to_string()),
-                    };
+                    OutboxKind::React | OutboxKind::Delete => unreachable!(),
+                };
+                let _ = bg_tx.send(BackgroundTaskResult::OutboxSendDone { claimed, send_res });
+            });
+            return;
+        }
+    }
 
-                    let classified =
-                        classify_http_outcome(claimed.chat.provider, false, status, false, &detail);
-                    let updated = match classified.outcome {
-                        postbox_core::outbox::SendOutcome::Held => self.store.mark_outbox_held(
-                            &claimed.client_id,
-                            claimed.attempt_serial,
-                            classified.ambiguous,
-                            classified.reason.as_deref().unwrap_or("send failed"),
-                        ),
-                        postbox_core::outbox::SendOutcome::Retryable => {
-                            self.store.mark_outbox_retryable(
-                                &claimed.client_id,
-                                claimed.attempt_serial,
-                                classified.ambiguous,
-                                classified.reason.as_deref().unwrap_or("send failed"),
-                                now_epoch_millis(),
-                            )
-                        }
-                        postbox_core::outbox::SendOutcome::Acknowledged => Ok(None),
-                    };
-
-                    let mut notice = None;
-                    if let Ok(Some(rec)) = updated
-                        && rec.phase == OutboxPhase::Held
-                    {
-                        self.mark_optimistic_failed(&claimed.chat, &claimed.client_id);
-                        notice = rec.failure_reason.clone();
-                    }
-                    self.emit(SyncEvent::OutboxUpdated {
-                        chat: claimed.chat,
-                        notice,
-                    });
-                }
-            }
+    #[cfg(test)]
+    async fn drain_outbox(&mut self) {
+        self.kick_outbox();
+        while self.outbox_in_flight {
+            let result = self.bg_rx.recv().await.unwrap();
+            self.handle_bg_result(result);
         }
     }
 
@@ -2506,164 +2759,93 @@ impl SyncEngine {
         }
     }
 
-    async fn drain_pending_reads(&mut self) {
-        let mut queue = match self.store.load_pending_reads() {
-            Ok(q) => q,
-            Err(_) => return,
-        };
-        let mut changed = false;
-        let max_iters = queue.len();
-        for _ in 0..max_iters {
-            let now_ms = now_epoch_millis().max(0) as u64;
-            let Some(head) = queue.peek_ready(now_ms).cloned() else {
-                break;
-            };
-            let msg_id = match head.chat.provider {
-                Provider::Signal | Provider::Telegram => {
-                    let msgs = self
-                        .store
-                        .list_messages(&head.chat, 80, None)
-                        .unwrap_or_default();
-                    if let Some(id) = select_read_message_id(&msgs) {
-                        id.to_owned()
-                    } else {
-                        match self.client.fetch_messages(&head.chat.id, 20, None).await {
-                            Ok(hub_msgs) => match read_message_id(&hub_msgs) {
-                                Ok(id) => id,
-                                Err(HubError::NoIncomingMessage) => {
-                                    queue.complete_head();
-                                    changed = true;
-                                    continue;
-                                }
-                                Err(_) => {
-                                    queue.requeue_failed_head(now_ms);
-                                    changed = true;
-                                    break;
-                                }
-                            },
-                            Err(_) => {
-                                queue.requeue_failed_head(now_ms);
-                                changed = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                Provider::Whatsapp | Provider::Slack => String::new(),
-            };
-            match self.client.mark_read(&head.chat.id, &msg_id).await {
-                Ok(()) => {
-                    queue.complete_head();
-                    changed = true;
-                }
-                Err(_) => {
-                    queue.requeue_failed_head(now_ms);
-                    changed = true;
-                    break;
-                }
-            }
+    fn kick_pending_reads(&mut self) {
+        if self.mark_read_in_flight {
+            return;
         }
-        if changed {
-            let _ = self.store.save_pending_reads(&queue);
+        let Ok(queue) = self.store.load_pending_reads() else {
+            return;
+        };
+        let Some(item) = queue.peek_ready(now_epoch_millis().max(0) as u64).cloned() else {
+            return;
+        };
+        let needs_message_id = matches!(item.chat.provider, Provider::Signal | Provider::Telegram);
+        let msg_id = if needs_message_id {
+            let messages = self
+                .store
+                .list_messages(&item.chat, 80, None)
+                .unwrap_or_default();
+            select_read_message_id(&messages).map(str::to_owned)
+        } else {
+            Some(String::new())
+        };
+        self.mark_read_in_flight = true;
+        let client = Arc::clone(&self.client);
+        let bg_tx = self.bg_tx.clone();
+        tokio::spawn(async move {
+            let result = async {
+                let msg_id = match msg_id {
+                    Some(id) => id,
+                    None => {
+                        let messages = client.fetch_messages(&item.chat.id, 20, None).await?;
+                        read_message_id(&messages)?
+                    }
+                };
+                client.mark_read(&item.chat.id, &msg_id).await
+            }
+            .await;
+            let _ = bg_tx.send(BackgroundTaskResult::MarkReadDone { item, result });
+        });
+    }
+
+    #[cfg(test)]
+    async fn drain_pending_reads(&mut self) {
+        self.kick_pending_reads();
+        while self.mark_read_in_flight {
+            let result = self.bg_rx.recv().await.unwrap();
+            self.handle_bg_result(result);
         }
     }
 
-    async fn drain_pending_archives(&mut self) {
-        let now_ms = now_epoch_millis();
-        let rows = match self.store.list_ready_pending_archives(now_ms) {
-            Ok(r) if !r.is_empty() => r,
+    fn kick_pending_archives(&mut self) {
+        if self.archive_in_flight {
+            return;
+        }
+        let rows = match self.store.list_ready_pending_archives(now_epoch_millis()) {
+            Ok(rows) if !rows.is_empty() => rows,
             _ => return,
         };
-
-        let mut archive_table = self.store.load_archive_table().unwrap_or_default();
-        let mut table_dirty = false;
-
-        let mut wa_archive = Vec::new();
-        let mut wa_unarchive = Vec::new();
-        let mut others = Vec::new();
-        for row in rows {
-            if row.chat.provider == Provider::Whatsapp {
-                if row.intent.archived() {
-                    wa_archive.push(row);
-                } else {
-                    wa_unarchive.push(row);
+        let first = &rows[0];
+        let rows: Vec<_> = if first.chat.provider == Provider::Whatsapp {
+            rows.iter()
+                .filter(|row| {
+                    row.chat.provider == Provider::Whatsapp && row.intent == first.intent
+                })
+                .cloned()
+                .collect()
+        } else {
+            vec![first.clone()]
+        };
+        self.archive_in_flight = true;
+        let client = Arc::clone(&self.client);
+        let bg_tx = self.bg_tx.clone();
+        tokio::spawn(async move {
+            let target_archived = rows[0].intent.archived();
+            let results = if rows.len() >= 2 {
+                let ids: Vec<_> = rows.iter().map(|row| row.chat.id.as_str()).collect();
+                match client.archive_batch(&ids, target_archived).await {
+                    Ok(items) => items.into_iter().map(|item| item.ok).collect(),
+                    Err(_) => vec![false; rows.len()],
                 }
             } else {
-                others.push(row);
-            }
-        }
-
-        for (group, target_archived) in [(wa_archive, true), (wa_unarchive, false)] {
-            if group.len() >= 2 {
-                let ids: Vec<&str> = group.iter().map(|r| r.chat.id.as_str()).collect();
-                match self.client.archive_batch(&ids, target_archived).await {
-                    Ok(results) => {
-                        for (row, item) in group.iter().zip(results.iter()) {
-                            if item.ok {
-                                let _ = self.store.delete_pending_archive(&row.chat);
-                                if target_archived && archive_table.confirm_archived(&row.chat) {
-                                    table_dirty = true;
-                                }
-                            } else {
-                                let _ = self.store.delay_pending_archive(
-                                    &row.chat,
-                                    now_ms + 3_000,
-                                    row.retries.saturating_add(1),
-                                );
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        for row in &group {
-                            let _ = self.store.delay_pending_archive(
-                                &row.chat,
-                                now_ms + 3_000,
-                                row.retries.saturating_add(1),
-                            );
-                        }
-                    }
-                }
-            } else if let Some(row) = group.first() {
-                match self.client.archive(&row.chat.id, target_archived).await {
-                    Ok(ArchiveOutcome::Completed | ArchiveOutcome::ManagedLocally) => {
-                        let _ = self.store.delete_pending_archive(&row.chat);
-                        if target_archived && archive_table.confirm_archived(&row.chat) {
-                            table_dirty = true;
-                        }
-                    }
-                    Err(_) => {
-                        let _ = self.store.delay_pending_archive(
-                            &row.chat,
-                            now_ms + 3_000,
-                            row.retries.saturating_add(1),
-                        );
-                    }
-                }
-            }
-        }
-
-        for row in others {
-            match self
-                .client
-                .archive(&row.chat.id, row.intent.archived())
-                .await
-            {
-                Ok(ArchiveOutcome::Completed | ArchiveOutcome::ManagedLocally) => {
-                    let _ = self.store.delete_pending_archive(&row.chat);
-                }
-                Err(_) => {
-                    let _ = self.store.delay_pending_archive(
-                        &row.chat,
-                        now_ms + 3_000,
-                        row.retries.saturating_add(1),
-                    );
-                }
-            }
-        }
-
-        if table_dirty {
-            let _ = self.store.save_archive_table(&archive_table);
-        }
+                let ok = matches!(
+                    client.archive(&rows[0].chat.id, target_archived).await,
+                    Ok(ArchiveOutcome::Completed | ArchiveOutcome::ManagedLocally)
+                );
+                vec![ok]
+            };
+            let _ = bg_tx.send(BackgroundTaskResult::ArchiveBatchDone { rows, results });
+        });
     }
 }
 
@@ -2679,7 +2861,7 @@ mod tests {
     use super::*;
     use crate::test_support::TestDir;
     use postbox_core::archive::ArchiveTable;
-    use postbox_core::outbox::{OutboxRecord, format_client_id, sha256_bytes};
+    use postbox_core::outbox::{format_client_id, sha256_bytes};
     use postbox_core::read::{PendingReadQueue, ReadWatermark};
     use postbox_ui::create_sync_bridge;
     use std::sync::{Arc, Mutex};
@@ -3378,6 +3560,15 @@ mod tests {
                 "id={id}, account={account}"
             );
         }
+        let lid_chat = ChatKey::new(Provider::Whatsapp, "personal", "personal:999@lid");
+        assert!(sse_batch_hits_open_chat(
+            &[sse_event("msg", &chat.id, "personal")],
+            &lid_chat
+        ));
+        assert!(!sse_batch_hits_open_chat(
+            &[sse_event("msg", "work:123@s.whatsapp.net", "work")],
+            &lid_chat
+        ));
         let telegram = ChatKey::new(Provider::Telegram, "personal", &chat.id);
         assert!(!sse_batch_hits_open_chat(
             &[sse_event("msg", "personal:999@lid", "personal")],
@@ -3419,6 +3610,7 @@ mod tests {
         response_gates: HashMap<String, Arc<tokio::sync::Semaphore>>,
         request_tx: Option<mpsc::UnboundedSender<String>>,
         events_body: String,
+        event_chunks: Option<mpsc::UnboundedReceiver<String>>,
         mark_read_bodies: Vec<String>,
         send_count: usize,
         /// Reply body for `/v1/wazig/send`; `{cid}` is replaced with the request's client id.
@@ -3428,6 +3620,7 @@ mod tests {
         delete_bodies: Vec<String>,
         /// Status for `/v1/wazig/delete`; `None` answers 200.
         delete_status: Option<u16>,
+        delete_error_body: Option<String>,
     }
 
     async fn start_mock_server(
@@ -3518,7 +3711,12 @@ mod tests {
                     } else if method == "POST" && target == "/v1/wazig/delete" {
                         let mut g = st.lock().unwrap();
                         g.delete_bodies.push(body);
-                        (g.delete_status.unwrap_or(200), "{}".to_owned())
+                        (
+                            g.delete_status.unwrap_or(200),
+                            g.delete_error_body.clone().unwrap_or_else(|| "{}".to_owned()),
+                        )
+                    } else if method == "POST" && target == "/v1/wazig/archive" {
+                        (200, "{}".to_owned())
                     } else if method == "POST" && target == "/v1/wazig/send" {
                         let mut g = st.lock().unwrap();
                         g.send_count += 1;
@@ -3583,7 +3781,17 @@ mod tests {
                             resp_body.len()
                         );
                         let _ = sock.write_all(resp.as_bytes()).await;
-                        let _ = sock.read(&mut tmp).await;
+                        let chunks = st.lock().unwrap().event_chunks.take();
+                        if let Some(mut chunks) = chunks {
+                            while let Some(chunk) = chunks.recv().await {
+                                let frame = format!("{:x}\r\n{chunk}\r\n", chunk.len());
+                                if sock.write_all(frame.as_bytes()).await.is_err() {
+                                    return;
+                                }
+                            }
+                        } else {
+                            let _ = sock.read(&mut tmp).await;
+                        }
                         return;
                     }
                     let resp = format!(
@@ -3598,8 +3806,341 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stalled_delete_and_outbox_send_do_not_block_live_business_messages() {
+        for sending in [false, true] {
+            let chat = ChatKey::new(
+                Provider::Whatsapp,
+                "business",
+                "business:61433067908@s.whatsapp.net",
+            );
+            let path = if sending {
+                "/v1/wazig/send"
+            } else {
+                "/v1/wazig/delete"
+            };
+            let gate = Arc::new(tokio::sync::Semaphore::new(0));
+            let (request_tx, mut request_rx) = mpsc::unbounded_channel();
+            let (event_tx, event_rx) = mpsc::unbounded_channel();
+            let state = Arc::new(Mutex::new(MockState {
+                chats_archived: "[]".into(),
+                chats_inbox: "[]".into(),
+                events_body: ": ready\n\n".into(),
+                event_chunks: Some(event_rx),
+                messages_by_chat: HashMap::from([(
+                    chat.id.clone(),
+                    serde_json::json!([{
+                        "MsgID": "business:new1",
+                        "ChatJID": chat.id,
+                        "Text": "new from Matt",
+                        "Timestamp": "2026-11-28T12:00:00Z",
+                    }, {
+                        "MsgID": "business:new2",
+                        "ChatJID": chat.id,
+                        "Text": "another from Matt",
+                        "Timestamp": "2026-11-28T12:00:01Z",
+                    }])
+                    .to_string(),
+                )]),
+                response_gates: HashMap::from([(path.to_owned(), Arc::clone(&gate))]),
+                request_tx: Some(request_tx),
+                ..Default::default()
+            }));
+            let (endpoint, server) = start_mock_server(state.clone()).await;
+            let client = HubClient::new(endpoint, "test-token").unwrap();
+            let (bridge, worker) = create_sync_bridge();
+            let mut engine = SyncEngine::new(client, Store::open_in_memory().unwrap(), worker);
+            engine.open_chat = Some(chat.clone());
+            if sending {
+                for (index, byte) in [0x56, 0x57].into_iter().enumerate() {
+                    engine
+                        .store
+                        .enqueue_outbox(&OutboxRecord::new_text(
+                            format_client_id([byte; 16]),
+                            chat.clone(),
+                            "queued reply",
+                            None,
+                            false,
+                            1_000 + index as i64,
+                        ))
+                        .unwrap();
+                }
+            }
+            let stream = engine.client.connect_events(None).await.unwrap();
+            let command = if sending {
+                SyncCommand::WakeOutbox
+            } else {
+                SyncCommand::DeleteMessage {
+                    chat: chat.clone(),
+                    msg_id: "business:old".into(),
+                    client_id: format_client_id([0x58; 16]),
+                }
+            };
+            bridge.cmd_tx.send(command).await.unwrap();
+            let observer = async {
+                while request_rx.recv().await.unwrap() != path {}
+                // The HTTP request has reached the server and cannot complete yet.
+                event_tx
+                    .send(format!(
+                        "id: 1\ndata: {}\n\n",
+                        serde_json::json!({
+                            "id": 1,
+                            "kind": "msg",
+                            "account": "business",
+                            "chat": chat.id,
+                        })
+                    ))
+                    .unwrap();
+                loop {
+                    let event = bridge.event_rx.recv().await.unwrap();
+                    assert!(!matches!(event, SyncEvent::OutboxUpdated { .. }));
+                    assert!(!matches!(event, SyncEvent::Notice(_)));
+                    if matches!(
+                        event,
+                        SyncEvent::MessagesUpdated { chat: key, .. } if key == chat
+                    ) {
+                        break;
+                    }
+                }
+                assert_eq!(gate.available_permits(), 0);
+                if sending {
+                    assert_eq!(state.lock().unwrap().send_count, 1);
+                } else {
+                    assert_eq!(state.lock().unwrap().delete_bodies.len(), 1);
+                }
+                bridge.cmd_tx.send(SyncCommand::Shutdown).await.unwrap();
+            };
+            let (exit, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(engine.drive_sse_stream(stream), observer)
+            })
+            .await
+            .expect("new messages must commit before the stalled HTTP request is released");
+            assert!(matches!(exit, StreamExit::Shutdown));
+            let messages = engine.store.list_messages(&chat, 10, None).unwrap();
+            assert_eq!(messages.len(), 2);
+            assert!(messages.iter().any(|message| message.body == "another from Matt"));
+            if sending {
+                assert!(engine.outbox_in_flight);
+                engine.kick_outbox();
+                assert_eq!(state.lock().unwrap().send_count, 1);
+                assert_eq!(engine.next_outbox_sleep_duration(), Duration::from_secs(60));
+            }
+            gate.add_permits(2);
+            if sending {
+                tokio::time::timeout(Duration::from_secs(3), engine.drain_outbox())
+                    .await
+                    .unwrap();
+                assert_eq!(state.lock().unwrap().send_count, 2);
+                assert!(engine.store.list_outbox().unwrap().is_empty());
+            } else {
+                loop {
+                    let result = tokio::time::timeout(Duration::from_secs(3), engine.bg_rx.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let deleted = matches!(result, BackgroundTaskResult::MessageDeleted { .. });
+                    engine.handle_bg_result(result);
+                    if deleted {
+                        break;
+                    }
+                }
+            }
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_rows_catch_up_lagging_cached_messages_without_a_timestamp_advance() {
+        for (is_open, preview_changed) in [(false, false), (true, false), (true, true)] {
+            let chat = ChatKey::new(Provider::Telegram, "telegram", "telegram:lagging");
+            let hub_chats = postbox_hub::normalize_chats(
+                &serde_json::json!([{
+                    "jid": chat.id,
+                    "provider": "telegram",
+                    "last_message_ts": "2026-11-28T12:00:00Z",
+                }])
+                .to_string(),
+                "telegram",
+            )
+            .unwrap();
+            let state = Arc::new(Mutex::new(MockState {
+                messages_by_chat: HashMap::from([(
+                    chat.id.clone(),
+                    serde_json::json!([{
+                        "MsgID": "new",
+                        "ChatJID": chat.id,
+                        "Text": "missing until catch-up",
+                        "Timestamp": "2026-11-28T12:00:00Z",
+                    }])
+                    .to_string(),
+                )]),
+                ..Default::default()
+            }));
+            let (endpoint, server) = start_mock_server(state.clone()).await;
+            let client = HubClient::new(endpoint, "test-token").unwrap();
+            let (bridge, worker) = create_sync_bridge();
+            let mut engine = SyncEngine::new(client, Store::open_in_memory().unwrap(), worker);
+            let mut row = hub_chats[0].to_core_chat(false, false);
+            if preview_changed {
+                row.last_msg_preview = "before editing".into();
+            }
+            engine.store.upsert_chat(&row, 100).unwrap();
+            let old = postbox_hub::normalize_messages(
+                &serde_json::json!([{
+                    "MsgID": "old",
+                    "ChatJID": chat.id,
+                    "Text": "already cached",
+                    "Timestamp": if preview_changed {
+                        "2026-11-28T12:00:00Z"
+                    } else {
+                        "2026-11-28T11:00:00Z"
+                    },
+                }])
+                .to_string(),
+                &chat.id,
+            )
+            .unwrap();
+            engine
+                .store
+                .upsert_message(&old[0].to_core_message(&chat, false))
+                .unwrap();
+            if is_open {
+                engine.open_chat = Some(chat.clone());
+            }
+            engine.commit_fetched_chats(false, &hub_chats, false);
+            let result = tokio::time::timeout(Duration::from_secs(3), engine.bg_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(result, BackgroundTaskResult::MessagesFetched { .. }));
+            engine.handle_bg_result(result);
+            assert_eq!(state.lock().unwrap().message_fetches.len(), 1);
+            assert_eq!(engine.store.list_messages(&chat, 10, None).unwrap().len(), 2);
+            assert!(engine.store.get_message(&chat, "new").unwrap().is_some());
+            assert!(
+                std::iter::from_fn(|| bridge.event_rx.try_recv().ok()).any(|event| {
+                    matches!(event, SyncEvent::MessagesUpdated { chat: key, .. } if key == chat)
+                })
+            );
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_read_completion_preserves_new_items_and_runs_one_request_at_a_time() {
+        let first = ChatKey::new(Provider::Whatsapp, "business", "business:1@s.whatsapp.net");
+        let second = ChatKey::new(Provider::Whatsapp, "business", "business:2@s.whatsapp.net");
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let (request_tx, mut request_rx) = mpsc::unbounded_channel();
+        let state = Arc::new(Mutex::new(MockState {
+            response_gates: HashMap::from([("/v1/wazig/mark-read".into(), Arc::clone(&gate))]),
+            request_tx: Some(request_tx),
+            ..Default::default()
+        }));
+        let (endpoint, server) = start_mock_server(state.clone()).await;
+        let client = HubClient::new(endpoint, "test-token").unwrap();
+        let (_bridge, worker) = create_sync_bridge();
+        let mut engine = SyncEngine::new(client, Store::open_in_memory().unwrap(), worker);
+        let mut queue = PendingReadQueue::new();
+        queue.enqueue(first);
+        engine.store.save_pending_reads(&queue).unwrap();
+        engine.kick_pending_reads();
+        tokio::time::timeout(Duration::from_secs(3), request_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        queue.enqueue(second.clone());
+        engine.store.save_pending_reads(&queue).unwrap();
+        engine.kick_pending_reads();
+        assert_eq!(state.lock().unwrap().mark_read_bodies.len(), 1);
+        assert_eq!(engine.next_outbox_sleep_duration(), Duration::from_secs(60));
+        gate.add_permits(1);
+        let result = tokio::time::timeout(Duration::from_secs(3), engine.bg_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        engine.handle_bg_result(result);
+        assert!(engine.mark_read_in_flight);
+        let queue = engine.store.load_pending_reads().unwrap();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.entries()[0].chat, second);
+        tokio::time::timeout(Duration::from_secs(3), request_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.lock().unwrap().mark_read_bodies.len(), 2);
+        gate.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(3), engine.drain_pending_reads())
+            .await
+            .unwrap();
+        assert!(engine.store.load_pending_reads().unwrap().is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn archive_completion_keeps_a_newer_intent_and_immediately_sends_it() {
+        let chat = ChatKey::new(Provider::Whatsapp, "business", "business:1@s.whatsapp.net");
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let (request_tx, mut request_rx) = mpsc::unbounded_channel();
+        let state = Arc::new(Mutex::new(MockState {
+            response_gates: HashMap::from([("/v1/wazig/archive".into(), Arc::clone(&gate))]),
+            request_tx: Some(request_tx),
+            ..Default::default()
+        }));
+        let (endpoint, server) = start_mock_server(state).await;
+        let client = HubClient::new(endpoint, "test-token").unwrap();
+        let (_bridge, worker) = create_sync_bridge();
+        let mut engine = SyncEngine::new(client, Store::open_in_memory().unwrap(), worker);
+        engine
+            .store
+            .enqueue_pending_archive(&chat, PendingArchiveIntent::ArchivePending, 0)
+            .unwrap();
+        engine.kick_pending_archives();
+        tokio::time::timeout(Duration::from_secs(3), request_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        engine
+            .store
+            .enqueue_pending_archive(&chat, PendingArchiveIntent::UnarchivePending, 0)
+            .unwrap();
+        engine.kick_pending_archives();
+        assert!(request_rx.try_recv().is_err());
+        assert_eq!(engine.next_outbox_sleep_duration(), Duration::from_secs(60));
+        gate.add_permits(1);
+        let result = tokio::time::timeout(Duration::from_secs(3), engine.bg_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        engine.handle_bg_result(result);
+        assert!(engine.archive_in_flight);
+        let rows = engine.store.list_ready_pending_archives(i64::MAX).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].intent, PendingArchiveIntent::UnarchivePending);
+        tokio::time::timeout(Duration::from_secs(3), request_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        gate.add_permits(1);
+        let result = tokio::time::timeout(Duration::from_secs(3), engine.bg_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        engine.handle_bg_result(result);
+        assert!(!engine.archive_in_flight);
+        assert!(engine.store.list_ready_pending_archives(i64::MAX).unwrap().is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn sse_prefetches_non_open_messages_while_chat_list_is_blocked() {
-        for known_chat in [false, true] {
+        for (known_chat, kind) in [
+            (false, "msg"),
+            (true, "msg"),
+            (true, "send"),
+            (true, "delete"),
+            (true, "edit"),
+            (true, "reaction"),
+        ] {
             let chat = ChatKey::new(Provider::Telegram, "telegram", "telegram:live");
             let state = Arc::new(Mutex::new(MockState {
                 chats_archived: "[]".into(),
@@ -3615,7 +4156,7 @@ mod tests {
                     r#"[{"MsgID":"live1","ChatJID":"telegram:live","Text":"arrived before clicking","Timestamp":"2026-11-28T12:00:00Z"}]"#.into(),
                 )]),
                 events_body: format!(
-                    "id: 1\ndata: {{\"id\":1,\"kind\":\"msg\",\"chat\":\"{}\"}}\n\n",
+                    "id: 1\ndata: {{\"id\":1,\"kind\":\"{kind}\",\"chat\":\"{}\"}}\n\n",
                     chat.id
                 ),
                 ..Default::default()
@@ -3734,12 +4275,10 @@ mod tests {
             state.lock().unwrap().message_fetches.len(),
             MAX_PREFETCH_CHATS
         );
-        engine
-            .handle_command(SyncCommand::FetchChatMessages {
-                chat: open_chat.clone(),
-                limit: 80,
-            })
-            .await;
+        engine.handle_command(SyncCommand::FetchChatMessages {
+            chat: open_chat.clone(),
+            limit: 80,
+        });
         tokio::time::timeout(Duration::from_secs(3), request_rx.recv())
             .await
             .unwrap()
@@ -3841,12 +4380,15 @@ mod tests {
 
     #[tokio::test]
     async fn confirmed_delete_drops_the_row_at_once_and_a_failed_one_keeps_it() {
-        for (status, confirmed) in [(200, true), (403, false)] {
+        for (status, confirmed) in [(200, true), (403, false), (502, false)] {
             let chat = ChatKey::new(Provider::Slack, "T1", "slack:T1:C-delete");
             let state = Arc::new(Mutex::new(MockState {
                 chats_archived: "[]".into(),
                 chats_inbox: "[]".into(),
                 delete_status: Some(status),
+                delete_error_body: Some(
+                    r#"{"error":"Only your own messages can be deleted"}"#.into(),
+                ),
                 ..Default::default()
             }));
             let (endpoint, server) = start_mock_server(state.clone()).await;
@@ -3874,13 +4416,18 @@ mod tests {
             engine.store.upsert_message(&mine).unwrap();
             while bridge.event_rx.try_recv().is_ok() {}
 
-            engine
-                .handle_command(SyncCommand::DeleteMessage {
-                    chat: chat.clone(),
-                    msg_id: "1700.9".into(),
-                    client_id: "cid-delete".into(),
-                })
-                .await;
+            engine.handle_command(SyncCommand::DeleteMessage {
+                chat: chat.clone(),
+                msg_id: "1700.9".into(),
+                client_id: "cid-delete".into(),
+            });
+
+            let result = tokio::time::timeout(Duration::from_secs(3), engine.bg_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(result, BackgroundTaskResult::MessageDeleted { .. }));
+            engine.handle_bg_result(result);
 
             // The row is gone the moment the Hub confirms, before any refresh lands.
             let stored = engine.store.get_message(&chat, "1700.9").unwrap();
@@ -3913,8 +4460,9 @@ mod tests {
                 assert_eq!(g.message_fetches, vec![chat.id.clone()]);
                 assert!(!g.chat_fetches.is_empty());
             } else {
-                assert!(
-                    notice.is_some_and(|n| n.starts_with("Delete failed")),
+                assert_eq!(
+                    notice.as_deref(),
+                    Some("Delete failed: Only your own messages can be deleted"),
                     "events: {events:?}"
                 );
                 assert!(updated.is_none(), "events: {events:?}");
@@ -3943,12 +4491,12 @@ mod tests {
             chat: chat.clone(),
             limit: 80,
         };
-        engine.handle_command(command.clone()).await;
+        engine.handle_command(command.clone());
         finish_message_and_chat_fetches(&mut engine).await;
         let event = next_non_mic_event(&bridge.event_rx);
         assert_eq!(event, SyncEvent::MessagesFetchFailed { chat: chat.clone() });
         state.lock().unwrap().message_statuses.clear();
-        engine.handle_command(command).await;
+        engine.handle_command(command);
         finish_message_and_chat_fetches(&mut engine).await;
         let event = next_non_mic_event(&bridge.event_rx);
         assert_eq!(
@@ -3960,6 +4508,48 @@ mod tests {
             }
         );
         assert_eq!(state.lock().unwrap().message_fetches.len(), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn selecting_chat_during_prefetch_fetches_a_fresh_snapshot_afterward() {
+        let chat = ChatKey::new(Provider::Telegram, "telegram", "telegram:clicked");
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let (request_tx, mut request_rx) = mpsc::unbounded_channel();
+        let state = Arc::new(Mutex::new(MockState {
+            messages_by_chat: HashMap::from([(chat.id.clone(), "[]".into())]),
+            response_gates: HashMap::from([(chat.id.clone(), Arc::clone(&gate))]),
+            request_tx: Some(request_tx),
+            ..Default::default()
+        }));
+        let (endpoint, server) = start_mock_server(state.clone()).await;
+        let client = HubClient::new(endpoint, "test-token").unwrap();
+        let (_bridge, worker) = create_sync_bridge();
+        let mut engine = SyncEngine::new(client, Store::open_in_memory().unwrap(), worker);
+        engine.prefetch_chat_messages(&chat);
+        tokio::time::timeout(Duration::from_secs(3), request_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        state.lock().unwrap().messages_by_chat.insert(
+            chat.id.clone(),
+            serde_json::json!([{
+                "MsgID": "new",
+                "ChatJID": chat.id,
+                "Text": "arrived after prefetch began",
+            }])
+            .to_string(),
+        );
+        engine.handle_command(SyncCommand::FetchChatMessages {
+            chat: chat.clone(),
+            limit: 80,
+        });
+        gate.add_permits(2);
+        finish_message_and_chat_fetches(&mut engine).await;
+        assert_eq!(state.lock().unwrap().message_fetches.len(), 2);
+        let messages = engine.store.list_messages(&chat, 10, None).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].body, "arrived after prefetch began");
         server.abort();
     }
 
@@ -3982,12 +4572,10 @@ mod tests {
         let client = HubClient::new(endpoint, "test-token").unwrap();
         let (bridge, worker) = create_sync_bridge();
         let mut engine = SyncEngine::new(client, Store::open_in_memory().unwrap(), worker);
-        engine
-            .handle_command(SyncCommand::FetchChatMessages {
-                chat: chat.clone(),
-                limit: 80,
-            })
-            .await;
+        engine.handle_command(SyncCommand::FetchChatMessages {
+            chat: chat.clone(),
+            limit: 80,
+        });
         tokio::time::timeout(Duration::from_secs(3), request_rx.recv())
             .await
             .unwrap()
@@ -3999,12 +4587,10 @@ mod tests {
         let events = [sse_event("msg", &chat.id, "")];
         engine.prefetch_sse_messages(&events);
         engine.prefetch_sse_messages(&events);
-        engine
-            .handle_command(SyncCommand::FetchChatMessages {
-                chat: chat.clone(),
-                limit: 80,
-            })
-            .await;
+        engine.handle_command(SyncCommand::FetchChatMessages {
+            chat: chat.clone(),
+            limit: 80,
+        });
         gate.add_permits(2);
         finish_message_and_chat_fetches(&mut engine).await;
         assert_eq!(state.lock().unwrap().message_fetches.len(), 2);
@@ -4036,24 +4622,20 @@ mod tests {
         let client = HubClient::new(endpoint, "test-token").unwrap();
         let (bridge, worker) = create_sync_bridge();
         let mut engine = SyncEngine::new(client, Store::open_in_memory().unwrap(), worker);
-        engine
-            .handle_command(SyncCommand::FetchChatMessages {
-                chat: chat.clone(),
-                limit: 80,
-            })
-            .await;
+        engine.handle_command(SyncCommand::FetchChatMessages {
+            chat: chat.clone(),
+            limit: 80,
+        });
         tokio::time::timeout(Duration::from_secs(3), request_rx.recv())
             .await
             .unwrap()
             .unwrap();
         state.lock().unwrap().response_gates.clear();
-        engine
-            .handle_command(SyncCommand::FetchOlderMessages {
-                chat: chat.clone(),
-                before_cursor: "oldest:2026-11-28T12:00:00Z".into(),
-                limit: 80,
-            })
-            .await;
+        engine.handle_command(SyncCommand::FetchOlderMessages {
+            chat: chat.clone(),
+            before_cursor: "oldest:2026-11-28T12:00:00Z".into(),
+            limit: 80,
+        });
         let result = tokio::time::timeout(Duration::from_secs(3), engine.bg_rx.recv())
             .await
             .unwrap()
@@ -4174,7 +4756,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chat_sync_refetches_open_chat_only_when_timestamp_advances_without_sse_fetch() {
+    async fn chat_sync_refetches_open_chat_when_timestamp_advances_or_cache_is_missing() {
         let key = ChatKey::new(Provider::Whatsapp, "p", "p:123@s.whatsapp.net");
         for (previous_ts, new_ts, skip_refetch, expect_refetch) in [
             (
@@ -4193,13 +4775,13 @@ mod tests {
                 Some("2026-11-28T11:33:32Z"),
                 "2026-11-28T11:33:32Z",
                 false,
-                false,
+                true,
             ),
             (
                 Some("2026-11-28T11:36:07Z"),
                 "2026-11-28T11:33:32Z",
                 false,
-                false,
+                true,
             ),
             (
                 Some("2026-11-28T11:33:32Z"),
@@ -4543,6 +5125,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workspace_and_emoji_requests_deduplicate_and_cached_results_are_immediate() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let (request_tx, mut request_rx) = mpsc::unbounded_channel();
+        let paths = [
+            "/v1/wazig/workspace-icon/T1",
+            "/v1/wazig/slack/emoji?account=T1",
+            "/v1/wazig/slack/emoji/media?account=T1&name=shipit",
+        ];
+        let state = Arc::new(Mutex::new(MockState {
+            response_gates: paths
+                .iter()
+                .map(|path| ((*path).to_owned(), Arc::clone(&gate)))
+                .collect(),
+            request_tx: Some(request_tx),
+            ..Default::default()
+        }));
+        let (endpoint, server) = start_mock_server(state).await;
+        let client = HubClient::new(endpoint, "test-token").unwrap();
+        let dir = TestDir::new("sync-slack-cache");
+        let (bridge, worker) = create_sync_bridge();
+        let mut engine = SyncEngine::with_m3(
+            client,
+            Store::open_in_memory().unwrap(),
+            worker,
+            dir.path().to_owned(),
+            None,
+        );
+        let commands = [
+            SyncCommand::FetchWorkspaceIcon { team: "T1".into() },
+            SyncCommand::EnsureSlackEmojiIndex { team: "T1".into() },
+            SyncCommand::FetchSlackEmojiMedia {
+                team: "T1".into(),
+                name: "shipit".into(),
+                url: "https://example.invalid/shipit.png".into(),
+            },
+        ];
+        for command in commands.iter().chain(commands.iter()) {
+            engine.handle_command(command.clone());
+        }
+        let mut requests = HashSet::new();
+        for _ in 0..3 {
+            requests.insert(
+                tokio::time::timeout(Duration::from_secs(3), request_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        assert_eq!(
+            requests,
+            paths.into_iter().map(str::to_owned).collect::<HashSet<_>>()
+        );
+        assert_eq!(engine.workspace_icon_in_flight.len(), 1);
+        assert_eq!(engine.slack_emoji_index_in_flight.len(), 1);
+        assert_eq!(engine.slack_emoji_media_in_flight.len(), 1);
+        assert!(engine.store.get_fetch_marker("wsicon:slack:T1:").unwrap().is_none());
+        gate.add_permits(3);
+        for _ in 0..3 {
+            let result = tokio::time::timeout(Duration::from_secs(3), engine.bg_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            engine.handle_bg_result(result);
+        }
+        assert!(engine.workspace_icon_in_flight.is_empty());
+        assert!(engine.slack_emoji_index_in_flight.is_empty());
+        assert!(engine.slack_emoji_media_in_flight.is_empty());
+        let icon = commit_workspace_icon_fetch_result(
+            &engine.store,
+            &dir.path().join("avatars"),
+            "T1",
+            now_epoch_secs(),
+            Ok(Some(b"icon".to_vec())),
+        )
+        .unwrap()
+        .unwrap();
+        engine.slack_emoji_cache.insert(
+            "T1".into(),
+            SlackEmojiIndex::from_hub_json("T1", &serde_json::json!({}), now_epoch_secs()),
+        );
+        let emoji = slack_emoji_media_path(
+            &dir.path().join("slack-emoji"),
+            "T1",
+            "shipit",
+            "https://example.invalid/shipit.png",
+        );
+        atomic_write_file(&emoji, b"emoji").unwrap();
+        while bridge.event_rx.try_recv().is_ok() {}
+        for command in commands {
+            engine.handle_command(command);
+        }
+        assert!(matches!(
+            next_non_mic_event(&bridge.event_rx),
+            SyncEvent::WorkspaceIconReady { path: Some(path), .. } if path == icon
+        ));
+        assert!(matches!(
+            next_non_mic_event(&bridge.event_rx),
+            SyncEvent::SlackEmojiIndexReady { .. }
+        ));
+        assert!(matches!(
+            next_non_mic_event(&bridge.event_rx),
+            SyncEvent::SlackEmojiMediaReady { path, .. } if path == emoji
+        ));
+        assert!(request_rx.try_recv().is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn avatar_fetches_do_not_block_commands_and_deduplicate_in_flight() {
         let state = Arc::new(Mutex::new(MockState::default()));
         let (endpoint, server) = start_mock_server(state.clone()).await;
@@ -4568,26 +5258,16 @@ mod tests {
             })
             .collect();
         for chat in chats.iter().chain(chats.iter()) {
-            tokio::time::timeout(
-                Duration::from_secs(1),
-                engine.handle_command(SyncCommand::FetchAvatar { chat: chat.clone() }),
-            )
-            .await
-            .expect("avatar command must not wait for a download permit");
+            engine.handle_command(SyncCommand::FetchAvatar { chat: chat.clone() });
         }
         assert_eq!(engine.avatar_in_flight.len(), 5);
         while let Ok(event) = bridge.event_rx.try_recv() {
             assert!(!matches!(event, SyncEvent::AvatarReady { .. }));
         }
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            engine.handle_command(SyncCommand::FetchChatMessages {
-                chat: chats[0].clone(),
-                limit: 10,
-            }),
-        )
-        .await
-        .expect("message sync must run while avatars wait");
+        engine.handle_command(SyncCommand::FetchChatMessages {
+            chat: chats[0].clone(),
+            limit: 10,
+        });
         finish_message_and_chat_fetches(&mut engine).await;
         assert_eq!(state.lock().unwrap().message_fetches.len(), 1);
 

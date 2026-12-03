@@ -295,7 +295,7 @@ fn parse_reaction_emoji_string(raw: &str) -> Vec<Reaction> {
 
 /// Normalizes a Hub `/v1/wazig/messages` JSON array (`hub.zig:173-198, 254-264`):
 /// - Enforces `<= 500` rows, `valid_id`, and unique `MsgID`s.
-/// - Same-account `@lid -> @s.whatsapp.net` aliasing (rejects cross-account or `@g.us` with `WrongChat`).
+/// - Same-account `@lid <-> @s.whatsapp.net` aliasing (rejects cross-account or `@g.us`).
 /// - Slack `reactions` & `attachments` synthesis when `expected_chat.starts_with("slack:")`.
 /// - Always strips untrusted `SlackEmojiPaths`, `LocalPath`, `local_path`.
 pub fn normalize_messages(raw: &str, expected_chat: &str) -> Result<Vec<HubMessage>, HubError> {
@@ -327,7 +327,7 @@ pub fn normalize_messages(raw: &str, expected_chat: &str) -> Result<Vec<HubMessa
             .and_then(Value::as_str)
             .ok_or(HubError::WrongChat)?;
         if row_chat != expected_chat {
-            if lid_alias(row_chat, expected_chat) {
+            if lid_alias(row_chat, expected_chat) || lid_alias(expected_chat, row_chat) {
                 obj.insert(
                     "ChatJID".to_owned(),
                     Value::String(expected_chat.to_owned()),
@@ -572,6 +572,32 @@ pub fn read_message_id(messages: &[HubMessage]) -> Result<String, HubError> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn whatsapp_lid_aliases_normalize_both_directions_only_within_the_same_account() {
+        for (row_chat, expected_chat, allowed) in [
+            ("business:1@lid", "business:2@s.whatsapp.net", true),
+            ("business:2@s.whatsapp.net", "business:1@lid", true),
+            ("business:1@lid", "personal:2@s.whatsapp.net", false),
+            ("personal:2@s.whatsapp.net", "business:1@lid", false),
+            ("business:1@lid", "business:2@g.us", false),
+            ("business:2@g.us", "business:1@lid", false),
+            ("business:1@s.whatsapp.net", "business:2@s.whatsapp.net", false),
+        ] {
+            let raw = json!([{
+                "MsgID": "business:m1",
+                "ChatJID": row_chat,
+                "Text": "live message",
+            }]);
+            let result = normalize_messages(&raw.to_string(), expected_chat);
+            if allowed {
+                let messages = result.unwrap();
+                assert_eq!(messages[0].chat_jid, expected_chat);
+            } else {
+                assert_eq!(result, Err(HubError::WrongChat));
+            }
+        }
+    }
 
     #[test]
     fn slack_quoted_reply_normalizes_parent_thread_and_body() {

@@ -675,8 +675,24 @@ pub async fn fetch_or_load_workspace_icon(
     team: &str,
     now_unix: i64,
 ) -> Result<Option<PathBuf>, MediaError> {
+    match resolve_workspace_icon_cache(store, avatar_dir, team, now_unix)? {
+        AvatarCacheLookup::Ready(path) => Ok(Some(path)),
+        AvatarCacheLookup::Missing => Ok(None),
+        AvatarCacheLookup::NeedsFetch { .. } => {
+            let outcome = client.fetch_workspace_icon(team).await;
+            commit_workspace_icon_fetch_result(store, avatar_dir, team, now_unix, outcome)
+        }
+    }
+}
+
+pub fn resolve_workspace_icon_cache(
+    store: &Store,
+    avatar_dir: &Path,
+    team: &str,
+    now_unix: i64,
+) -> Result<AvatarCacheLookup, MediaError> {
     if valid_team(team).is_err() {
-        return Ok(None);
+        return Ok(AvatarCacheLookup::Missing);
     }
     let marker_key = format!("wsicon:slack:{team}:");
     let file_hash = short_sha256_hex(marker_key.as_bytes());
@@ -694,10 +710,30 @@ pub async fn fetch_or_load_workspace_icon(
     let has_disk_file = file_path.is_file();
     let decision = classify_avatar_cache(img_secs, has_disk_file, none_secs, fail_secs, now_unix);
     if !decision.needs_fetch {
-        return Ok(decision.has_image.then_some(file_path));
+        return Ok(if decision.has_image {
+            AvatarCacheLookup::Ready(file_path)
+        } else {
+            AvatarCacheLookup::Missing
+        });
     }
 
-    match client.fetch_workspace_icon(team).await {
+    Ok(AvatarCacheLookup::NeedsFetch {
+        fallback_path: has_disk_file.then_some(file_path),
+    })
+}
+
+pub fn commit_workspace_icon_fetch_result(
+    store: &Store,
+    avatar_dir: &Path,
+    team: &str,
+    now_unix: i64,
+    outcome: Result<Option<Vec<u8>>, HubError>,
+) -> Result<Option<PathBuf>, MediaError> {
+    let marker_key = format!("wsicon:slack:{team}:");
+    let file_hash = short_sha256_hex(marker_key.as_bytes());
+    let file_path = avatar_dir.join(format!("{file_hash}.img"));
+    let has_disk_file = file_path.is_file();
+    match outcome {
         Ok(Some(bytes)) => {
             atomic_write_file(&file_path, &bytes)?;
             let rel = format!("{file_hash}.img");
@@ -724,11 +760,7 @@ pub async fn fetch_or_load_slack_emoji_media(
     name: &str,
     url: &str,
 ) -> Result<Option<PathBuf>, MediaError> {
-    let key = format!(
-        "slack-emoji:{team}:{name}:{}",
-        short_sha256_hex(url.as_bytes())
-    );
-    let path = cache_dir.join(format!("{}.img", short_sha256_hex(key.as_bytes())));
+    let path = slack_emoji_media_path(cache_dir, team, name, url);
     if path.is_file() {
         return Ok(Some(path));
     }
@@ -740,6 +772,14 @@ pub async fn fetch_or_load_slack_emoji_media(
         Some(_) => Err(MediaError::FileTooLarge),
         None => Ok(None),
     }
+}
+
+pub fn slack_emoji_media_path(cache_dir: &Path, team: &str, name: &str, url: &str) -> PathBuf {
+    let key = format!(
+        "slack-emoji:{team}:{name}:{}",
+        short_sha256_hex(url.as_bytes())
+    );
+    cache_dir.join(format!("{}.img", short_sha256_hex(key.as_bytes())))
 }
 
 fn short_sha256_hex(input: &[u8]) -> String {

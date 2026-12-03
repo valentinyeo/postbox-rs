@@ -1098,13 +1098,18 @@ impl SyncEngine {
                     let client = Arc::clone(&self.client);
                     let bg_tx = self.bg_tx.clone();
                     tokio::spawn(async move {
-                        let index = client
-                            .fetch_slack_emoji_index(&team)
-                            .await
-                            .ok()
-                            .map(|json_val| {
-                                SlackEmojiIndex::from_hub_json(&team, &json_val, now_epoch_secs())
-                            });
+                        let index =
+                            client
+                                .fetch_slack_emoji_index(&team)
+                                .await
+                                .ok()
+                                .map(|json_val| {
+                                    SlackEmojiIndex::from_hub_json(
+                                        &team,
+                                        &json_val,
+                                        now_epoch_secs(),
+                                    )
+                                });
                         let _ = bg_tx
                             .send(BackgroundTaskResult::SlackEmojiIndexFetched { team, index });
                     });

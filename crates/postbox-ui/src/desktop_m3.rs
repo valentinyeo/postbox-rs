@@ -2241,6 +2241,42 @@ impl PostboxShell {
             EmojiPickerMode::React { .. } => "React to message",
             EmojiPickerMode::InsertIntoComposer { .. } => "Insert emoji",
         };
+        let quick_reactions = if let EmojiPickerMode::React { chat, msg_id } = &picker.mode {
+            let mut strip = div().flex().items_center().gap_1();
+            for (qix, emoji) in postbox_media::emoji::QUICK_REACTIONS
+                .into_iter()
+                .enumerate()
+            {
+                let chat = chat.clone();
+                let msg_id = msg_id.clone();
+                strip = strip.child(
+                    div()
+                        .id(SharedString::from(format!("emoji-picker-quick-{qix}")))
+                        .test_support()
+                        .aria_label(emoji)
+                        .w(px(40.0))
+                        .h(px(40.0))
+                        .rounded(px(RADIUS_ROW_PX))
+                        .hover(|s| s.bg(rgb(p.accent)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(22.0))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.vm.close_emoji_picker();
+                            this.vm.set_focus(crate::viewmodel::FocusTarget::MessageList);
+                            this.vm.react_to_message_with_chip(&chat, &msg_id, emoji, false);
+                            this.sync_after_vm_change(window, cx);
+                        }))
+                        .child(emoji),
+                );
+            }
+            Some(strip)
+        } else {
+            None
+        };
         let mut categories = div().flex().flex_wrap().gap_1();
         for (label, query) in [
             ("Recents", ""),
@@ -2378,6 +2414,7 @@ impl PostboxShell {
                                         .child("×"),
                                 ),
                         )
+                        .when_some(quick_reactions, |el, strip| el.child(strip))
                         .child(categories)
                         .child(Input::new(input))
                         .child(grid)

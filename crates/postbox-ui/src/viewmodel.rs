@@ -1354,6 +1354,7 @@ impl PostboxViewModel {
             self.scroll_to_latest_pending = true;
         }
         if chat_changed {
+            self.selected_message_idx = None;
             self.cancel_voice_recording_on_chat_switch();
             self.m4.pending_auto_advance = None;
             self.begin_transcription_open();
@@ -1499,8 +1500,7 @@ impl PostboxViewModel {
 
         self.selected_message_idx = prev_msg_id
             .as_deref()
-            .and_then(|id| self.messages.iter().position(|m| m.msg_id == id))
-            .or_else(|| self.messages.len().checked_sub(1));
+            .and_then(|id| self.messages.iter().position(|m| m.msg_id == id));
 
         self.reapply_pending_reactions(&chat.key);
         self.apply_voice_sent_echoes();
@@ -1633,6 +1633,7 @@ impl PostboxViewModel {
         self.cancel_voice_recording_on_chat_switch();
         self.m4.pending_auto_advance = None;
         self.selected_chat_idx = Some(idx);
+        self.selected_message_idx = None;
         let key = self.chats[idx].key.clone();
         let view_key = self.active_view_key();
         self.view_selected_chat
@@ -2115,7 +2116,7 @@ impl PostboxViewModel {
         let next = self
             .selected_message_idx
             .map(|i| (i + 1).min(self.messages.len() - 1))
-            .unwrap_or(0);
+            .unwrap_or(self.messages.len() - 1);
         self.select_message_index(next);
     }
 
@@ -3814,6 +3815,9 @@ impl PostboxViewModel {
             self.refresh_chats();
             return;
         }
+        if self.selected_message_idx.take().is_some() {
+            self.rebuild_timeline();
+        }
         if self.focus == FocusTarget::Composer {
             self.focus = FocusTarget::ChatList;
         }
@@ -4121,6 +4125,77 @@ mod tests {
             .unwrap();
 
         store
+    }
+
+    #[test]
+    fn launch_refresh_and_chat_switch_leave_messages_unselected() {
+        let mut vm = PostboxViewModel::new(seeded_store(), Keymap::postbox_defaults(), "0.1.0");
+        assert_eq!(vm.messages().len(), 2);
+        assert!(vm.selected_message_idx().is_none());
+        assert!(vm.selected_message().is_none());
+
+        vm.refresh_messages();
+        vm.refresh_chats();
+        vm.apply_sync_event(SyncEvent::MessagesUpdated {
+            chat: vm.selected_chat().unwrap().key.clone(),
+        });
+        assert!(vm.selected_message_idx().is_none());
+
+        let mut shared_id_message = vm.messages()[0].clone();
+        let slack = ChatKey::new(Provider::Slack, "T1", "C-eng");
+        shared_id_message.chat = slack.clone();
+        vm.store.upsert_message(&shared_id_message).unwrap();
+        let whatsapp = vm.selected_chat().unwrap().key.clone();
+        assert!(vm.select_message_index(0));
+        vm.refresh_messages();
+        vm.refresh_chats();
+        assert_eq!(vm.selected_message_idx(), Some(0));
+
+        assert!(vm.select_chat_key(&slack));
+        assert_eq!(vm.messages()[0].msg_id, shared_id_message.msg_id);
+        assert!(vm.selected_message_idx().is_none());
+        assert!(vm.select_message_index(0));
+        assert!(vm.select_chat_key(&whatsapp));
+        assert!(vm.selected_message_idx().is_none());
+
+        assert!(vm.select_message_index(0));
+        assert!(vm.switch_to_account_slot(3));
+        assert_eq!(vm.selected_chat().unwrap().key, slack);
+        assert!(vm.selected_message_idx().is_none());
+        assert!(vm.select_message_index(0));
+        assert!(vm.switch_to_account_slot(2));
+        assert_eq!(vm.selected_chat().unwrap().key, whatsapp);
+        assert!(vm.selected_message_idx().is_none());
+    }
+
+    #[test]
+    fn message_navigation_enters_at_latest_and_escape_clears_selection() {
+        let mut vm = PostboxViewModel::new(seeded_store(), Keymap::postbox_defaults(), "0.1.0");
+        for action in [Action::NextMessage, Action::PrevMessage] {
+            assert!(vm.selected_message_idx().is_none());
+            vm.handle_action(action, 0);
+            assert_eq!(vm.selected_message_idx(), Some(1));
+            vm.handle_action(Action::NextMessage, 0);
+            assert_eq!(vm.selected_message_idx(), Some(1));
+            vm.handle_action(Action::PrevMessage, 0);
+            assert_eq!(vm.selected_message_idx(), Some(0));
+            vm.handle_action(Action::PrevMessage, 0);
+            assert_eq!(vm.selected_message_idx(), Some(0));
+            vm.handle_action(Action::ClearSearchOrBack, 0);
+            assert!(vm.selected_message_idx().is_none());
+            assert!(!vm.timeline_items().iter().any(|item| {
+                matches!(item, TimelineItem::MessageRow { selected: true, .. })
+            }));
+            vm.refresh_messages();
+            assert!(vm.selected_message_idx().is_none());
+        }
+
+        assert!(vm.select_chat_key(&ChatKey::new(Provider::Slack, "T1", "C-eng")));
+        assert!(vm.messages().is_empty());
+        vm.next_message();
+        vm.prev_message();
+        vm.handle_escape();
+        assert!(vm.selected_message_idx().is_none());
     }
 
     #[test]

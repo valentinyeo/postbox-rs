@@ -386,6 +386,7 @@ fn reaction_picker_chips_wa_double_click_shortcodes_mentions_lightbox_unfurl_and
         .with_giphy_key_available(true);
 
     // 1. Lightbox gallery opens, navigates without wrap, closes on Esc
+    assert!(vm.select_message_index(1));
     assert!(vm.open_selected_image_lightbox(1000));
     assert_eq!(vm.lightbox().unwrap().position_label(), "2 / 2");
     assert!(vm.lightbox_prev());

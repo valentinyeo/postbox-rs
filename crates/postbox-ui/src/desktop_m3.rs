@@ -2266,8 +2266,10 @@ impl PostboxShell {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             this.vm.close_emoji_picker();
-                            this.vm.set_focus(crate::viewmodel::FocusTarget::MessageList);
-                            this.vm.react_to_message_with_chip(&chat, &msg_id, emoji, false);
+                            this.vm
+                                .set_focus(crate::viewmodel::FocusTarget::MessageList);
+                            this.vm
+                                .react_to_message_with_chip(&chat, &msg_id, emoji, false);
                             this.sync_after_vm_change(window, cx);
                         }))
                         .child(emoji),

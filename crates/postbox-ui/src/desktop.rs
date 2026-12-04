@@ -6922,7 +6922,10 @@ mod desktop_tests {
             press_and_settle(cx, handle, key);
             cx.update(|cx| {
                 let vm = &shell.read(cx).vm;
-                assert_eq!(vm.selected_message_idx(), vm.messages().len().checked_sub(1));
+                assert_eq!(
+                    vm.selected_message_idx(),
+                    vm.messages().len().checked_sub(1)
+                );
                 assert!(vm.selected_message().is_some());
             });
             press_and_settle(cx, handle, "escape");

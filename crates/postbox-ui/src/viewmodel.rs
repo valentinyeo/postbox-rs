@@ -4138,6 +4138,8 @@ mod tests {
         vm.refresh_chats();
         vm.apply_sync_event(SyncEvent::MessagesUpdated {
             chat: vm.selected_chat().unwrap().key.clone(),
+            exhausted: false,
+            prepended: 0,
         });
         assert!(vm.selected_message_idx().is_none());
 
@@ -4183,9 +4185,11 @@ mod tests {
             assert_eq!(vm.selected_message_idx(), Some(0));
             vm.handle_action(Action::ClearSearchOrBack, 0);
             assert!(vm.selected_message_idx().is_none());
-            assert!(!vm.timeline_items().iter().any(|item| {
-                matches!(item, TimelineItem::MessageRow { selected: true, .. })
-            }));
+            assert!(
+                !vm.timeline_items().iter().any(|item| {
+                    matches!(item, TimelineItem::MessageRow { selected: true, .. })
+                })
+            );
             vm.refresh_messages();
             assert!(vm.selected_message_idx().is_none());
         }

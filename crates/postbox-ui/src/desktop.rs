@@ -2971,47 +2971,10 @@ impl PostboxShell {
                     .flex_shrink_0()
                     .when(!beside_bubble, |el| el.flex_wrap().max_w_full())
                     .items_center()
-                    .p_0p5()
-                    .rounded(px(RADIUS_CHIP_PX))
-                    .bg(rgb(p.popover))
-                    .border_1()
-                    .border_color(rgb(p.border))
+                    .gap_0p5()
                     .opacity(if *selected { 1.0 } else { 0.0 })
                     .group_hover(group_name.clone(), |s| s.opacity(1.0));
                 if !message.deleted {
-                    for (qix, emoji) in postbox_media::emoji::QUICK_REACTIONS
-                        .into_iter()
-                        .enumerate()
-                    {
-                        let react_chat = message.chat.clone();
-                        let react_msg_id = message.msg_id.clone();
-                        let shell_react = shell.clone();
-                        reaction_bar = reaction_bar.child(
-                            div()
-                                .id(SharedString::from(format!("{id_prefix}-qreact-{ix}-{qix}")))
-                                .test_support()
-                                .px_1()
-                                .py_0p5()
-                                .rounded(px(RADIUS_CHIP_PX))
-                                .text_size(px(16.0))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(rgb(p.accent)))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    shell_react.update(cx, |this, cx| {
-                                        this.vm.react_to_message_with_chip(
-                                            &react_chat,
-                                            &react_msg_id,
-                                            emoji,
-                                            false,
-                                        );
-                                        this.sync_after_vm_change(window, cx);
-                                    });
-                                })
-                                .child(emoji),
-                        );
-                    }
                     let react_chat = message.chat.clone();
                     let react_msg_id = message.msg_id.clone();
                     let shell_more = shell.clone();
@@ -3019,12 +2982,16 @@ impl PostboxShell {
                         div()
                             .id(SharedString::from(format!("{id_prefix}-react-more-{ix}")))
                             .test_support()
-                            .px_1p5()
-                            .py_0p5()
+                            .aria_label("Add reaction")
+                            .w(px(26.0))
+                            .h(px(26.0))
                             .rounded(px(RADIUS_CHIP_PX))
-                            .text_color(rgb(p.foreground))
+                            .text_color(rgb(p.muted_foreground))
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(p.accent)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(move |_, window, cx| {
                                 cx.stop_propagation();
@@ -3036,38 +3003,35 @@ impl PostboxShell {
                                     this.sync_after_vm_change(window, cx);
                                 });
                             })
-                            .child(small_icon(gpui_kit::assets::IconName::Plus)),
+                            .child(small_icon(gpui_kit::assets::IconName::FaceSlightlySmiling)),
                     );
                     if id_prefix == "msg" {
                         let reply_msg_id = message.msg_id.clone();
                         let shell_reply = shell.clone();
-                        reaction_bar = reaction_bar
-                            .child(div().w(px(1.0)).h(px(16.0)).mx_0p5().bg(rgb(p.border)))
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("{id_prefix}-reply-btn-{ix}")))
-                                    .test_support()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded(px(RADIUS_CHIP_PX))
-                                    .text_color(rgb(p.foreground))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(p.accent)))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .on_click(move |_, window, cx| {
-                                        cx.stop_propagation();
-                                        shell_reply.update(cx, |this, cx| {
-                                            this.vm.start_reply_to_message(&reply_msg_id);
-                                            this.sync_after_vm_change(window, cx);
-                                        });
-                                    })
-                                    .child(small_icon(gpui_kit::assets::IconName::Reply)),
-                            );
+                        reaction_bar = reaction_bar.child(
+                            div()
+                                .id(SharedString::from(format!("{id_prefix}-reply-btn-{ix}")))
+                                .test_support()
+                                .aria_label("Reply")
+                                .w(px(26.0))
+                                .h(px(26.0))
+                                .rounded(px(RADIUS_CHIP_PX))
+                                .text_color(rgb(p.muted_foreground))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(p.accent)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    shell_reply.update(cx, |this, cx| {
+                                        this.vm.start_reply_to_message(&reply_msg_id);
+                                        this.sync_after_vm_change(window, cx);
+                                    });
+                                })
+                                .child(small_icon(gpui_kit::assets::IconName::Reply)),
+                        );
                     }
                     // Only your own confirmed message offers Delete; an unsent row has no Hub id.
                     if message.from_me
@@ -3077,37 +3041,33 @@ impl PostboxShell {
                         let delete_chat = message.chat.clone();
                         let delete_msg_id = message.msg_id.clone();
                         let shell_delete = shell.clone();
-                        reaction_bar = reaction_bar
-                            .child(div().w(px(1.0)).h(px(16.0)).mx_0p5().bg(rgb(p.border)))
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("{id_prefix}-delete-{ix}")))
-                                    .test_support()
-                                    .aria_label("Delete message")
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded(px(RADIUS_CHIP_PX))
-                                    .text_color(rgb(p.muted_foreground))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(p.accent)).text_color(rgb(p.destructive)))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .on_click(move |_, window, cx| {
-                                        cx.stop_propagation();
-                                        shell_delete.update(cx, |this, cx| {
-                                            this.vm.delete_message_for_everyone(
-                                                &delete_chat,
-                                                &delete_msg_id,
-                                            );
-                                            this.sync_after_vm_change(window, cx);
-                                        });
-                                    })
-                                    .child(small_icon(gpui_kit::assets::IconName::Trash)),
-                            );
+                        reaction_bar = reaction_bar.child(
+                            div()
+                                .id(SharedString::from(format!("{id_prefix}-delete-{ix}")))
+                                .test_support()
+                                .aria_label("Delete message")
+                                .w(px(26.0))
+                                .h(px(26.0))
+                                .rounded(px(RADIUS_CHIP_PX))
+                                .text_color(rgb(p.muted_foreground))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(p.accent)).text_color(rgb(p.destructive)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    shell_delete.update(cx, |this, cx| {
+                                        this.vm.delete_message_for_everyone(
+                                            &delete_chat,
+                                            &delete_msg_id,
+                                        );
+                                        this.sync_after_vm_change(window, cx);
+                                    });
+                                })
+                                .child(small_icon(gpui_kit::assets::IconName::Trash)),
+                        );
                     }
                 }
 
@@ -6369,6 +6329,7 @@ mod desktop_tests {
         cx.update_window(handle.into(), |_, window, cx| {
             shell.update(cx, |this, cx| {
                 this.vm.select_chat_index(1);
+                this.vm.select_message_index(0);
                 this.sync_after_vm_change(window, cx);
             });
             window.render_frame(cx);
@@ -7019,6 +6980,36 @@ mod desktop_tests {
     }
 
     #[gpui_kit::test]
+    fn alt_message_navigation_selects_latest_and_escape_clears_it(cx: &mut TestAppContext) {
+        let (handle, shell) = open_shell(cx);
+        cx.update(|cx| {
+            assert!(shell.read(cx).vm.selected_message_idx().is_none());
+        });
+        for key in ["alt-j", "alt-k"] {
+            press_and_settle(cx, handle, key);
+            cx.update(|cx| {
+                let vm = &shell.read(cx).vm;
+                assert_eq!(
+                    vm.selected_message_idx(),
+                    vm.messages().len().checked_sub(1)
+                );
+                assert!(vm.selected_message().is_some());
+            });
+            press_and_settle(cx, handle, "escape");
+            cx.update(|cx| {
+                assert!(shell.read(cx).vm.selected_message_idx().is_none());
+            });
+        }
+        press_and_settle(cx, handle, "alt-k");
+        press_and_settle(cx, handle, "j");
+        cx.update(|cx| {
+            let vm = &shell.read(cx).vm;
+            assert_eq!(vm.selected_chat().unwrap().key.provider, Provider::Slack);
+            assert!(vm.selected_message_idx().is_none());
+        });
+    }
+
+    #[gpui_kit::test]
     fn composer_empty_ctrl_a_up_down_override_textarea_and_nonempty_restores_input(
         cx: &mut TestAppContext,
     ) {
@@ -7049,6 +7040,16 @@ mod desktop_tests {
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             window.press("c", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            assert!(shell.read(cx).vm.selected_message_idx().is_none());
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("up", cx);
         })
         .unwrap();
         cx.run_until_parked();
@@ -7990,6 +7991,17 @@ mod desktop_tests {
                         this.sync_after_vm_change(window, cx);
                     });
                     window.render_frame(cx);
+                    for (id, label) in [
+                        ("msg-react-more-1", "Add reaction"),
+                        ("msg-reply-btn-1", "Reply"),
+                        ("msg-delete-2", "Delete message"),
+                    ] {
+                        let button = window.find(id);
+                        assert_eq!(button.label(), Some(label));
+                        assert_eq!(button.bounds().size.width, px(26.0));
+                        assert_eq!(button.bounds().size.height, px(26.0));
+                    }
+                    assert!(window.try_find("msg-delete-1").is_none());
                     let (left, right, _) = edges(window, "msg-react-bar-1");
                     let (_, bubble_right, _) = edges(window, "msg-bubble-1");
                     let (pane_left, pane_right, _) = edges(window, "chat-main-column");
@@ -8015,10 +8027,28 @@ mod desktop_tests {
                     window.render_frame(cx);
                     assert_eq!(window.find("msg-bubble-1").bounds(), before);
                     while worker.cmd_rx.try_recv().is_ok() {}
-                    window.click("msg-qreact-1-0", cx);
+                    window.click("msg-react-more-1", cx);
                 })
                 .unwrap();
                 cx.run_until_parked();
+                cx.update_window(handle.into(), |_, window, cx| {
+                    window.render_frame(cx);
+                    let card = window.find("emoji-picker-card").bounds();
+                    for qix in 0..postbox_media::emoji::QUICK_REACTIONS.len() {
+                        let quick = window
+                            .find(SharedString::from(format!("emoji-picker-quick-{qix}")))
+                            .bounds();
+                        assert!(quick.left() >= card.left() && quick.right() <= card.right());
+                        assert!(quick.top() >= card.top() && quick.bottom() <= card.bottom());
+                    }
+                    window.click("emoji-picker-quick-0", cx);
+                })
+                .unwrap();
+                cx.run_until_parked();
+                cx.update(|cx| {
+                    assert!(shell.read(cx).vm.emoji_picker().is_none());
+                    assert_eq!(shell.read(cx).vm.selected_message_idx(), Some(1));
+                });
                 let mut reactions = Vec::new();
                 while let Ok(cmd) = worker.cmd_rx.try_recv() {
                     if matches!(cmd, SyncCommand::ReactToMessage { .. }) {
@@ -8292,6 +8322,7 @@ mod desktop_tests {
                 shell.read(cx).vm.emoji_picker().unwrap().mode,
                 EmojiPickerMode::InsertIntoComposer { .. }
             ));
+            assert!(window.try_find("emoji-picker-quick-0").is_none());
             window.click("emoji-picker-close-btn", cx);
         })
         .unwrap();

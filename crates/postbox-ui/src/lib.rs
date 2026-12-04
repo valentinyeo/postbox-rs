@@ -25,6 +25,8 @@ mod desktop_m5;
 mod desktop_m6;
 #[cfg(feature = "desktop")]
 pub mod desktop_m7;
+#[cfg(feature = "desktop")]
+mod desktop_message_menu;
 
 pub use control::{LiveTelemetry, handle as handle_control, resolve_chat, status_report};
 pub use geometry::RowGeometry;

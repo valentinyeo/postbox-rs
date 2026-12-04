@@ -1,4 +1,5 @@
 use crate::desktop_m3::{GpuTextureLru, avatar_tex_key, workspace_icon_tex_key};
+use crate::desktop_message_menu::{MessageContextMenu, format_message_menu_timestamp};
 use crate::geometry::{
     CHAT_COLUMN_MAX_WIDTH_PX, SIDEBAR_WIDTH_PX, TYPE_CHAT_NAME_PX, TYPE_LABEL_PX, TYPE_PREVIEW_PX,
     TYPE_TIME_PX, VIEW_RAIL_WIDTH_PX,
@@ -10,6 +11,7 @@ use crate::sync_bridge::{HubConnectionStatus, SyncBridge, SyncCommand, SyncEvent
 use crate::theme::{ShadcnPalette, archived_row_color, archived_text_color};
 use crate::timeline::{
     OutboxBadge, ReadTickDisplay, TimelineItem, failed_send_label, format_time_hm,
+    should_hide_media_placeholder_body,
 };
 use crate::viewmodel::{FocusTarget, PostboxLaunchContext, PostboxViewModel, SidebarChatRow};
 use crate::{BASE_FONT_PX, FONT_MONO, FONT_SANS, scaled_px};
@@ -33,7 +35,7 @@ use gpui_kit::{
     hsla, img, px, rgb, size,
 };
 use postbox_core::threads::replies_line;
-use postbox_core::{ChatKey, FontScale, Message, Provider, ThemeChoice};
+use postbox_core::{ChatKey, FontScale, Provider, ThemeChoice};
 use postbox_keymap::{Action as PbAction, Keymap, f1_shortcut_groups};
 use postbox_media::paste::PasteStageResult;
 use postbox_media::unfurl::omit_unfurled_url_from_body;
@@ -278,30 +280,6 @@ pub(crate) fn media_width_cap(id_prefix: &str, natural_px: f32) -> f32 {
     } else {
         natural_px
     }
-}
-
-/// Generic captions bridges put on audio messages, which repeat what the voice pill already shows.
-const MEDIA_PLACEHOLDER_BODIES: &[&str] = &[
-    "audio",
-    "[audio]",
-    "sent audio",
-    "received audio",
-    "voice message",
-    "sent voice message",
-    "received voice message",
-    "voice note",
-    "sent voice note",
-    "received voice note",
-];
-
-/// True when `body_text` only repeats a generic placeholder such as `Sent audio` under a message
-/// that already renders as an inline voice note, so the bubble drops it. Real captions stay.
-pub(crate) fn should_hide_media_placeholder_body(msg: &Message, body_text: &str) -> bool {
-    let body = body_text.trim();
-    msg.media_kind.is_some_and(|kind| kind.is_voice_or_audio())
-        && MEDIA_PLACEHOLDER_BODIES
-            .iter()
-            .any(|placeholder| body.eq_ignore_ascii_case(placeholder))
 }
 
 /// A link label with a break opportunity after every `/`, `?`, `&` and `-`.
@@ -784,6 +762,8 @@ pub struct PostboxShell {
     pub(crate) sidebar_rows_cache: Vec<SidebarChatRow>,
     /// Right-click context menu for a sidebar chat row, when one is open.
     pub(crate) chat_menu: Option<ChatContextMenu>,
+    /// Right-click menu for a message bubble, when one is open.
+    pub(crate) message_menu: Option<MessageContextMenu>,
     /// Beeper-style `+` composer menu, when one is open.
     pub(crate) composer_menu_open: bool,
     /// Chat the `+` composer menu opened on, so switching chats closes it.
@@ -1181,6 +1161,7 @@ impl PostboxShell {
             sidebar_item_sizes,
             sidebar_rows_cache,
             chat_menu: None,
+            message_menu: None,
             composer_menu_open: false,
             composer_menu_chat: None,
             timeline_state,
@@ -1461,6 +1442,15 @@ impl PostboxShell {
             self.composer_undo_scope = undo_scope;
             self.composer_dirty_for_undo = false;
         }
+        // A message menu acts on one loaded message: switching chats or losing the row closes it.
+        if let Some(menu) = &self.message_menu
+            && self
+                .vm
+                .loaded_message(&menu.chat, &menu.msg_id)
+                .is_none_or(|msg| msg.deleted)
+        {
+            self.message_menu = None;
+        }
         // Switching chats closes the Beeper `+` composer menu: it belongs to one composer.
         if self.composer_menu_open {
             let current = self.vm.selected_chat().map(|c| c.key.id.clone());
@@ -1653,6 +1643,7 @@ impl PostboxShell {
         cx: &mut Context<Self>,
     ) {
         self.chat_menu = None;
+        self.message_menu = None;
         self.close_composer_menu();
         match mode {
             PaletteMode::Normal => self.vm.open_palette(),
@@ -2414,6 +2405,7 @@ impl PostboxShell {
                                 this.vm.set_focus(FocusTarget::ChatList);
                             }
                             this.close_composer_menu();
+                            this.message_menu = None;
                             this.chat_menu = Some(ChatContextMenu {
                                 key: menu_key.clone(),
                                 position: event.position,
@@ -2550,8 +2542,17 @@ impl PostboxShell {
                     p.border
                 };
 
+                // Only your own confirmed message offers Delete; an unsent row has no Hub id.
+                let deletable = message.from_me
+                    && outbox_status.is_none()
+                    && !message.msg_id.starts_with("local:");
                 let msg_id_dbl = message.msg_id.clone();
                 let shell_dbl = shell.clone();
+                let (menu_chat, menu_msg_id) = (message.chat.clone(), message.msg_id.clone());
+                let (menu_ts, menu_from_me) = (message.ts.clone(), message.from_me);
+                // The thread panel has no inline reply, matching its hover bar.
+                let menu_allow_reply = id_prefix == "msg";
+                let shell_menu = shell.clone();
                 let mut bubble = div()
                     .id(SharedString::from(format!("{id_prefix}-bubble-{ix}")))
                     .test_support()
@@ -2634,7 +2635,32 @@ impl PostboxShell {
                                 });
                             }
                         },
-                    );
+                    )
+                    // Right-click opens the message menu without selecting the row, so closing
+                    // it leaves no selection ring behind.
+                    .when(!message.deleted, |el| {
+                        el.on_mouse_down(
+                            MouseButton::Right,
+                            move |event: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                let menu = MessageContextMenu {
+                                    chat: menu_chat.clone(),
+                                    msg_id: menu_msg_id.clone(),
+                                    allow_reply: menu_allow_reply,
+                                    allow_delete: deletable,
+                                    timestamp_label: format_message_menu_timestamp(
+                                        &menu_ts,
+                                        menu_from_me,
+                                    ),
+                                    position: event.position,
+                                };
+                                shell_menu.update(cx, |this, cx| {
+                                    this.open_message_menu(menu);
+                                    this.sync_after_vm_change(window, cx);
+                                });
+                            },
+                        )
+                    });
 
                 let sender_label = if message.from_me {
                     "You".to_owned()
@@ -3092,11 +3118,7 @@ impl PostboxShell {
                                 .child(small_icon(gpui_kit::assets::IconName::Reply)),
                         );
                     }
-                    // Only your own confirmed message offers Delete; an unsent row has no Hub id.
-                    if message.from_me
-                        && outbox_status.is_none()
-                        && !message.msg_id.starts_with("local:")
-                    {
+                    if deletable {
                         let delete_chat = message.chat.clone();
                         let delete_msg_id = message.msg_id.clone();
                         let shell_delete = shell.clone();
@@ -3927,6 +3949,7 @@ impl PostboxShell {
         if self.composer_menu_open {
             self.close_composer_menu();
         } else {
+            self.message_menu = None;
             self.composer_menu_open = true;
             self.composer_menu_chat = self.vm.selected_chat().map(|c| c.key.id.clone());
         }
@@ -5052,6 +5075,10 @@ impl Render for PostboxShell {
                     this.close_chat_menu(window, cx);
                     return;
                 }
+                if this.message_menu.is_some() {
+                    this.close_message_menu(cx);
+                    return;
+                }
                 this.dispatch_vm_action(PbAction::ClearSearchOrBack, window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleUnread, window, cx| {
@@ -5376,6 +5403,9 @@ impl Render for PostboxShell {
         if self.chat_menu.is_some() && !self.vm.palette_open() && !self.vm.shortcuts_open() {
             root = root.child(self.render_chat_context_menu(&p, window, cx));
         }
+        if self.message_menu.is_some() && !self.vm.palette_open() && !self.vm.shortcuts_open() {
+            root = root.child(self.render_message_context_menu(&p, window, cx));
+        }
 
         root
     }
@@ -5613,7 +5643,7 @@ mod radius_tests {
 #[cfg(test)]
 mod message_group_tests {
     use super::*;
-    use postbox_core::{MediaKind, ReadStatus};
+    use postbox_core::{MediaKind, Message, ReadStatus};
 
     fn media_message(media_kind: Option<MediaKind>) -> Message {
         Message {
@@ -11976,6 +12006,229 @@ mod desktop_tests {
             );
         })
         .unwrap();
+    }
+
+    // --- PORU-62: right-click message menu -------------------------------------------------
+
+    /// The seeded workspace plus, in Alice's chat, your own confirmed message, your own unsent
+    /// `local:` row and a deleted message.
+    fn message_menu_launch_ctx() -> PostboxLaunchContext {
+        let mut ctx = seeded_launch_ctx();
+        let chat = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
+        let template = ctx.store.get_message(&chat, "m1").unwrap().unwrap();
+        for (id, ts, body, from_me, deleted) in [
+            ("mine", "2025-01-15T12:01:00Z", "My confirmed message", true, false),
+            ("local:unsent", "2025-01-15T12:02:00Z", "Still sending", true, false),
+            ("gone", "2025-01-15T12:03:00Z", "", false, true),
+        ] {
+            let mut message = template.clone();
+            message.msg_id = id.into();
+            message.ts = ts.into();
+            message.body = body.into();
+            message.from_me = from_me;
+            message.deleted = deleted;
+            message.read_status = ReadStatus::Read;
+            ctx.store.upsert_message(&message).unwrap();
+        }
+        ctx
+    }
+
+    /// Right-clicks the bubble that carries `msg_id`.
+    fn right_click_message(
+        cx: &mut TestAppContext,
+        handle: WindowHandle<Root>,
+        shell: &Entity<PostboxShell>,
+        msg_id: &str,
+    ) {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let ix = row_ix(shell.read(cx).vm.timeline_items(), msg_id);
+            window.right_click(SharedString::from(format!("msg-bubble-{ix}")), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    /// Clicks one message menu row.
+    fn click_message_menu_item(cx: &mut TestAppContext, handle: WindowHandle<Root>, id: &str) {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id.to_owned(), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn right_clicking_a_message_opens_its_menu_without_selecting_it(cx: &mut TestAppContext) {
+        let (handle, shell) = open_shell_with_ctx(cx, message_menu_launch_ctx());
+        right_click_message(cx, handle, &shell, "m1");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let this = shell.read(cx);
+            let menu = this.message_menu.as_ref().expect("menu open");
+            assert_eq!(menu.msg_id, "m1");
+            assert_eq!(
+                this.vm.selected_message_idx(),
+                None,
+                "the menu never leaves a selection ring behind"
+            );
+            assert_eq!(
+                [
+                    "msg-menu-reply",
+                    "msg-menu-react",
+                    "msg-menu-copy",
+                    "msg-menu-delete",
+                    "msg-menu-timestamp",
+                ]
+                .map(|id| menu_label(window, id)),
+                [
+                    "Reply",
+                    "React...",
+                    "Copy",
+                    "",
+                    "Received Jan 15, 2025, 12:00",
+                ],
+                "an incoming message offers Reply, React and Copy, never Delete"
+            );
+            let card = window.find("message-context-menu").bounds();
+            assert!(card.origin.x >= px(0.0) && card.origin.y >= px(0.0));
+            assert!(card.right() <= px(1200.0) && card.bottom() <= px(800.0));
+            assert!(
+                f32::from(card.size.height) <= menu.estimated_height() + 1.0,
+                "the clamp never underestimates the card: {card:?}"
+            );
+        })
+        .unwrap();
+
+        // `Esc` closes the menu before any other escape step.
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                this.vm.set_focus(FocusTarget::Composer);
+                this.sync_after_vm_change(window, cx);
+            });
+            window.render_frame(cx);
+            window.press("escape", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| assert!(shell.read(cx).message_menu.is_none(), "Esc closes it"));
+
+        // A left or a right click outside the card closes it through the backdrop.
+        for button in [MouseButton::Left, MouseButton::Right] {
+            right_click_message(cx, handle, &shell, "m1");
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                assert!(window.try_find("message-context-menu").is_some());
+                // Empty sidebar space below the two chat rows.
+                let away = Point::new(px(200.0), px(600.0));
+                window.pointer_down(away, button, cx);
+                window.pointer_up(away, button, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                assert!(
+                    window.try_find("message-context-menu-backdrop").is_none(),
+                    "an outside {button:?} click closes the message menu"
+                );
+                assert_eq!(shell.read(cx).vm.selected_message_idx(), None);
+            })
+            .unwrap();
+        }
+
+        // A deleted message has nothing to act on, so it opens no menu.
+        right_click_message(cx, handle, &shell, "gone");
+        cx.update(|cx| assert!(shell.read(cx).message_menu.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn message_menu_copy_copies_the_right_clicked_message(cx: &mut TestAppContext) {
+        let (handle, shell) = open_shell_with_ctx(cx, message_menu_launch_ctx());
+        right_click_message(cx, handle, &shell, "mine");
+        click_message_menu_item(cx, handle, "msg-menu-copy");
+
+        cx.update(|cx| {
+            let clip = cx
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .unwrap_or_default();
+            assert_eq!(clip, "My confirmed message");
+            let this = shell.read(cx);
+            assert!(this.message_menu.is_none(), "Copy closes the menu");
+            assert_eq!(this.vm.selected_message_idx(), None);
+            assert_eq!(this.vm.status_notice(), Some("Message copied"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn message_menu_reply_and_react_target_the_right_clicked_message(cx: &mut TestAppContext) {
+        use postbox_media::emoji::EmojiPickerMode;
+
+        let (handle, shell) = open_shell_with_ctx(cx, message_menu_launch_ctx());
+        let alice = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
+
+        right_click_message(cx, handle, &shell, "m1");
+        click_message_menu_item(cx, handle, "msg-menu-reply");
+        cx.update(|cx| {
+            let this = shell.read(cx);
+            assert_eq!(this.vm.reply_to_msg_id(), Some("m1"));
+            assert_eq!(this.vm.focus(), FocusTarget::Composer);
+            assert!(this.message_menu.is_none());
+        });
+
+        right_click_message(cx, handle, &shell, "mine");
+        click_message_menu_item(cx, handle, "msg-menu-react");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let this = shell.read(cx);
+            assert_eq!(
+                this.vm.emoji_picker().unwrap().mode,
+                EmojiPickerMode::React {
+                    chat: alice.clone(),
+                    msg_id: "mine".into(),
+                }
+            );
+            assert!(this.message_menu.is_none());
+            assert!(window.try_find("message-context-menu").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn message_menu_delete_shows_only_on_your_own_confirmed_messages(cx: &mut TestAppContext) {
+        let (handle, shell) = open_shell_with_ctx(cx, message_menu_launch_ctx());
+        let alice = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
+
+        for msg_id in ["m1", "local:unsent"] {
+            right_click_message(cx, handle, &shell, msg_id);
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                assert!(window.try_find("message-context-menu").is_some());
+                assert!(
+                    window.try_find("msg-menu-delete").is_none(),
+                    "{msg_id} must not offer Delete"
+                );
+                shell.update(cx, |this, cx| this.close_message_menu(cx));
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+
+        right_click_message(cx, handle, &shell, "mine");
+        cx.update(|cx| {
+            shell.update(cx, |this, _| this.vm.take_emitted_sync_commands());
+        });
+        click_message_menu_item(cx, handle, "msg-menu-delete");
+        cx.update(|cx| {
+            let commands = shell.update(cx, |this, _| this.vm.take_emitted_sync_commands());
+            assert_eq!(
+                delete_targets(commands),
+                vec![(alice.clone(), "mine".to_owned())]
+            );
+            assert!(shell.read(cx).message_menu.is_none());
+        });
     }
 
     #[gpui_kit::test]

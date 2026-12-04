@@ -1012,7 +1012,10 @@ fn long_voice_notes_request_one_summary_per_session_and_keep_raw_text() {
         });
     }
     assert_eq!(vm.voice_duration_ms(&chat1, "v1"), None);
-    assert!(vm.voice_duration_ms(&chat1, "v3").is_some_and(|ms| ms <= 30_000));
+    assert!(
+        vm.voice_duration_ms(&chat1, "v3")
+            .is_some_and(|ms| ms <= 30_000)
+    );
 
     // Without an LLM key nothing is requested.
     vm.select_chat_index(1);
@@ -1047,7 +1050,10 @@ fn long_voice_notes_request_one_summary_per_session_and_keep_raw_text() {
     assert_eq!(rec.display_text(), long_raw);
 
     // A malformed reply is dropped; a summary is stored in canonical form.
-    for reply in ["1. Begrüßung", "**Angebot anpassen**\n* bis Freitag\n* 4.200 EUR"] {
+    for reply in [
+        "1. Begrüßung",
+        "**Angebot anpassen**\n* bis Freitag\n* 4.200 EUR",
+    ] {
         vm.apply_sync_event(SyncEvent::TranscriptFormatted {
             chat: chat1.clone(),
             msg_id: "v1".into(),

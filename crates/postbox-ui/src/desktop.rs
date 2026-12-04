@@ -10093,7 +10093,10 @@ mod desktop_tests {
                 Some("Show full transcript (2:34)")
             );
             let width = |ix: usize| window.find(format!("msg-voice-{ix}")).bounds().size.width;
-            assert!(width(sum_ix) > width(plain_ix), "the summary widens the bubble");
+            assert!(
+                width(sum_ix) > width(plain_ix),
+                "the summary widens the bubble"
+            );
 
             // A legacy essay is no summary: the raw transcript sits right under the player.
             assert!(

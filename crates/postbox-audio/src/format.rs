@@ -189,9 +189,8 @@ pub fn build_format_system_prompt(raw_text: &str, from_me: bool, contact_name: &
             prompt.push_str(" OUTPUT LANGUAGE: German. Write the headline and bullets in German.");
         }
         Some(DominantLanguage::English) => {
-            prompt.push_str(
-                " OUTPUT LANGUAGE: English. Write the headline and bullets in English.",
-            );
+            prompt
+                .push_str(" OUTPUT LANGUAGE: English. Write the headline and bullets in English.");
         }
         None => {}
     }
@@ -547,7 +546,9 @@ mod tests {
         assert!(looks_formatted("Meet tomorrow at 3pm\n- Bring slides"));
         assert!(!looks_formatted("Hey can we meet tomorrow at 3?"));
 
-        assert!(!is_refusal("Meet tomorrow at 3pm\n- Bring slides\n- Ada books"));
+        assert!(!is_refusal(
+            "Meet tomorrow at 3pm\n- Bring slides\n- Ada books"
+        ));
         assert!(is_refusal("1. Meet tomorrow at 3pm\n- Bring slides"));
         assert!(is_refusal("I cannot summarize this\n- no audio"));
         assert!(is_refusal("1. I cannot process this transcript."));

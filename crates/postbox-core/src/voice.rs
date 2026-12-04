@@ -449,7 +449,10 @@ mod tests {
         assert!(!should_summarize_voice(15_000, &long_text));
         assert!(!should_summarize_voice(120_000, "   "));
         assert!(should_summarize_voice(0, &long_text));
-        assert!(!should_summarize_voice(0, &"a".repeat(VOICE_SUMMARY_MIN_CHARS - 1)));
+        assert!(!should_summarize_voice(
+            0,
+            &"a".repeat(VOICE_SUMMARY_MIN_CHARS - 1)
+        ));
     }
 
     #[test]

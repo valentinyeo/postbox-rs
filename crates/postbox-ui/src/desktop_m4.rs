@@ -992,7 +992,10 @@ mod tests {
                 assert!(contrast_ratio(t.ink, t.unplayed) >= 3.0, "{case}: played");
                 assert!(contrast_ratio(t.unplayed, surface) >= 2.0, "{case}: dim");
                 assert!(contrast_ratio(t.meta, surface) >= 4.5, "{case}: clock");
-                assert!(contrast_ratio(t.summary_bullet, surface) >= 7.0, "{case}: bullet");
+                assert!(
+                    contrast_ratio(t.summary_bullet, surface) >= 7.0,
+                    "{case}: bullet"
+                );
                 assert!(contrast_ratio(t.ink, t.chip) >= 4.5, "{case}: chip text");
                 assert_ne!(t.chip, surface, "{case}: chip fill");
             }

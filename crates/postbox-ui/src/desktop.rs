@@ -1275,7 +1275,9 @@ impl PostboxShell {
             return;
         };
         // Recheck the wall clock hourly so sleep and clock changes cannot defer a multi-day wake.
-        let delay_secs = wake_at.saturating_sub(self.vm.hibernate_now()).clamp(0, 3_600) as u64;
+        let delay_secs = wake_at
+            .saturating_sub(self.vm.hibernate_now())
+            .clamp(0, 3_600) as u64;
         self.hibernation_wake_task = Some(cx.spawn_in(
             window,
             async move |this: WeakEntity<PostboxShell>, cx: &mut AsyncWindowContext| {
@@ -4097,7 +4099,11 @@ impl PostboxShell {
             p,
             ChatMenuItem {
                 id: "chat-menu-hibernate",
-                label: if hibernated { "Wake now" } else { "Hibernate..." },
+                label: if hibernated {
+                    "Wake now"
+                } else {
+                    "Hibernate..."
+                },
                 shortcut: None,
                 dimmed: false,
             },
@@ -6849,7 +6855,11 @@ mod desktop_tests {
             shell.update(cx, |this, _cx| {
                 assert!(!this.vm.palette_open());
                 assert!(this.vm.chats().iter().all(|chat| chat.key != key));
-                assert!(!this.vm.notify_incoming(&message, FRIDAY + 1, false, &notifier));
+                assert!(
+                    !this
+                        .vm
+                        .notify_incoming(&message, FRIDAY + 1, false, &notifier)
+                );
                 assert_eq!(notifier.notification_count(), 0);
                 assert!(this.hibernation_wake_task.is_some());
                 let saved = this.vm.store().list_active_hibernations(FRIDAY).unwrap();
@@ -6879,7 +6889,10 @@ mod desktop_tests {
         cx.update(|cx| {
             shell.update(cx, |this, _cx| {
                 assert!(this.vm.chats().iter().any(|chat| chat.key == key));
-                assert!(this.vm.notify_incoming(&message, MONDAY + 1, false, &notifier));
+                assert!(
+                    this.vm
+                        .notify_incoming(&message, MONDAY + 1, false, &notifier)
+                );
                 assert_eq!(notifier.notification_count(), 1);
             });
         });
@@ -6896,7 +6909,10 @@ mod desktop_tests {
                     provider: Provider::Slack,
                     account: "T1".into(),
                 };
-                assert!(this.vm.hibernate_target(target, "Acme Slack".into(), 1_796_634_000));
+                assert!(
+                    this.vm
+                        .hibernate_target(target, "Acme Slack".into(), 1_796_634_000)
+                );
                 assert!(this.vm.switch_to_view_key("slack:T1"));
                 this.sync_after_vm_change(window, cx);
             });
@@ -6931,7 +6947,10 @@ mod desktop_tests {
         cx.run_until_parked();
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            assert_eq!(shell.read(cx).vm.palette_entries()[0].label, "Custom: Today 19:00");
+            assert_eq!(
+                shell.read(cx).vm.palette_entries()[0].label,
+                "Custom: Today 19:00"
+            );
             window.press("enter", cx);
         })
         .unwrap();
@@ -6967,7 +6986,10 @@ mod desktop_tests {
                     provider: Provider::Slack,
                     account: "T1".into(),
                 };
-                assert!(this.vm.hibernate_target(target, "Acme Slack".into(), 1_796_634_000));
+                assert!(
+                    this.vm
+                        .hibernate_target(target, "Acme Slack".into(), 1_796_634_000)
+                );
                 this.sync_after_vm_change(window, cx);
             });
         })
@@ -6977,7 +6999,9 @@ mod desktop_tests {
         visual.deactivate_window();
         cx.run_until_parked();
         cx.update_window(handle.into(), |_, window, cx| {
-            shell.update(cx, |this, _cx| this.vm.set_hibernate_clock(1_796_634_000, 0));
+            shell.update(cx, |this, _cx| {
+                this.vm.set_hibernate_clock(1_796_634_000, 0)
+            });
             window.activate_window();
         })
         .unwrap();
@@ -6986,8 +7010,19 @@ mod desktop_tests {
             let this = shell.read(cx);
             assert!(this.vm.hibernations().is_empty());
             assert!(this.hibernation_wake_task.is_none());
-            assert!(this.vm.store().list_active_hibernations(0).unwrap().is_empty());
-            assert!(this.vm.chats().iter().any(|chat| chat.key.provider == Provider::Slack));
+            assert!(
+                this.vm
+                    .store()
+                    .list_active_hibernations(0)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                this.vm
+                    .chats()
+                    .iter()
+                    .any(|chat| chat.key.provider == Provider::Slack)
+            );
         });
     }
 

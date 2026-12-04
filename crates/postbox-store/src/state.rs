@@ -859,15 +859,11 @@ mod tests {
         assert!((-14 * 3_600..=14 * 3_600).contains(&offset), "{offset}");
         assert_eq!(offset % 60, 0, "offsets are whole minutes");
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use postbox_core::{Chat, ViewTab};
 
     #[test]
     fn hub_refresh_cannot_clear_local_pins() -> Result<(), StoreError> {
+        use postbox_core::{Chat, ViewTab};
+
         let mut store = Store::open_in_memory()?;
         let chat = Chat {
             key: ChatKey::new(Provider::Whatsapp, "personal", "chat-1"),

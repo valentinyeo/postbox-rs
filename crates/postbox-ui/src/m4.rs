@@ -2,6 +2,7 @@
 //! - #27 Ogg Opus playback, WSOLA `1x`/`1.5x`/`2x`, played set (2048), resume positions (64, 500 ms end clear), auto-advance, `Ctrl+P`
 //! - #28 Voice note recording (`Ctrl+Shift+M`), min/max bounds, durable outbox enqueue (`ptt: true`, `voice.ogg`), queue-full retention, `voice_sent` FIFO echo matching
 //! - #29 Deepgram Nova-3 REST cached transcription (immutable SQLite + `.raw.txt`/`.txt` sidecars), 1 retry per chat open, `Ctrl+T` toggle, `Copy transcript` / `Copy all transcripts` (raw oldest-first `\r\n\r\n`, legacy-formatted guard); transcripts always show the raw Deepgram text, never an LLM rewrite
+//! - PORU-64 voice notes over 30 seconds get one LLM headline + bullets summary request per session (with an LLM key), shown above the player while the raw transcript stays one click away
 
 use crate::sync_bridge::SyncCommand;
 use crate::timeline::should_hide_media_placeholder_body;
@@ -20,7 +21,7 @@ use postbox_core::threads::channel_message_visible;
 use postbox_core::voice::{
     AudioDeviceInfo, PlaybackSpeed, TranscriptError, TranscriptRecord, TranscriptStatus,
     VOICE_POS_END_CLEAR_MS, VoicePlaybackState, VoicePlaybackStatus, VoiceRecordState,
-    format_voice_clock,
+    format_voice_clock, parse_voice_summary, should_summarize_voice,
 };
 use postbox_core::{ChatKey, MediaKind, Message, Provider, ReadStatus};
 use postbox_media::drain::{MediaItemStatus, media_cache_key};
@@ -45,6 +46,8 @@ pub struct M4State {
     pub voice_durations: HashMap<(ChatKey, String), u64>,
     pub transcript_expanded: HashSet<(ChatKey, String)>,
     pub transcript_attempted_this_open: HashSet<(ChatKey, String)>,
+    /// Voice notes already sent for an LLM summary this session (at most one request each).
+    pub format_attempted_this_session: HashSet<(ChatKey, String)>,
     pub format_requests: FormatRequests,
     pub recording: VoiceRecordState,
     pub active_record_generation: u64,
@@ -991,11 +994,13 @@ impl PostboxViewModel {
                     .voice_durations
                     .insert(pair.clone(), probe_voice_duration_ms(path));
             }
-            if matches!(
-                self.m4.transcripts.get(&pair),
-                Some(TranscriptStatus::Ready(_) | TranscriptStatus::Transcribing)
-            ) {
-                continue;
+            match self.m4.transcripts.get(&pair) {
+                Some(TranscriptStatus::Ready(_)) => {
+                    self.maybe_schedule_voice_summary(&chat.key, &msg_id);
+                    continue;
+                }
+                Some(TranscriptStatus::Transcribing) => continue,
+                _ => {}
             }
 
             let sha256 = self.resolve_media_sha256(&chat.key, &msg_id, local_path.as_deref());
@@ -1017,6 +1022,7 @@ impl PostboxViewModel {
                 self.m4
                     .transcripts
                     .insert(pair, TranscriptStatus::Ready(record));
+                self.maybe_schedule_voice_summary(&chat.key, &msg_id);
                 continue;
             }
 
@@ -1148,7 +1154,54 @@ impl PostboxViewModel {
         };
         self.m4
             .transcripts
-            .insert(pair, TranscriptStatus::Ready(record));
+            .insert(pair.clone(), TranscriptStatus::Ready(record));
+        self.maybe_schedule_voice_summary(&pair.0, &pair.1);
+    }
+
+    /// Requests a headline + bullets summary for a ready transcript of a voice note over 30
+    /// seconds, at most once per session and only with an LLM key. Notes that already carry a
+    /// summary are skipped; numbered essays cached by older builds are not summaries, so they
+    /// regenerate. The message must be loaded to know who spoke; otherwise the next chat open
+    /// asks again.
+    fn maybe_schedule_voice_summary(&mut self, chat: &ChatKey, msg_id: &str) {
+        if !self.m4.llm_format_key_available {
+            return;
+        }
+        let pair = (chat.clone(), msg_id.to_owned());
+        let Some(TranscriptStatus::Ready(rec)) = self.m4.transcripts.get(&pair) else {
+            return;
+        };
+        let dur_ms = self.voice_duration_ms(chat, msg_id).unwrap_or(0);
+        if rec.summary().is_some() || !should_summarize_voice(dur_ms, &rec.raw_text) {
+            return;
+        }
+        let Some(from_me) = self.loaded_message(chat, msg_id).map(|msg| msg.from_me) else {
+            return;
+        };
+        let raw_text = rec.raw_text.clone();
+        let sha256 = Some(rec.media_sha256.clone())
+            .filter(|sha| !sha.is_empty())
+            .or_else(|| self.m4.media_sha256.get(&pair).cloned())
+            .unwrap_or_default();
+        if !self.m4.format_attempted_this_session.insert(pair.clone()) {
+            return;
+        }
+        let contact_name = self
+            .chats
+            .iter()
+            .find(|c| &c.key == chat)
+            .map(|c| c.title.clone())
+            .unwrap_or_default();
+        let local_path = self.m3.media_paths.get(&pair).cloned();
+        self.emit_sync_command(SyncCommand::FormatTranscript {
+            chat: pair.0,
+            msg_id: pair.1,
+            sha256,
+            raw_text,
+            from_me,
+            contact_name,
+            local_path,
+        });
     }
 
     pub(crate) fn handle_transcript_failed(
@@ -1164,6 +1217,8 @@ impl PostboxViewModel {
         self.status_notice = Some("Transcription failed for a voice message".to_owned());
     }
 
+    /// Caches a headline + bullets summary in canonical form; anything else is dropped so a
+    /// malformed or legacy reply never reaches the bubble.
     pub(crate) fn handle_transcript_formatted(
         &mut self,
         chat: ChatKey,
@@ -1171,6 +1226,10 @@ impl PostboxViewModel {
         sha256: String,
         formatted_text: String,
     ) {
+        let Some(summary) = parse_voice_summary(&formatted_text) else {
+            return;
+        };
+        let formatted_text = summary.to_storage_string();
         let now = now_epoch_secs_public();
         if !sha256.is_empty() {
             let _ = self

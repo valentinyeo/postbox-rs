@@ -1,7 +1,9 @@
 //! Milestone 4 GPUI + `gpui-kit` desktop views:
 //! - Persistent top voice playback bar (`voice-playback-bar`, rendered ONLY while active -> 0% idle)
 //! - Voice-note pill inside the message bubble: one row of play/pause, clickable waveform scrubber,
-//!   `m:ss` clock, `Played` check and `1x`/`1.5x`/`2x` speed, then the inline `Ctrl+T` transcript
+//!   `m:ss` clock, `Played` check and `1x`/`1.5x`/`2x` speed, then the inline `Ctrl+T` transcript.
+//!   A summarized voice note (over 30 seconds) leads with a bold headline and bullets, and keeps
+//!   the verbatim transcript behind `Show full transcript` (`Ctrl+T`) under the player
 //! - `Ctrl+Shift+M` inline 16-bar recording pill (`voice-recording-strip`, `PostboxVoiceRecording` key context)
 
 use crate::desktop::{PostboxShell, RADIUS_CHIP_PX};
@@ -16,7 +18,7 @@ use gpui_kit::{
 };
 use postbox_core::Message;
 use postbox_core::voice::{
-    TranscriptStatus, VoicePlaybackStatus, VoiceRecordState, format_voice_clock,
+    TranscriptStatus, VoicePlaybackStatus, VoiceRecordState, VoiceSummary, format_voice_clock,
 };
 
 const PILL_WAVE_BUCKETS: usize = 32;
@@ -30,6 +32,12 @@ pub(crate) const TRANSCRIPT_FALLBACK_COLLAPSE_CHARS: usize = 4_000;
 const TRANSCRIPT_LONG_PREVIEW_CHARS: usize = 400;
 /// Bars the compact inline voice-recording pill shows of the live waveform.
 const VOICE_PILL_BARS: usize = 16;
+/// Bubble width of a voice note, and the wider one that fits a summary's headline and bullets.
+const VOICE_PILL_WIDTH_PX: f32 = 320.0;
+const VOICE_SUMMARY_PILL_WIDTH_PX: f32 = 460.0;
+const SUMMARY_HEADLINE_PX: f32 = 14.0;
+const SUMMARY_BULLET_PX: f32 = 13.0;
+const SUMMARY_DOT_PX: f32 = 4.0;
 
 fn safe_voice_bar_label(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -68,6 +76,8 @@ struct VoiceTones {
     meta: u32,
     /// Speed chip fill and the hairline above the transcript.
     chip: u32,
+    /// Summary bullet text, a step softer than the headline.
+    summary_bullet: u32,
 }
 
 /// Tones for a voice note in a sent bubble (`from_me` outside flat Slack rows), a received bubble,
@@ -96,7 +106,67 @@ fn voice_tones(p: &ShadcnPalette, from_me: bool, flat: bool) -> VoiceTones {
         unplayed: blend_rgb(ink, surface, 100),
         meta,
         chip: blend_rgb(ink, surface, 36),
+        summary_bullet: blend_rgb(ink, surface, 200),
     }
+}
+
+/// A voice note summary: bold headline, then one row per bullet behind a small drawn dot.
+fn render_voice_summary(
+    summary: VoiceSummary,
+    tones: &VoiceTones,
+    scale: u16,
+    id_prefix: &str,
+    ix: usize,
+) -> impl IntoElement {
+    let headline_px = scaled_px(SUMMARY_HEADLINE_PX, scale);
+    let bullet_px = scaled_px(SUMMARY_BULLET_PX, scale);
+    let bullet_line_px = bullet_px * 1.42;
+    let bullets = summary.bullets.into_iter().map(|bullet| {
+        div()
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap_1p5()
+            .child(
+                div()
+                    .mt(px((bullet_line_px - SUMMARY_DOT_PX) / 2.0))
+                    .w(px(SUMMARY_DOT_PX))
+                    .h(px(SUMMARY_DOT_PX))
+                    .rounded_full()
+                    .flex_shrink_0()
+                    .bg(rgb(tones.meta)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(bullet_px))
+                    .line_height(px(bullet_line_px))
+                    .text_color(rgb(tones.summary_bullet))
+                    .child(bullet),
+            )
+    });
+    div()
+        .id(SharedString::from(format!(
+            "{id_prefix}-voice-summary-{ix}"
+        )))
+        .test_support()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .id(SharedString::from(format!(
+                    "{id_prefix}-voice-summary-headline-{ix}"
+                )))
+                .test_support()
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_size(px(headline_px))
+                .line_height(px(headline_px * 1.38))
+                .text_color(rgb(tones.ink))
+                .child(summary.headline),
+        )
+        .child(div().flex().flex_col().gap_1().children(bullets))
 }
 
 /// Clock beside the waveform: the note length while idle, `pos / length` once playing or scrubbed.
@@ -324,7 +394,8 @@ impl PostboxShell {
     }
 
     /// Voice-note pill: one row of play/pause, clickable waveform scrubber, clock, `Played` check
-    /// and speed, then the collapsible inline transcript (`Ctrl+T`) under a hairline.
+    /// and speed, then the collapsible inline transcript (`Ctrl+T`) under a hairline. With a
+    /// summary, the headline and bullets lead and the full transcript waits behind a toggle.
     pub(crate) fn render_voice_note_pill(
         &self,
         msg: &Message,
@@ -548,22 +619,126 @@ impl PostboxShell {
                 .child(speed_label),
         );
 
+        let transcript = self.vm.transcript_status(&msg.chat, &msg.msg_id);
+        let summary = match transcript {
+            TranscriptStatus::Ready(rec) if !rec.raw_text.trim().is_empty() => rec.summary(),
+            _ => None,
+        };
+        let width = if summary.is_some() {
+            VOICE_SUMMARY_PILL_WIDTH_PX
+        } else {
+            VOICE_PILL_WIDTH_PX
+        };
+
         // The message bubble already draws the background, border and padding, so the pill
         // stays transparent: one control row plus the transcript under a hairline.
         let mut container = div()
             .id(SharedString::from(format!("{id_prefix}-voice-{ix}")))
             .test_support()
-            .w(px(crate::desktop::media_width_cap(id_prefix, 320.0)))
+            .w(px(crate::desktop::media_width_cap(id_prefix, width)))
             .max_w_full()
             .min_w_0()
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap_1p5()
-            .child(controls);
+            .gap_1p5();
+
+        if let Some(summary) = summary {
+            let full_text = transcript.display_text().unwrap_or_default();
+            let expanded = self.vm.is_transcript_expanded(&msg.chat, &msg.msg_id);
+            let toggle_label = if expanded {
+                "Hide full transcript".to_owned()
+            } else if dur_ms > 0 {
+                format!("Show full transcript ({})", format_voice_clock(dur_ms))
+            } else {
+                "Show full transcript".to_owned()
+            };
+            let shell_t = shell.clone();
+            let chat_t = msg.chat.clone();
+            let msg_t = msg.msg_id.clone();
+            let toggle_row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "{id_prefix}-transcript-toggle-{ix}"
+                        )))
+                        .test_support()
+                        .aria_label(toggle_label.clone())
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .text_size(px(label_px))
+                        .text_color(rgb(tones.meta))
+                        .hover(|s| s.text_color(rgb(tones.ink)))
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            shell_t.update(cx, |this, cx| {
+                                this.vm.toggle_transcript_for_message(&chat_t, &msg_t);
+                                this.sync_after_vm_change(window, cx);
+                            });
+                        })
+                        .child(Icon::new(IconName::FileText).w(px(12.0)).h(px(12.0)))
+                        .child(toggle_label),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_family(FONT_MONO)
+                        .text_size(px(label_px))
+                        .text_color(rgb(tones.meta))
+                        .child("Ctrl+T"),
+                );
+            let mut full_transcript = div()
+                .pt_1p5()
+                .border_t_1()
+                .border_color(rgb(tones.chip))
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(toggle_row);
+            if expanded {
+                full_transcript = full_transcript.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "{id_prefix}-transcript-body-{ix}"
+                        )))
+                        .test_support()
+                        .w_full()
+                        .min_w_0()
+                        .text_size(px(transcript_px))
+                        .line_height(px(transcript_px * LINE_HEIGHT_FACTOR))
+                        .text_color(rgb(tones.ink))
+                        .child(full_text.to_owned()),
+                );
+            }
+            return container
+                .child(render_voice_summary(summary, &tones, scale, id_prefix, ix))
+                .child(
+                    div()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(rgb(tones.chip))
+                        .child(controls),
+                )
+                .child(full_transcript)
+                .into_any_element();
+        }
+
+        container = container.child(controls);
 
         // Inline transcript display (`Ctrl+T` expand/collapse, status, or error).
-        match self.vm.transcript_status(&msg.chat, &msg.msg_id) {
+        match transcript {
             TranscriptStatus::None => {}
             TranscriptStatus::Transcribing => {
                 container = container.child(
@@ -817,6 +992,10 @@ mod tests {
                 assert!(contrast_ratio(t.ink, t.unplayed) >= 3.0, "{case}: played");
                 assert!(contrast_ratio(t.unplayed, surface) >= 2.0, "{case}: dim");
                 assert!(contrast_ratio(t.meta, surface) >= 4.5, "{case}: clock");
+                assert!(
+                    contrast_ratio(t.summary_bullet, surface) >= 7.0,
+                    "{case}: bullet"
+                );
                 assert!(contrast_ratio(t.ink, t.chip) >= 4.5, "{case}: chip text");
                 assert_ne!(t.chip, surface, "{case}: chip fill");
             }

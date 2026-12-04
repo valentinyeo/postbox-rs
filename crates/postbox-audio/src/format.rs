@@ -1,7 +1,9 @@
-//! Optional ADHD LLM transcript formatting, v2 collision-safe disk cache, refusal detection,
-//! dominant EN/DE language detection, and 512-slot once-per-session claim ring.
+//! Optional LLM voice note summaries (headline + bullets shown above the player), v3
+//! collision-safe disk cache, refusal detection, dominant EN/DE language detection, and
+//! 512-slot once-per-session claim ring.
 //! Strictly dormant unless the user explicitly configures an Anthropic or OpenRouter API key.
 
+use postbox_core::voice::parse_voice_summary;
 use postbox_platform::FormatProviderConfig;
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -12,7 +14,8 @@ use thiserror::Error;
 use crate::MAX_IDLE_CONNECTIONS_PER_HOST;
 
 pub const FORMAT_CACHE_MAX_BYTES: usize = 64 * 1024;
-pub const FORMAT_CACHE_HEADER_V2: &str = "wazig-voice-format v2\n";
+/// v3 holds headline + bullet summaries; v2 files (numbered essays) are cache misses.
+pub const FORMAT_CACHE_HEADER_V3: &str = "wazig-voice-format v3\n";
 pub const FORMAT_REQUEST_RING_CAP: usize = 512;
 pub const FORMAT_HTTP_TIMEOUT: Duration = Duration::from_secs(180);
 pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
@@ -71,7 +74,7 @@ pub enum DominantLanguage {
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum FormatError {
-    #[error("LLM refused to format transcript")]
+    #[error("LLM refused to summarize transcript")]
     Refused,
     #[error("bad formatting response")]
     BadResponse,
@@ -83,8 +86,12 @@ pub enum FormatError {
     InvalidCache,
 }
 
-/// Returns true if `text` already looks like an ADHD-formatted summary (`1. ...`, `1) ...`, or `Gist...`).
+/// Returns true if `text` is an LLM summary rather than a raw transcript: a headline + bullets
+/// summary, or a legacy numbered essay (`1. ...`, `1) ...`) or `Gist...` from older builds.
 pub fn looks_formatted(text: &str) -> bool {
+    if parse_voice_summary(text).is_some() {
+        return true;
+    }
     let bytes = text.as_bytes();
     if bytes.len() >= 2 && bytes[0] == b'1' && (bytes[1] == b'.' || bytes[1] == b')') {
         return true;
@@ -95,7 +102,7 @@ pub fn looks_formatted(text: &str) -> bool {
     false
 }
 
-/// Detects LLM refusals and non-numbered malformed outputs (matching `format_request.zig:131-156`).
+/// Detects LLM refusals and any output that is not a headline + bullets summary.
 pub fn is_refusal(text: &str) -> bool {
     let trimmed = text.trim_start_matches([' ', '\r', '\n', '\t']);
     if trimmed.is_empty() {
@@ -105,15 +112,8 @@ pub fn is_refusal(text: &str) -> bool {
     let head = head_raw.to_lowercase();
     let stripped =
         head.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | ')' | ' ' | '-'));
-    for opener in REFUSAL_OPENERS {
-        if stripped.starts_with(opener) {
-            return true;
-        }
-    }
-    let head_bytes = head.as_bytes();
-    !(head_bytes.len() >= 2
-        && head_bytes[0] == b'1'
-        && (head_bytes[1] == b'.' || head_bytes[1] == b')'))
+    let refused = REFUSAL_OPENERS.iter().any(|o| stripped.starts_with(o));
+    refused || parse_voice_summary(trimmed).is_none()
 }
 
 /// Word-count dominant language hint (`30` German vs `27` English tokens; strictly higher score wins).
@@ -146,7 +146,7 @@ pub fn dominant_language(text: &str) -> Option<DominantLanguage> {
     }
 }
 
-/// Builds speaker perspective instructions for ADHD transcript formatting.
+/// Builds speaker perspective instructions for voice note summaries.
 pub fn speaker_instruction(from_me: bool, contact_name: &str, owner_name: &str) -> String {
     let contact = contact_name.trim();
     let other = if contact.is_empty() {
@@ -175,20 +175,22 @@ pub fn speaker_instruction(from_me: bool, contact_name: &str, owner_name: &str) 
 
 pub fn build_format_system_prompt(raw_text: &str, from_me: bool, contact_name: &str) -> String {
     let mut prompt = String::from(
-        "Format the voice note transcript for quick ADHD-friendly scanning as a concise numbered list starting with \"1. \". \
-         Preserve every concrete detail, name, time, number, and action item. Do not add preamble or disclaimers. ",
+        "Summarize the voice note transcript so the reader can scan it above the audio player. \
+         Output exactly this format:\n\
+         Line 1: one short declarative headline naming the main point or question. Plain text: \
+         no markdown, no numbering, no label such as \"Summary:\".\n\
+         Lines 2 to 5: 2 to 4 concise bullet points, each starting with \"- \". Keep every \
+         concrete detail, name, price, number, deadline and open question.\n\
+         No preamble, no closing line, no blank lines, no disclaimers.\n",
     );
     prompt.push_str(&speaker_instruction(from_me, contact_name, ""));
     match dominant_language(raw_text) {
         Some(DominantLanguage::German) => {
-            prompt.push_str(
-                " OUTPUT LANGUAGE: German. Write the entire formatted summary in German.",
-            );
+            prompt.push_str(" OUTPUT LANGUAGE: German. Write the headline and bullets in German.");
         }
         Some(DominantLanguage::English) => {
-            prompt.push_str(
-                " OUTPUT LANGUAGE: English. Write the entire formatted summary in English.",
-            );
+            prompt
+                .push_str(" OUTPUT LANGUAGE: English. Write the headline and bullets in English.");
         }
         None => {}
     }
@@ -246,7 +248,8 @@ impl FormatCacheKey {
     }
 }
 
-/// v2 collision-safe format cache envelope (`"wazig-voice-format v2\n"`, max `64 KiB`, rejects v1).
+/// v3 collision-safe summary cache envelope (`"wazig-voice-format v3\n"`, max `64 KiB`, rejects
+/// v1 and v2).
 pub struct FormatCache;
 
 impl FormatCache {
@@ -254,18 +257,18 @@ impl FormatCache {
         key: &FormatCacheKey,
         formatted_text: &str,
     ) -> Result<Vec<u8>, FormatError> {
-        if !key.is_valid() || !looks_formatted(formatted_text) {
+        if !key.is_valid() || parse_voice_summary(formatted_text).is_none() {
             return Err(FormatError::InvalidCache);
         }
         let mut out = Vec::with_capacity(
-            FORMAT_CACHE_HEADER_V2.len()
+            FORMAT_CACHE_HEADER_V3.len()
                 + key.account.len()
                 + key.chat.len()
                 + key.message.len()
                 + formatted_text.len()
                 + 3,
         );
-        out.extend_from_slice(FORMAT_CACHE_HEADER_V2.as_bytes());
+        out.extend_from_slice(FORMAT_CACHE_HEADER_V3.as_bytes());
         out.extend_from_slice(key.account.as_bytes());
         out.push(b'\n');
         out.extend_from_slice(key.chat.as_bytes());
@@ -284,17 +287,14 @@ impl FormatCache {
             return None;
         }
         let text = std::str::from_utf8(data).ok()?;
-        let rest = text.strip_prefix(FORMAT_CACHE_HEADER_V2)?;
+        let rest = text.strip_prefix(FORMAT_CACHE_HEADER_V3)?;
         let (acc, rest) = rest.split_once('\n')?;
         let (chat, rest) = rest.split_once('\n')?;
         let (msg, body) = rest.split_once('\n')?;
         if acc != key.account || chat != key.chat || msg != key.message {
             return None;
         }
-        if !looks_formatted(body) {
-            return None;
-        }
-        Some(body)
+        parse_voice_summary(body).is_some().then_some(body)
     }
 
     pub fn cache_path(root_dir: &Path, key: &FormatCacheKey) -> PathBuf {
@@ -370,7 +370,7 @@ impl FormatRequests {
     }
 }
 
-/// Async optional ADHD transcript formatter supporting Anthropic and OpenRouter endpoints.
+/// Async optional voice note summarizer supporting Anthropic and OpenRouter endpoints.
 #[derive(Debug, Clone)]
 pub struct TranscriptFormatter {
     client: Client,
@@ -492,7 +492,9 @@ impl TranscriptFormatter {
         if is_refusal(&formatted) {
             return Err(FormatError::Refused);
         }
-        Ok(formatted)
+        parse_voice_summary(&formatted)
+            .map(|summary| summary.to_storage_string())
+            .ok_or(FormatError::Refused)
     }
 }
 
@@ -541,19 +543,24 @@ mod tests {
         assert!(looks_formatted("1. Meeting at 3pm"));
         assert!(looks_formatted("1) Call Alice"));
         assert!(looks_formatted("Gist: call tomorrow"));
+        assert!(looks_formatted("Meet tomorrow at 3pm\n- Bring slides"));
         assert!(!looks_formatted("Hey can we meet tomorrow at 3?"));
 
-        assert!(!is_refusal("1. Meet tomorrow at 3pm\n- Bring slides"));
+        assert!(!is_refusal(
+            "Meet tomorrow at 3pm\n- Bring slides\n- Ada books"
+        ));
+        assert!(is_refusal("1. Meet tomorrow at 3pm\n- Bring slides"));
+        assert!(is_refusal("I cannot summarize this\n- no audio"));
         assert!(is_refusal("1. I cannot process this transcript."));
         assert!(is_refusal(
             "Entschuldigung, ich kann dieses Audio nicht verarbeiten."
         ));
-        assert!(is_refusal("Sure, here is a summary without numbering."));
+        assert!(is_refusal("Sure, here is a summary without bullets."));
         assert!(is_refusal("   "));
     }
 
     #[test]
-    fn dominant_language_and_format_cache_v2_work_correctly() {
+    fn dominant_language_and_format_cache_v3_work_correctly() {
         assert_eq!(
             dominant_language("Hallo, wir müssen morgen bitte noch das Dokument schicken."),
             Some(DominantLanguage::German)
@@ -565,19 +572,37 @@ mod tests {
         assert_eq!(dominant_language("12345"), None);
 
         let key = FormatCacheKey::new("main", "123@s.whatsapp.net", "m1");
-        let env = FormatCache::build_envelope(&key, "1. Summary line").unwrap();
+        let summary = "Call Ada back\n- About the venue";
+        let env = FormatCache::build_envelope(&key, summary).unwrap();
+        assert!(env.starts_with(FORMAT_CACHE_HEADER_V3.as_bytes()));
+        assert_eq!(FormatCache::parse_envelope(&env, &key), Some(summary));
+
+        // Numbered essays are never cached as summaries.
         assert_eq!(
-            FormatCache::parse_envelope(&env, &key),
-            Some("1. Summary line")
+            FormatCache::build_envelope(&key, "1. Summary line"),
+            Err(FormatError::InvalidCache)
         );
 
         // Collision / wrong key rejected.
         let other = FormatCacheKey::new("main", "999@s.whatsapp.net", "m1");
         assert_eq!(FormatCache::parse_envelope(&env, &other), None);
 
-        // Legacy v1 rejected.
+        // Legacy v1 and v2 rejected, so their numbered essays regenerate as summaries.
         let v1 = b"wazig-voice-format v1\nmain\n123@s.whatsapp.net\nm1\n1. Old";
         assert_eq!(FormatCache::parse_envelope(v1, &key), None);
+        let v2 = b"wazig-voice-format v2\nmain\n123@s.whatsapp.net\nm1\n1. Old";
+        assert_eq!(FormatCache::parse_envelope(v2, &key), None);
+        let v3_essay = b"wazig-voice-format v3\nmain\n123@s.whatsapp.net\nm1\n1. Old";
+        assert_eq!(FormatCache::parse_envelope(v3_essay, &key), None);
+
+        // Disk roundtrip.
+        let root = std::env::temp_dir().join(format!("postbox_fmt_v3_{}", std::process::id()));
+        FormatCache::save_to_disk(&root, &key, summary).unwrap();
+        assert_eq!(
+            FormatCache::load_from_disk(&root, &key).as_deref(),
+            Some(summary)
+        );
+        let _ = std::fs::remove_dir_all(&root);
 
         // FormatRequests claims once per session and skips already-formatted text.
         let mut reqs = FormatRequests::new();
@@ -608,12 +633,12 @@ mod tests {
     async fn loopback_formatter_supports_anthropic_openrouter_and_rejects_refusals() {
         let anth_url = spawn_mock_json_server(
             200,
-            r#"{"content":[{"type":"text","text":"1. Meet at 14:00\n- Bring prototype"}]}"#,
+            r#"{"content":[{"type":"text","text":"**Meet at 14:00**\n\n* Bring prototype"}]}"#,
         )
         .await;
         let or_url = spawn_mock_json_server(
             200,
-            r#"{"choices":[{"message":{"content":"1. Tomorrow call\n- Confirm venue"}}]}"#,
+            r#"{"choices":[{"message":{"content":"Tomorrow call\n- Confirm venue\n- Ada"}}]}"#,
         )
         .await;
         let formatter = TranscriptFormatter::new().with_base_urls(&anth_url, &or_url);
@@ -632,7 +657,8 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(out_a.starts_with("1. Meet at 14:00"));
+        // Markdown and blank lines normalize to the canonical stored form.
+        assert_eq!(out_a, "Meet at 14:00\n- Bring prototype");
 
         let or_cfg = FormatProviderConfig::OpenRouter {
             api_key: "or-test".into(),
@@ -647,7 +673,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(out_o.starts_with("1. Tomorrow call"));
+        assert_eq!(out_o, "Tomorrow call\n- Confirm venue\n- Ada");
 
         // Refusal from LLM returns FormatError::Refused and never overwrites raw text.
         let refuse_url = spawn_mock_json_server(
@@ -662,6 +688,20 @@ mod tests {
                 .await,
             Err(FormatError::Refused)
         );
+
+        // A legacy numbered essay is not a summary either.
+        let essay_url = spawn_mock_json_server(
+            200,
+            r#"{"content":[{"type":"text","text":"1. Meet at 14:00\n2. Bring prototype"}]}"#,
+        )
+        .await;
+        let essay = TranscriptFormatter::new().with_base_urls(&essay_url, &or_url);
+        assert_eq!(
+            essay
+                .format_transcript(&anth_cfg, "Raw text", false, "Ada")
+                .await,
+            Err(FormatError::Refused)
+        );
     }
 
     #[test]
@@ -669,5 +709,10 @@ mod tests {
         let prompt = build_format_system_prompt("Let us meet tomorrow at 14:00", false, "Ada");
         assert!(prompt.contains("Ada recorded this voice note to the reader."));
         assert!(prompt.contains("OUTPUT LANGUAGE: English."));
+        assert!(prompt.contains("headline"));
+        assert!(prompt.contains("each starting with \"- \""));
+
+        let german = build_format_system_prompt("Wir müssen morgen bitte das Angebot", true, "");
+        assert!(german.contains("OUTPUT LANGUAGE: German."));
     }
 }

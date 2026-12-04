@@ -1,5 +1,5 @@
 //! Pure-Rust (zero `unsafe`) audio, Ogg Opus voice playback/recording, WSOLA time-stretching,
-//! Deepgram Nova-3 REST transcription & live WebSocket dictation, and optional ADHD transcript formatting.
+//! Deepgram Nova-3 REST transcription & live WebSocket dictation, and optional LLM voice summaries.
 
 pub mod dictation;
 pub mod format;
@@ -25,7 +25,7 @@ pub use dictation::{
 };
 pub use format::{
     DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_OPENROUTER_BASE_URL, DominantLanguage,
-    FORMAT_CACHE_HEADER_V2, FORMAT_CACHE_MAX_BYTES, FORMAT_REQUEST_RING_CAP, FormatCache,
+    FORMAT_CACHE_HEADER_V3, FORMAT_CACHE_MAX_BYTES, FORMAT_REQUEST_RING_CAP, FormatCache,
     FormatCacheKey, FormatError, FormatRequests, TranscriptFormatter, build_format_system_prompt,
     dominant_language, is_refusal, looks_formatted, speaker_instruction,
 };

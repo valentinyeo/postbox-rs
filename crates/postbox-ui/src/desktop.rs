@@ -9975,6 +9975,218 @@ mod desktop_tests {
     }
 
     #[gpui_kit::test]
+    fn m4_summarized_voice_note_leads_with_headline_and_hides_full_transcript(
+        cx: &mut TestAppContext,
+    ) {
+        let data_dir = unique_desktop_test_dir("m4_voice_summary");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let pcm: Vec<i16> = (0..24_000)
+            .map(|i| {
+                ((2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 48_000.0).sin() * 12_000.0)
+                    as i16
+            })
+            .collect();
+        let ogg_bytes = postbox_audio::encode_voice_note(&pcm).unwrap().ogg_bytes;
+
+        let mut ctx = seeded_launch_ctx();
+        ctx.data_dir = data_dir.clone();
+        let alice_key = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
+        for (id, ts) in [
+            ("v_sum", "2026-11-27T11:00:00Z"),
+            ("v_plain", "2026-11-27T11:01:00Z"),
+        ] {
+            ctx.store
+                .upsert_message(&Message {
+                    chat: alice_key.clone(),
+                    msg_id: id.into(),
+                    sender_id: "alice".into(),
+                    sender_name: "Alice".into(),
+                    from_me: false,
+                    ts: ts.into(),
+                    body: String::new(),
+                    reply_to_id: None,
+                    reply_broadcast: false,
+                    media_kind: Some(postbox_core::MediaKind::Voice),
+                    mime_type: Some("audio/ogg".into()),
+                    filename: Some(format!("{id}.ogg")),
+                    file_size: Some(ogg_bytes.len() as u64),
+                    reactions: vec![],
+                    read_status: ReadStatus::None,
+                    deleted: false,
+                })
+                .unwrap();
+        }
+        let raw_text = "so about the Berlin offer we need to confirm by Friday ".repeat(8);
+        let plain_text = "Short raw note.";
+
+        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            shell.update(cx, |this, cx| {
+                for id in ["v_sum", "v_plain"] {
+                    let path = data_dir.join(format!("{id}.ogg"));
+                    std::fs::write(&path, &ogg_bytes).unwrap();
+                    this.vm.apply_sync_event(SyncEvent::MediaDownloaded {
+                        chat: alice_key.clone(),
+                        msg_id: id.into(),
+                        path,
+                        mime_type: "audio/ogg".into(),
+                        sha256: format!("sha-{id}"),
+                    });
+                }
+                this.vm
+                    .m4
+                    .voice_durations
+                    .insert((alice_key.clone(), "v_sum".to_owned()), 154_000);
+                for (id, raw, formatted) in [
+                    (
+                        "v_sum",
+                        raw_text.as_str(),
+                        "Confirm the Berlin offer by Friday\n- 4,200 EUR net\n- Ada books the van",
+                    ),
+                    ("v_plain", plain_text, "1. Legacy numbered essay"),
+                ] {
+                    this.vm.apply_sync_event(SyncEvent::TranscriptReady {
+                        chat: alice_key.clone(),
+                        msg_id: id.into(),
+                        sha256: format!("sha-{id}"),
+                        raw_text: raw.to_owned(),
+                        formatted_text: Some(formatted.to_owned()),
+                        language: "en".into(),
+                    });
+                }
+                this.sync_after_vm_change(window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let (sum_ix, plain_ix, sum_msg_ix) = cx.update(|cx| {
+            let vm = &shell.read(cx).vm;
+            let sum_msg_ix = vm.messages.iter().position(|m| m.msg_id == "v_sum");
+            (
+                row_ix(vm.timeline_items(), "v_sum"),
+                row_ix(vm.timeline_items(), "v_plain"),
+                sum_msg_ix.unwrap(),
+            )
+        });
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // Summary leads, above the player, in a wider bubble; the full transcript waits.
+            let headline = window.find(format!("msg-voice-summary-headline-{sum_ix}"));
+            let play = window.find(format!("msg-voice-play-{sum_ix}")).bounds();
+            assert!(headline.bounds().bottom() <= play.top());
+            assert!(
+                window
+                    .try_find(format!("msg-voice-summary-{sum_ix}"))
+                    .is_some()
+            );
+            assert!(
+                window
+                    .try_find(format!("msg-transcript-body-{sum_ix}"))
+                    .is_none()
+            );
+            assert_eq!(
+                window
+                    .find(format!("msg-transcript-toggle-{sum_ix}"))
+                    .label(),
+                Some("Show full transcript (2:34)")
+            );
+            let width = |ix: usize| window.find(format!("msg-voice-{ix}")).bounds().size.width;
+            assert!(
+                width(sum_ix) > width(plain_ix),
+                "the summary widens the bubble"
+            );
+
+            // A legacy essay is no summary: the raw transcript sits right under the player.
+            assert!(
+                window
+                    .try_find(format!("msg-voice-summary-{plain_ix}"))
+                    .is_none()
+            );
+            let plain_play = window.find(format!("msg-voice-play-{plain_ix}")).bounds();
+            let plain_body = window
+                .find(format!("msg-transcript-body-{plain_ix}"))
+                .bounds();
+            assert!(plain_play.bottom() <= plain_body.top());
+        })
+        .unwrap();
+
+        // Right-click Copy copies the verbatim transcript, never the summary.
+        right_click_message(cx, handle, &shell, "v_sum");
+        click_message_menu_item(cx, handle, "msg-menu-copy");
+        cx.update(|cx| {
+            let clip = cx
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .unwrap_or_default();
+            assert_eq!(clip, raw_text);
+        });
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(format!("msg-transcript-toggle-{sum_ix}"), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // Expanded: the verbatim transcript renders under the toggle, below the player.
+            assert!(
+                shell
+                    .read(cx)
+                    .vm
+                    .is_transcript_expanded(&alice_key, "v_sum")
+            );
+            assert_eq!(
+                window
+                    .find(format!("msg-transcript-toggle-{sum_ix}"))
+                    .label(),
+                Some("Hide full transcript")
+            );
+            let play = window.find(format!("msg-voice-play-{sum_ix}")).bounds();
+            let body = window
+                .find(format!("msg-transcript-body-{sum_ix}"))
+                .bounds();
+            assert!(play.bottom() <= body.top());
+            window.click(format!("msg-transcript-toggle-{sum_ix}"), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find(format!("msg-transcript-body-{sum_ix}"))
+                    .is_none()
+            );
+            // Ctrl+T on the selected note opens it again.
+            shell.update(cx, |this, cx| {
+                this.vm.select_message_index(sum_msg_ix);
+                this.sync_after_vm_change(window, cx);
+            });
+            window.render_frame(cx);
+            window.press("ctrl-t", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find(format!("msg-transcript-body-{sum_ix}"))
+                    .is_some()
+            );
+        })
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[gpui_kit::test]
     fn m4_voice_bar_controls_work_from_another_chat(cx: &mut TestAppContext) {
         use postbox_core::voice::VoicePlaybackStatus;
 

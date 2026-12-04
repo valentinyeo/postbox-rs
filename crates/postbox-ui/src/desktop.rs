@@ -2749,8 +2749,7 @@ impl PostboxShell {
                     content_children.push(media_el);
                 }
 
-                if !body_text.is_empty()
-                    && !should_hide_media_placeholder_body(message, &body_text)
+                if !body_text.is_empty() && !should_hide_media_placeholder_body(message, &body_text)
                 {
                     content_children.push(
                         div()
@@ -3709,7 +3708,7 @@ impl PostboxShell {
                 HeaderButtonSpec {
                     id: SharedString::from("thread-close-btn"),
                     label: "Close thread".to_owned(),
-                    icon: gpui_kit::component::IconName::X,
+                    icon: gpui_kit::component::IconName::Close,
                 },
                 cx,
                 |this, window, cx| {

@@ -1,5 +1,8 @@
 use crate::sync_bridge::HubConnectionStatus;
 use postbox_core::dictation::DictationLanguage;
+use postbox_core::hibernate::{
+    HibernateTarget, format_wake_time, hibernate_presets, parse_hibernate_time,
+};
 use postbox_core::voice::AudioDeviceInfo;
 use postbox_core::{Account, Chat, ChatKey, FontScale, Message, Provider, ThemeChoice};
 use postbox_store::SearchHit;
@@ -11,6 +14,8 @@ pub enum PaletteMode {
     SearchChats,
     SortViews,
     Links,
+    /// PORU-59: pick when a hibernated chat or workspace wakes up.
+    HibernateTime,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,7 +48,9 @@ pub enum PaletteCommand {
     PickMention,
     SetReplyStyleSlack(bool),
     ToggleArchivedOnlyView,
-    ArchiveOrUnarchiveSelected { expected_archived: bool },
+    ArchiveOrUnarchiveSelected {
+        expected_archived: bool,
+    },
     KeepSelectedArchived,
     UndoArchive,
     ReplyToSelected,
@@ -76,6 +83,21 @@ pub enum PaletteCommand {
     CheckForUpdates,
     RestartToUpdate,
     Quit,
+    /// PORU-59: opens the wake-time picker for the selected chat.
+    HibernateSelectedChat,
+    /// PORU-59: opens the wake-time picker for every chat of one connected account.
+    HibernateWorkspace {
+        provider: Provider,
+        account: String,
+        label: String,
+    },
+    /// PORU-59: wakes a hibernated chat or workspace before its time.
+    WakeHibernated {
+        target: HibernateTarget,
+        label: String,
+    },
+    /// PORU-59: the sidebar lists only hibernated chats, or goes back to the inbox.
+    ToggleHibernatedOnlyView,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,6 +118,10 @@ pub enum PaletteEntryKind {
     Link {
         target: String,
     },
+    /// PORU-59: one wake time in the hibernate picker.
+    HibernateOption {
+        wake_at_unix: i64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +131,7 @@ pub enum PaletteGroupKind {
     Commands,
     Views,
     Links,
+    Hibernate,
 }
 
 impl PaletteGroupKind {
@@ -115,6 +142,7 @@ impl PaletteGroupKind {
             Self::Commands => "Commands",
             Self::Views => "Account views (Ctrl+Up / Ctrl+Down to reorder)",
             Self::Links => "Links & attachments",
+            Self::Hibernate => "Hibernate until",
         }
     }
 }
@@ -135,6 +163,15 @@ fn command_search_aliases(kind: &PaletteEntryKind) -> &'static [&'static str] {
     match kind {
         PaletteEntryKind::Command(PaletteCommand::KeepSelectedArchived) => {
             &["Archive forever", "Keep archived"]
+        }
+        PaletteEntryKind::Command(PaletteCommand::HibernateSelectedChat) => {
+            &["Hibernate channel", "Snooze chat", "Snooze channel"]
+        }
+        PaletteEntryKind::Command(PaletteCommand::HibernateWorkspace { .. }) => {
+            &["Hibernate channel", "Hibernate slack", "Snooze workspace"]
+        }
+        PaletteEntryKind::Command(PaletteCommand::WakeHibernated { .. }) => {
+            &["Unhibernate", "Unsnooze", "Wake"]
         }
         _ => &[],
     }
@@ -187,6 +224,9 @@ impl PaletteState {
             PaletteMode::SearchChats => "Search chats and messages...",
             PaletteMode::SortViews => "Reorder account views (Ctrl+Up / Ctrl+Down)...",
             PaletteMode::Links => "Filter links & attachments...",
+            PaletteMode::HibernateTime => {
+                "Hibernate until... (mon 9am, 2h, tomorrow 8:30, 2026-12-14)"
+            }
         }
     }
 
@@ -825,6 +865,105 @@ pub fn build_palette_items(ctx: &PaletteCatalogContext<'_>) -> Vec<PaletteEntry>
     items
 }
 
+/// PORU-59: one hibernated chat or workspace the palette offers to wake.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HibernatedEntry {
+    pub target: HibernateTarget,
+    pub label: String,
+    /// `Mon 09:00`, from `format_wake_time`.
+    pub wake_label: String,
+}
+
+/// PORU-59: the `Ctrl+K` commands that hibernate the open chat or a workspace, wake one early,
+/// or list only hibernated chats.
+pub fn hibernate_commands(
+    selected_chat: Option<&Chat>,
+    accounts: &[Account],
+    hibernated: &[HibernatedEntry],
+    show_hibernated_only: bool,
+) -> Vec<PaletteEntry> {
+    let mut items = Vec::with_capacity(accounts.len() + hibernated.len() + 2);
+    if let Some(chat) = selected_chat {
+        items.push(cmd_entry(
+            format!("Hibernate chat: {}", chat.title),
+            None,
+            PaletteCommand::HibernateSelectedChat,
+        ));
+    }
+    for account in accounts {
+        let cmd = PaletteCommand::HibernateWorkspace {
+            provider: account.provider,
+            account: account.account_id.clone(),
+            label: account.label.clone(),
+        };
+        let label = format!("Hibernate workspace: {}", account.label);
+        items.push(cmd_entry(label, None, cmd));
+    }
+    for entry in hibernated {
+        let cmd = PaletteCommand::WakeHibernated {
+            target: entry.target.clone(),
+            label: entry.label.clone(),
+        };
+        let (name, wake) = (&entry.label, &entry.wake_label);
+        let label = format!("Wake {name} (hibernated until {wake})");
+        items.push(cmd_entry(label, None, cmd));
+    }
+    if show_hibernated_only || !hibernated.is_empty() {
+        let label = if show_hibernated_only {
+            "Show inbox chats (leave hibernated)"
+        } else {
+            "Show hibernated chats"
+        };
+        items.push(cmd_entry(
+            label,
+            None,
+            PaletteCommand::ToggleHibernatedOnlyView,
+        ));
+    }
+    items
+}
+
+/// PORU-59: the wake-time picker. Typed text that parses as a time comes first as
+/// `Custom: <wake>`, then the presets the text matches (all of them for empty text).
+pub fn hibernate_time_entries(
+    query: &str,
+    now_unix: i64,
+    tz_offset_secs: i32,
+) -> Vec<PaletteEntry> {
+    let trimmed = query.trim();
+    let mut items = Vec::with_capacity(8);
+    if let Some(wake_at_unix) = parse_hibernate_time(trimmed, now_unix, tz_offset_secs) {
+        let wake = format_wake_time(wake_at_unix, now_unix, tz_offset_secs);
+        items.push(PaletteEntry {
+            label: format!("Custom: {wake}"),
+            subtitle: None,
+            shortcut: None,
+            group: PaletteGroupKind::Hibernate,
+            kind: PaletteEntryKind::HibernateOption { wake_at_unix },
+            score: 0,
+        });
+    }
+    for preset in hibernate_presets(now_unix, tz_offset_secs) {
+        let matches = trimmed.is_empty()
+            || fuzzy_score(&preset.label, trimmed).is_some()
+            || fuzzy_score(&preset.subtitle, trimmed).is_some();
+        if !matches {
+            continue;
+        }
+        items.push(PaletteEntry {
+            label: preset.label,
+            subtitle: Some(preset.subtitle),
+            shortcut: None,
+            group: PaletteGroupKind::Hibernate,
+            kind: PaletteEntryKind::HibernateOption {
+                wake_at_unix: preset.wake_at_unix,
+            },
+            score: 0,
+        });
+    }
+    items
+}
+
 fn chat_matches_query(chat: &Chat, query_lower: &str) -> Option<i32> {
     let quality = chat_name_quality(&chat.title, query_lower);
     if quality > 0 {
@@ -905,6 +1044,9 @@ pub fn filter_palette(input: PaletteFilterInput<'_>) -> Vec<PaletteEntry> {
                 score: 0,
             })
             .collect(),
+
+        // Built by `hibernate_time_entries`, which knows the clock.
+        PaletteMode::HibernateTime => Vec::new(),
 
         PaletteMode::Normal if trimmed.is_empty() => {
             let mut out = commands.to_vec();
@@ -1390,5 +1532,140 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e.kind, PaletteEntryKind::Chat { archived: true, .. }))
         );
+    }
+
+    fn slack_account(account_id: &str, label: &str) -> Account {
+        Account {
+            provider: Provider::Slack,
+            account_id: account_id.into(),
+            label: label.into(),
+            state: "connected".into(),
+            sort_order: 1,
+            last_event_at: None,
+        }
+    }
+
+    #[test]
+    fn hibernate_inne_surfaces_the_workspace_command_first() {
+        let hub_status = HubConnectionStatus::Connected {
+            url: "https://hub.example".into(),
+            last_event_id: Some(1),
+        };
+        let accounts = vec![
+            slack_account("T1", "Acme Slack"),
+            slack_account("T2", "innebyferal.slack.com"),
+        ];
+        let chat = test_chat("c1", "Alice", false);
+        let mut commands = build_palette_items(&catalog_ctx(&hub_status));
+        commands.extend(hibernate_commands(Some(&chat), &accounts, &[], false));
+
+        let results = filter_palette(PaletteFilterInput {
+            mode: PaletteMode::Normal,
+            query: "hibernate inne",
+            commands: &commands,
+            visible_chats: &[],
+            archived_chats: &[],
+            fts_hits: &[],
+            accounts: &accounts,
+            links: &[],
+        });
+        let top = &results[0];
+        assert_eq!(top.label, "Hibernate workspace: innebyferal.slack.com");
+        let expected = PaletteCommand::HibernateWorkspace {
+            provider: Provider::Slack,
+            account: "T2".into(),
+            label: "innebyferal.slack.com".into(),
+        };
+        assert_eq!(top.kind, PaletteEntryKind::Command(expected));
+
+        let wanted = PaletteEntryKind::Command(PaletteCommand::HibernateSelectedChat);
+        for query in ["snooze chat", "snooze channel", "hibernate channel"] {
+            let results = filter_palette(PaletteFilterInput {
+                mode: PaletteMode::Normal,
+                query,
+                commands: &commands,
+                visible_chats: &[],
+                archived_chats: &[],
+                fts_hits: &[],
+                accounts: &accounts,
+                links: &[],
+            });
+            assert!(results.iter().any(|e| e.kind == wanted), "{query}");
+        }
+    }
+
+    #[test]
+    fn hibernate_picker_lists_presets_and_puts_a_parsed_custom_time_first() {
+        // Friday 2026-12-04 15:00 UTC: Monday morning leads the presets.
+        let friday = 1_796_396_400;
+        let presets = hibernate_time_entries("", friday, 0);
+        assert_eq!(presets[0].label, "Monday morning");
+        assert_eq!(presets[0].subtitle.as_deref(), Some("Mon 09:00"));
+        let group = PaletteGroupKind::Hibernate;
+        assert!(presets.iter().all(|e| e.group == group));
+        let monday_nine = PaletteEntryKind::HibernateOption {
+            wake_at_unix: 1_796_634_000,
+        };
+        assert_eq!(presets[0].kind, monday_nine);
+
+        let typed = hibernate_time_entries("monday", friday, 0);
+        assert_eq!(typed[0].label, "Custom: Mon 09:00");
+        assert_eq!(typed[0].kind, monday_nine);
+        assert_eq!(typed[1].label, "Monday morning");
+
+        let custom = hibernate_time_entries("tue 14:30", friday, 0);
+        assert_eq!(custom[0].label, "Custom: Tue 14:30");
+        assert!(hibernate_time_entries("zzz", friday, 0).is_empty());
+
+        let state = PaletteState {
+            mode: PaletteMode::HibernateTime,
+            ..Default::default()
+        };
+        assert!(state.placeholder().starts_with("Hibernate until"));
+        assert_eq!(PaletteGroupKind::Hibernate.heading(), "Hibernate until");
+    }
+
+    #[test]
+    fn hibernated_targets_offer_wake_and_the_hibernated_view() {
+        let target = HibernateTarget::Workspace {
+            provider: Provider::Slack,
+            account: "T2".into(),
+        };
+        let hibernated = vec![HibernatedEntry {
+            target: target.clone(),
+            label: "innebyferal.slack.com".into(),
+            wake_label: "Mon 09:00".into(),
+        }];
+        let items = hibernate_commands(None, &[], &hibernated, false);
+        let labels: Vec<&str> = items.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "Wake innebyferal.slack.com (hibernated until Mon 09:00)",
+                "Show hibernated chats",
+            ]
+        );
+        let wake = PaletteCommand::WakeHibernated {
+            target,
+            label: "innebyferal.slack.com".into(),
+        };
+        assert_eq!(items[0].kind, PaletteEntryKind::Command(wake));
+        for query in ["unhibernate", "unsnooze", "wake"] {
+            let results = filter_palette(PaletteFilterInput {
+                mode: PaletteMode::Normal,
+                query,
+                commands: &items,
+                visible_chats: &[],
+                archived_chats: &[],
+                fts_hits: &[],
+                accounts: &[],
+                links: &[],
+            });
+            assert_eq!(results[0].kind, items[0].kind, "{query}");
+        }
+
+        let leaving = hibernate_commands(None, &[], &[], true);
+        assert_eq!(leaving[0].label, "Show inbox chats (leave hibernated)");
+        assert!(hibernate_commands(None, &[], &[], false).is_empty());
     }
 }

@@ -13,7 +13,7 @@ use crate::timeline::{
 };
 use crate::viewmodel::{FocusTarget, PostboxLaunchContext, PostboxViewModel, SidebarChatRow};
 use crate::{BASE_FONT_PX, FONT_MONO, FONT_SANS, scaled_px};
-use gpui_kit::assets::AllAssets;
+use gpui_kit::assets::{AllAssets, IconName};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::base::actions::Cancel;
 use gpui_kit::component::checkbox::Checkbox;
@@ -808,6 +808,8 @@ pub struct PostboxShell {
     composer_dirty_for_undo: bool,
     /// Open chat and archive undo depth `composer_dirty_for_undo` was last reset for.
     composer_undo_scope: (Option<ChatKey>, usize),
+    pub(crate) hibernation_wake_task: Option<Task<()>>,
+    hibernation_wake_at: Option<i64>,
     pub(crate) reaction_retry_task: Option<Task<()>>,
     pub(crate) reaction_retry_deadline_ms: Option<u64>,
     sync_cmd_tx: Option<async_channel::Sender<SyncCommand>>,
@@ -1098,6 +1100,8 @@ impl PostboxShell {
                 }
                 cx.notify();
             } else {
+                this.vm.wake_due_hibernations();
+                this.sync_after_vm_change(window, cx);
                 this.maybe_check_updates_on_focus(cx);
                 this.refresh_visible_gpu_textures(window, cx);
                 this.sync_gif_animation_timer(window, cx);
@@ -1186,6 +1190,8 @@ impl PostboxShell {
             applying_dictation_sync: false,
             composer_dirty_for_undo: false,
             composer_undo_scope: (None, 0),
+            hibernation_wake_task: None,
+            hibernation_wake_at: None,
             reaction_retry_task: None,
             reaction_retry_deadline_ms: None,
             sync_cmd_tx,
@@ -1213,6 +1219,7 @@ impl PostboxShell {
         };
         shell.refresh_visible_gpu_textures(window, cx);
         shell.sync_reaction_retry_timer(window, cx);
+        shell.sync_hibernation_wake_timer(window, cx);
         shell
     }
 
@@ -1255,6 +1262,33 @@ impl PostboxShell {
             },
         );
         self.reaction_retry_task = Some(task);
+    }
+
+    fn sync_hibernation_wake_timer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let wake_at = self.vm.next_hibernation_wake_at();
+        if self.hibernation_wake_task.is_some() && self.hibernation_wake_at == wake_at {
+            return;
+        }
+        self.hibernation_wake_task = None;
+        self.hibernation_wake_at = wake_at;
+        let Some(wake_at) = wake_at else {
+            return;
+        };
+        // Recheck the wall clock hourly so sleep and clock changes cannot defer a multi-day wake.
+        let delay_secs = wake_at.saturating_sub(self.vm.hibernate_now()).clamp(0, 3_600) as u64;
+        self.hibernation_wake_task = Some(cx.spawn_in(
+            window,
+            async move |this: WeakEntity<PostboxShell>, cx: &mut AsyncWindowContext| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(delay_secs))
+                    .await;
+                let _ = this.update_in(cx, |shell, window, cx| {
+                    shell.hibernation_wake_task = None;
+                    shell.vm.wake_due_hibernations();
+                    shell.sync_after_vm_change(window, cx);
+                });
+            },
+        ));
     }
 
     pub fn view_model(&self) -> &PostboxViewModel {
@@ -1423,6 +1457,15 @@ impl PostboxShell {
             }
         }
 
+        if self.vm.palette_open()
+            && self.vm.palette_mode() == PaletteMode::HibernateTime
+            && self.palette_state.read(cx).query(cx).as_ref() != self.vm.palette_query()
+        {
+            let query = self.vm.palette_query().to_owned();
+            self.palette_state.update(cx, |state, cx| {
+                state.set_query(query, window, cx);
+            });
+        }
         self.sync_sidebar_cache();
         if let Some(sel) = self.vm.selected_chat_idx() {
             self.sidebar_scroll
@@ -1548,6 +1591,7 @@ impl PostboxShell {
         self.sync_video_player_timer(window, cx);
         self.sync_dictation_meter_timer(window, cx);
         self.sync_reaction_retry_timer(window, cx);
+        self.sync_hibernation_wake_timer(window, cx);
         self.sync_focus(window, cx);
 
         let title = self.vm.window_title();
@@ -1590,6 +1634,9 @@ impl PostboxShell {
             PaletteMode::SearchChats => self.vm.open_search_palette(),
             PaletteMode::SortViews => self.vm.open_sort_views_palette(),
             PaletteMode::Links => self.vm.open_links_palette(),
+            PaletteMode::HibernateTime => {
+                self.vm.hibernate_selected_chat();
+            }
         }
         self.palette_state.update(cx, |state, cx| {
             state.set_query("", window, cx);
@@ -1955,6 +2002,16 @@ impl PostboxShell {
             } else {
                 p.muted_foreground
             }));
+        let hibernated = self.vm.accounts().iter().any(|account| {
+            account.view_key() == key
+                && self
+                    .vm
+                    .hibernation_for_account(account.provider, &account.account_id)
+                    .is_some()
+        });
+        if hibernated {
+            circle = circle.opacity(0.55);
+        }
         match icon {
             Some(icon) => {
                 circle = circle.child(icon);
@@ -4035,6 +4092,25 @@ impl PostboxShell {
             cx,
         ));
 
+        let hibernated = self.vm.is_chat_hibernated(&key);
+        items.push(self.render_chat_menu_item(
+            p,
+            ChatMenuItem {
+                id: "chat-menu-hibernate",
+                label: if hibernated { "Wake now" } else { "Hibernate..." },
+                shortcut: None,
+                dimmed: false,
+            },
+            move |this| {
+                if hibernated {
+                    this.vm.wake_chat(&key);
+                } else {
+                    this.vm.open_hibernate_picker_for_chat(&key);
+                }
+            },
+            cx,
+        ));
+
         let bulk_count = self.vm.bulk_selected_count();
         let item_count = items.len() + usize::from(bulk_count > 0);
         let position = clamp_chat_menu_position(menu.position, item_count, window.viewport_size());
@@ -4099,6 +4175,7 @@ impl PostboxShell {
         let shell_select = cx.entity();
         let shell_confirm = cx.entity();
         let links_mode = self.vm.palette_mode() == PaletteMode::Links;
+        let hibernate_mode = self.vm.palette_mode() == PaletteMode::HibernateTime;
 
         let mut cmd = Command::new(&self.palette_state)
             .bordered(false)
@@ -4130,7 +4207,12 @@ impl PostboxShell {
                     group = group.item(self.render_open_palette_item(&entry, p));
                     continue;
                 }
-                let label = if let Some(shortcut) = &entry.shortcut {
+                let label = if hibernate_mode {
+                    match entry.subtitle {
+                        Some(wake) => format!("{}  ({wake})", entry.label),
+                        None => entry.label,
+                    }
+                } else if let Some(shortcut) = &entry.shortcut {
                     format!("{}  [{}]", entry.label, shortcut)
                 } else {
                     entry.label
@@ -4439,6 +4521,36 @@ impl Render for PostboxShell {
             .flex()
             .flex_col()
             .child(self.render_sidebar_header(&p, cx));
+
+        if let Some(rule) = self.vm.active_view_hibernation() {
+            let wake = self.vm.hibernation_wake_label(rule);
+            sidebar_pane = sidebar_pane.child(
+                div()
+                    .id("hibernated-workspace-banner")
+                    .test_support()
+                    .px_3()
+                    .py_2()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(TYPE_LABEL_PX))
+                    .text_color(rgb(p.muted_foreground))
+                    .child(gpui_kit::component::Icon::new(IconName::Moon))
+                    .child(format!("Hibernated until {wake}"))
+                    .child(
+                        div()
+                            .id("hibernated-wake-now-btn")
+                            .test_support()
+                            .aria_label("Wake now")
+                            .cursor_pointer()
+                            .child("Wake now")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.vm.wake_active_view();
+                                this.sync_after_vm_change(window, cx);
+                            })),
+                    ),
+            );
+        }
 
         // Compact inline bulk-archive banner shown ONLY while Ctrl+A selection is active (zero permanent toolbar).
         if bulk_count > 0 {
@@ -6677,6 +6789,206 @@ mod desktop_tests {
             assert!(window.try_find("ctrl-badge-1").is_none());
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn hibernate_workspace_from_ctrl_k_stays_silent_and_wakes_on_timer(cx: &mut TestAppContext) {
+        const FRIDAY: i64 = 1_796_396_400;
+        const MONDAY: i64 = 1_796_634_000;
+        let ctx = seeded_launch_ctx();
+        ctx.store
+            .upsert_account(&Account {
+                provider: Provider::Slack,
+                account_id: "T1".into(),
+                label: "innebyferal.slack.com".into(),
+                state: "connected".into(),
+                sort_order: 2,
+                last_event_at: None,
+            })
+            .unwrap();
+        let key = ChatKey::new(Provider::Slack, "T1", "slack:T1:C-bob");
+        let mut message = ctx.store.get_message(&key, "1700.1").unwrap().unwrap();
+        message.from_me = false;
+        let notifier = postbox_platform::MemoryPlatform::default();
+        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, _cx| this.vm.set_hibernate_clock(FRIDAY, 0));
+            window.render_frame(cx);
+            window.press("ctrl-k", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.input("hibernate inne", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                shell.read(cx).vm.palette_entries()[0].label,
+                "Hibernate workspace: innebyferal.slack.com"
+            );
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let vm = &shell.read(cx).vm;
+            assert_eq!(vm.palette_mode(), PaletteMode::HibernateTime);
+            assert!(vm.palette_query().is_empty());
+            assert!(vm.palette_placeholder().contains("innebyferal.slack.com"));
+            assert_eq!(vm.palette_entries()[0].label, "Monday morning");
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, _cx| {
+                assert!(!this.vm.palette_open());
+                assert!(this.vm.chats().iter().all(|chat| chat.key != key));
+                assert!(!this.vm.notify_incoming(&message, FRIDAY + 1, false, &notifier));
+                assert_eq!(notifier.notification_count(), 0);
+                assert!(this.hibernation_wake_task.is_some());
+                let saved = this.vm.store().list_active_hibernations(FRIDAY).unwrap();
+                assert_eq!(saved[0].wake_at_unix, MONDAY);
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("hibernated-workspace-banner").is_none());
+        })
+        .unwrap();
+
+        // Each hourly chunk must rearm, not wake a multi-day hibernation early.
+        for hour in 1..=66 {
+            cx.update(|cx| {
+                shell.update(cx, |this, _cx| {
+                    this.vm.set_hibernate_clock(FRIDAY + hour * 3_600, 0);
+                });
+            });
+            cx.background_executor
+                .advance_clock(std::time::Duration::from_secs(3_600));
+            cx.run_until_parked();
+            cx.update(|cx| {
+                let this = shell.read(cx);
+                assert_eq!(this.vm.hibernations().is_empty(), hour == 66);
+                assert_eq!(this.hibernation_wake_task.is_none(), hour == 66);
+            });
+        }
+        cx.update(|cx| {
+            shell.update(cx, |this, _cx| {
+                assert!(this.vm.chats().iter().any(|chat| chat.key == key));
+                assert!(this.vm.notify_incoming(&message, MONDAY + 1, false, &notifier));
+                assert_eq!(notifier.notification_count(), 1);
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn hibernated_workspace_banner_and_chat_menu_wake_early(cx: &mut TestAppContext) {
+        let (handle, shell) = open_shell(cx);
+        let key = ChatKey::new(Provider::Slack, "T1", "slack:T1:C-bob");
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                this.vm.set_hibernate_clock(1_796_396_400, 0);
+                let target = postbox_core::hibernate::HibernateTarget::Workspace {
+                    provider: Provider::Slack,
+                    account: "T1".into(),
+                };
+                assert!(this.vm.hibernate_target(target, "Acme Slack".into(), 1_796_634_000));
+                assert!(this.vm.switch_to_view_key("slack:T1"));
+                this.sync_after_vm_change(window, cx);
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("hibernated-workspace-banner").is_some());
+            assert!(window.try_find("hibernated-wake-now-btn").is_some());
+            window.click("hibernated-wake-now-btn", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("hibernated-workspace-banner").is_none());
+            assert!(shell.read(cx).hibernation_wake_task.is_none());
+            window.right_click("chat-row-0", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(menu_label(window, "chat-menu-hibernate"), "Hibernate...");
+            window.click("chat-menu-hibernate", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(shell.read(cx).vm.palette_mode(), PaletteMode::HibernateTime);
+            window.input("4h", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(shell.read(cx).vm.palette_entries()[0].label, "Custom: Today 19:00");
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(shell.read(cx).vm.is_chat_hibernated(&key));
+            window.right_click("chat-row-0", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(menu_label(window, "chat-menu-hibernate"), "Wake now");
+            window.click("chat-menu-hibernate", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(!shell.read(cx).vm.is_chat_hibernated(&key));
+            assert!(shell.read(cx).hibernation_wake_task.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn focusing_the_window_prunes_hibernations_after_sleep(cx: &mut TestAppContext) {
+        let (handle, shell) = open_shell(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.activate_window();
+            shell.update(cx, |this, cx| {
+                this.vm.set_hibernate_clock(1_796_396_400, 0);
+                let target = postbox_core::hibernate::HibernateTarget::Workspace {
+                    provider: Provider::Slack,
+                    account: "T1".into(),
+                };
+                assert!(this.vm.hibernate_target(target, "Acme Slack".into(), 1_796_634_000));
+                this.sync_after_vm_change(window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let mut visual = gpui_kit::VisualTestContext::from_window(handle.into(), cx);
+        visual.deactivate_window();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, _cx| this.vm.set_hibernate_clock(1_796_634_000, 0));
+            window.activate_window();
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let this = shell.read(cx);
+            assert!(this.vm.hibernations().is_empty());
+            assert!(this.hibernation_wake_task.is_none());
+            assert!(this.vm.store().list_active_hibernations(0).unwrap().is_empty());
+            assert!(this.vm.chats().iter().any(|chat| chat.key.provider == Provider::Slack));
+        });
     }
 
     #[gpui_kit::test]
@@ -11138,6 +11450,7 @@ mod desktop_tests {
             "chat-menu-pin",
             "chat-menu-archive",
             "chat-menu-archive-forever",
+            "chat-menu-hibernate",
         ]
         .iter()
         .map(|id| menu_label(window, id))
@@ -11159,7 +11472,7 @@ mod desktop_tests {
             );
             assert_eq!(
                 menu_labels(window),
-                "Pin chat to top | Archive | Archive forever",
+                "Pin chat to top | Archive | Archive forever | Hibernate...",
                 "the menu offers pin, archive and archive forever"
             );
             let menu = window.find("chat-context-menu").bounds();

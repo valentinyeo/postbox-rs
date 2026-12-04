@@ -1,5 +1,6 @@
 use crate::{SETTING_VIEW_ORDER, Store, StoreError};
 use postbox_core::archive::{ArchiveEntry, ArchiveTable, PendingArchiveIntent};
+use postbox_core::hibernate::{HibernateRule, HibernateTarget};
 use postbox_core::read::{
     MAX_PENDING_READS, PendingReadEntry, PendingReadQueue, ReadState, ReadWatermark,
 };
@@ -8,6 +9,19 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use std::collections::HashMap;
 
 pub const MAX_PINS: usize = 16;
+/// Widest real UTC offset (`+14:00`), so a broken `localtime` cannot skew wake times by days.
+const MAX_TZ_OFFSET_SECS: i64 = 14 * 3_600;
+
+/// Rebuilds a stored hibernation target; `None` for a row this build does not understand.
+fn stored_hibernate_target(
+    kind: &str,
+    provider: &str,
+    account: &str,
+    chat_id: &str,
+) -> Option<HibernateTarget> {
+    let provider = Provider::parse(provider)?;
+    HibernateTarget::from_parts(kind, provider, account, chat_id)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingArchiveRow {
@@ -643,5 +657,206 @@ impl Store {
             params![provider.as_str(), account, name],
         )?;
         Ok(())
+    }
+
+    // ── Hibernations (PORU-59) ───────────────────────────────────────────
+
+    /// Saves the hibernation for `rule.target`, replacing an earlier one for the same target.
+    pub fn upsert_hibernation(&self, rule: &HibernateRule) -> Result<(), StoreError> {
+        let target = &rule.target;
+        self.conn.execute(
+            r#"
+            INSERT INTO hibernations (
+                target_key, kind, provider, account_id, chat_id,
+                wake_at_unix, created_at_unix, label
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(target_key) DO UPDATE SET
+                wake_at_unix = excluded.wake_at_unix,
+                created_at_unix = excluded.created_at_unix,
+                label = excluded.label
+            "#,
+            params![
+                target.storage_key(),
+                target.kind(),
+                target.provider().as_str(),
+                target.account(),
+                target.chat_id(),
+                rule.wake_at_unix,
+                rule.created_at_unix,
+                rule.label,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Wakes `target` early. Returns whether a hibernation was removed.
+    pub fn delete_hibernation(&self, target: &HibernateTarget) -> Result<bool, StoreError> {
+        let removed = self.conn.execute(
+            "DELETE FROM hibernations WHERE target_key = ?1",
+            params![target.storage_key()],
+        )?;
+        Ok(removed > 0)
+    }
+
+    /// Hibernations still in force at `now_unix`, soonest wake first.
+    pub fn list_active_hibernations(
+        &self,
+        now_unix: i64,
+    ) -> Result<Vec<HibernateRule>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT kind, provider, account_id, chat_id, wake_at_unix, created_at_unix, label
+            FROM hibernations
+            WHERE wake_at_unix > ?1
+            ORDER BY wake_at_unix ASC, target_key ASC
+            "#,
+        )?;
+        let rows = stmt.query_map(params![now_unix], |row| {
+            let kind: String = row.get(0)?;
+            let provider: String = row.get(1)?;
+            let account: String = row.get(2)?;
+            let chat_id: String = row.get(3)?;
+            let wake_at_unix: i64 = row.get(4)?;
+            let created_at_unix: i64 = row.get(5)?;
+            let label: String = row.get(6)?;
+            let target = stored_hibernate_target(&kind, &provider, &account, &chat_id);
+            Ok(target.map(|target| HibernateRule {
+                target,
+                wake_at_unix,
+                created_at_unix,
+                label,
+            }))
+        })?;
+        let mut rules = Vec::new();
+        for row in rows {
+            if let Some(rule) = row? {
+                rules.push(rule);
+            }
+        }
+        Ok(rules)
+    }
+
+    /// Drops hibernations whose wake time has come. Returns how many woke.
+    pub fn prune_expired_hibernations(&self, now_unix: i64) -> Result<usize, StoreError> {
+        let removed = self.conn.execute(
+            "DELETE FROM hibernations WHERE wake_at_unix <= ?1",
+            params![now_unix],
+        )?;
+        Ok(removed)
+    }
+
+    /// The OS local offset from UTC at `now_unix`, in seconds.
+    ///
+    /// Read through SQLite's `localtime`, so no timezone crate is needed. Falls back to UTC
+    /// when SQLite cannot tell.
+    pub fn local_tz_offset_secs(&self, now_unix: i64) -> Result<i32, StoreError> {
+        let offset: Option<i64> = self.conn.query_row(
+            "SELECT CAST(strftime('%s', datetime(?1, 'unixepoch', 'localtime')) AS INTEGER) - ?1",
+            params![now_unix],
+            |row| row.get(0),
+        )?;
+        let offset = offset.unwrap_or(0);
+        Ok(offset.clamp(-MAX_TZ_OFFSET_SECS, MAX_TZ_OFFSET_SECS) as i32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule(target: HibernateTarget, wake_at_unix: i64, label: &str) -> HibernateRule {
+        HibernateRule {
+            target,
+            wake_at_unix,
+            created_at_unix: 1_000,
+            label: label.to_owned(),
+        }
+    }
+
+    fn engineering() -> HibernateTarget {
+        HibernateTarget::Chat(ChatKey::new(Provider::Slack, "T1", "C-eng"))
+    }
+
+    fn acme() -> HibernateTarget {
+        HibernateTarget::Workspace {
+            provider: Provider::Slack,
+            account: "T1".into(),
+        }
+    }
+
+    #[test]
+    fn hibernations_upsert_list_by_wake_time_and_replace_per_target() {
+        let store = Store::open_in_memory().unwrap();
+        let chat = rule(engineering(), 9_000, "Engineering");
+        let workspace = rule(acme(), 5_000, "Acme Slack");
+        store.upsert_hibernation(&chat).unwrap();
+        store.upsert_hibernation(&workspace).unwrap();
+
+        let active = store.list_active_hibernations(1_000).unwrap();
+        assert_eq!(active, vec![workspace.clone(), chat.clone()]);
+
+        // Hibernating the same chat again moves its wake time instead of adding a row.
+        let sooner = rule(engineering(), 3_000, "Engineering");
+        store.upsert_hibernation(&sooner).unwrap();
+        let active = store.list_active_hibernations(1_000).unwrap();
+        assert_eq!(active, vec![sooner, workspace.clone()]);
+
+        // A rule stops counting at its wake time, before any prune runs.
+        let active = store.list_active_hibernations(3_000).unwrap();
+        assert_eq!(active, vec![workspace]);
+    }
+
+    #[test]
+    fn hibernations_prune_at_wake_time_and_wake_early_on_delete() {
+        let store = Store::open_in_memory().unwrap();
+        let chat = rule(engineering(), 3_000, "Eng");
+        let workspace = rule(acme(), 8_000, "Acme");
+        store.upsert_hibernation(&chat).unwrap();
+        store.upsert_hibernation(&workspace).unwrap();
+
+        assert_eq!(store.prune_expired_hibernations(2_999).unwrap(), 0);
+        assert_eq!(store.prune_expired_hibernations(3_000).unwrap(), 1);
+        let left = store.list_active_hibernations(0).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].target, acme());
+
+        assert!(store.delete_hibernation(&acme()).unwrap());
+        assert!(!store.delete_hibernation(&acme()).unwrap());
+        assert!(store.list_active_hibernations(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn hibernations_survive_a_reopen_and_skip_unknown_rows() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let name = format!("postbox-hibernate-{}-{nanos}.db", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let workspace = rule(acme(), 8_000, "Acme");
+        {
+            let store = Store::open(&path).unwrap();
+            store.upsert_hibernation(&workspace).unwrap();
+            // A row from a newer build with a kind this one does not know is skipped.
+            let sql = "INSERT INTO hibernations VALUES ('x','odd','slack','T1','',9000,1,'')";
+            store.conn.execute(sql, []).unwrap();
+        }
+        let reopened = Store::open(&path).unwrap();
+        let active = reopened.list_active_hibernations(0).unwrap();
+        assert_eq!(active, vec![workspace]);
+        drop(reopened);
+        for suffix in ["", "-wal", "-shm"] {
+            let mut file = path.clone().into_os_string();
+            file.push(suffix);
+            let _ = std::fs::remove_file(file);
+        }
+    }
+
+    #[test]
+    fn local_tz_offset_is_a_real_utc_offset() {
+        let store = Store::open_in_memory().unwrap();
+        let offset = store.local_tz_offset_secs(1_796_342_400).unwrap();
+        assert!((-14 * 3_600..=14 * 3_600).contains(&offset), "{offset}");
+        assert_eq!(offset % 60, 0, "offsets are whole minutes");
     }
 }

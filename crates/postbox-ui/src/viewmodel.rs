@@ -5446,7 +5446,11 @@ mod tests {
             Some("Light mode contrast verified")
         );
         assert_eq!(vm.status_notice(), Some("Message copied"));
-        assert_eq!(vm.selected_message_idx(), None, "copying never selects the row");
+        assert_eq!(
+            vm.selected_message_idx(),
+            None,
+            "copying never selects the row"
+        );
 
         // The same id in another chat is a different message.
         let eng = ChatKey::new(Provider::Slack, "T1", "C-eng");

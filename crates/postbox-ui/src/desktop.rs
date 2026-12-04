@@ -12017,8 +12017,20 @@ mod desktop_tests {
         let chat = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
         let template = ctx.store.get_message(&chat, "m1").unwrap().unwrap();
         for (id, ts, body, from_me, deleted) in [
-            ("mine", "2025-01-15T12:01:00Z", "My confirmed message", true, false),
-            ("local:unsent", "2025-01-15T12:02:00Z", "Still sending", true, false),
+            (
+                "mine",
+                "2025-01-15T12:01:00Z",
+                "My confirmed message",
+                true,
+                false,
+            ),
+            (
+                "local:unsent",
+                "2025-01-15T12:02:00Z",
+                "Still sending",
+                true,
+                false,
+            ),
             ("gone", "2025-01-15T12:03:00Z", "", false, true),
         ] {
             let mut message = template.clone();

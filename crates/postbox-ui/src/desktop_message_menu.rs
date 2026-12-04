@@ -370,7 +370,10 @@ mod tests {
         assert_eq!(top_left, Point::new(margin, margin));
 
         let inside = Point::new(px(300.0), px(200.0));
-        assert_eq!(clamp_message_menu_position(inside, height, viewport), inside);
+        assert_eq!(
+            clamp_message_menu_position(inside, height, viewport),
+            inside
+        );
 
         // A window smaller than the card pins it to the top-left margin instead of panicking.
         let tiny = Size {

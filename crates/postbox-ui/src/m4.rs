@@ -4,6 +4,7 @@
 //! - #29 Deepgram Nova-3 REST cached transcription (immutable SQLite + `.raw.txt`/`.txt` sidecars), 1 retry per chat open, `Ctrl+T` toggle, `Copy transcript` / `Copy all transcripts` (raw oldest-first `\r\n\r\n`, legacy-formatted guard); transcripts always show the raw Deepgram text, never an LLM rewrite
 
 use crate::sync_bridge::SyncCommand;
+use crate::timeline::should_hide_media_placeholder_body;
 use crate::viewmodel::{
     FocusTarget, PostboxViewModel, format_utc_rfc3339_public, new_client_id_public,
     now_epoch_millis_public, now_epoch_secs_public,
@@ -1212,17 +1213,53 @@ impl PostboxViewModel {
     }
 
     pub fn copy_selected_message_text(&mut self) -> bool {
-        let Some(msg) = self.selected_message().cloned() else {
+        let Some((chat, msg_id)) = self
+            .selected_message()
+            .map(|msg| (msg.chat.clone(), msg.msg_id.clone()))
+        else {
             self.status_notice = Some("No message selected".to_owned());
             return false;
         };
-        if msg.body.is_empty() {
+        self.copy_message_text(&chat, &msg_id)
+    }
+
+    /// Copies one loaded message's text, in the main timeline or the open thread panel, without
+    /// selecting it. Returns `false` and says so when the message has nothing to copy.
+    pub fn copy_message_text(&mut self, chat: &ChatKey, msg_id: &str) -> bool {
+        let Some((text, notice)) = self.copy_payload(chat, msg_id) else {
             self.status_notice = Some("Message has no text to copy".to_owned());
             return false;
-        }
-        self.m4.pending_clipboard_text = Some(msg.body);
-        self.status_notice = Some("Message copied".to_owned());
+        };
+        self.m4.pending_clipboard_text = Some(text.to_owned());
+        self.status_notice = Some(notice.to_owned());
         true
+    }
+
+    /// The text `Copy` would put on the clipboard for one message, or `None` when it has none.
+    pub fn copyable_text_for_message(&self, chat: &ChatKey, msg_id: &str) -> Option<String> {
+        self.copy_payload(chat, msg_id)
+            .map(|(text, _)| text.to_owned())
+    }
+
+    /// The copyable text of a message and the notice that names it. A voice note whose body is
+    /// empty or only repeats an audio placeholder copies its ready transcript instead, so `Copy`
+    /// takes exactly the words the bubble shows.
+    fn copy_payload(&self, chat: &ChatKey, msg_id: &str) -> Option<(&str, &'static str)> {
+        let msg = self
+            .loaded_message(chat, msg_id)
+            .filter(|msg| !msg.deleted)?;
+        let body = msg.body.trim();
+        let voice = msg.media_kind.is_some_and(MediaKind::is_voice_or_audio);
+        if voice && (body.is_empty() || should_hide_media_placeholder_body(msg, body)) {
+            let transcript = self
+                .m4
+                .transcripts
+                .get(&(chat.clone(), msg_id.to_owned()))
+                .and_then(TranscriptStatus::display_text)
+                .filter(|text| !text.trim().is_empty());
+            return transcript.map(|text| (text, "Transcript copied"));
+        }
+        (!body.is_empty()).then_some((msg.body.as_str(), "Message copied"))
     }
 
     /// `Copy transcript`: copies the selected voice message's display transcript to clipboard.

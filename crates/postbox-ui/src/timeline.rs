@@ -119,7 +119,7 @@ pub fn format_time_hm(ts: &str) -> String {
 ///
 /// Grouping and date dividers both read this, so an epoch `ts` never paints ten digits where a
 /// calendar label belongs.
-fn message_day(ts: &str) -> String {
+pub fn message_day(ts: &str) -> String {
     if let Some(secs) = slack_epoch_seconds(ts) {
         let utc = postbox_media::age::format_utc_rfc3339(secs);
         if let Some(day) = utc.get(..10) {
@@ -127,6 +127,30 @@ fn message_day(ts: &str) -> String {
         }
     }
     date_prefix(ts).to_owned()
+}
+
+/// Generic captions bridges put on audio messages, which repeat what the voice pill already shows.
+const MEDIA_PLACEHOLDER_BODIES: &[&str] = &[
+    "audio",
+    "[audio]",
+    "sent audio",
+    "received audio",
+    "voice message",
+    "sent voice message",
+    "received voice message",
+    "voice note",
+    "sent voice note",
+    "received voice note",
+];
+
+/// True when `body_text` only repeats a generic placeholder such as `Sent audio` under a message
+/// that already renders as an inline voice note, so the bubble drops it. Real captions stay.
+pub fn should_hide_media_placeholder_body(msg: &Message, body_text: &str) -> bool {
+    let body = body_text.trim();
+    msg.media_kind.is_some_and(|kind| kind.is_voice_or_audio())
+        && MEDIA_PLACEHOLDER_BODIES
+            .iter()
+            .any(|placeholder| body.eq_ignore_ascii_case(placeholder))
 }
 
 fn can_group(a: &Message, b: &Message) -> bool {

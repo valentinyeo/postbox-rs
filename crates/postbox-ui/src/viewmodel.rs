@@ -2709,6 +2709,14 @@ impl PostboxViewModel {
         self.retry_failed_message(&msg.msg_id)
     }
 
+    /// One loaded message by `(chat, msg_id)`: the main timeline first, then the open thread panel.
+    pub fn loaded_message(&self, chat: &ChatKey, msg_id: &str) -> Option<&Message> {
+        self.messages
+            .iter()
+            .chain(self.thread_panel.iter().flat_map(|p| p.messages.iter()))
+            .find(|m| m.chat == *chat && m.msg_id == msg_id)
+    }
+
     pub fn delete_selected_message_for_everyone(&mut self) -> bool {
         let Some(msg) = self.selected_message().cloned() else {
             return false;
@@ -2719,13 +2727,7 @@ impl PostboxViewModel {
     /// Asks the Hub to delete one of your own sent messages. Another person's message, a row
     /// already deleted, and an optimistic row the Hub has not confirmed are left alone.
     pub fn delete_message_for_everyone(&mut self, chat: &ChatKey, msg_id: &str) -> bool {
-        let loaded = self
-            .messages
-            .iter()
-            .chain(self.thread_panel.iter().flat_map(|p| p.messages.iter()))
-            .find(|m| m.chat == *chat && m.msg_id == msg_id)
-            .cloned();
-        let msg = match loaded {
+        let msg = match self.loaded_message(chat, msg_id).cloned() {
             Some(msg) => msg,
             None => match self.store.get_message(chat, msg_id) {
                 Ok(Some(msg)) => msg,
@@ -5383,6 +5385,177 @@ mod tests {
         assert!(!vm.is_chat_hibernated(&alice));
         assert!(vm.switch_to_view_key("all"));
         assert!(shows(&vm, &alice));
+    }
+
+    // --- PORU-62: right-click Copy on one message -------------------------------------------
+
+    fn alice_key() -> ChatKey {
+        ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net")
+    }
+
+    fn alice_message(
+        msg_id: &str,
+        body: &str,
+        media_kind: Option<postbox_core::MediaKind>,
+    ) -> Message {
+        Message {
+            chat: alice_key(),
+            msg_id: msg_id.into(),
+            sender_id: "alice".into(),
+            sender_name: "Alice".into(),
+            from_me: false,
+            ts: "2025-01-15T12:30:00Z".into(),
+            body: body.into(),
+            reply_to_id: None,
+            reply_broadcast: false,
+            media_kind,
+            mime_type: None,
+            filename: None,
+            file_size: None,
+            reactions: vec![],
+            read_status: ReadStatus::Read,
+            deleted: false,
+        }
+    }
+
+    /// The seeded store plus `extra` messages in Alice's chat, opened on that chat.
+    fn vm_on_alice(extra: &[Message]) -> PostboxViewModel {
+        let mut store = seeded_store();
+        for msg in extra {
+            store.upsert_message(msg).unwrap();
+        }
+        let mut vm = PostboxViewModel::new(store, Keymap::postbox_defaults(), "0.1.0");
+        let ix = vm.chats.iter().position(|c| c.key == alice_key()).unwrap();
+        vm.select_chat_index(ix);
+        vm
+    }
+
+    #[test]
+    fn copy_message_text_copies_the_target_message_without_a_selection() {
+        let mut vm = vm_on_alice(&[]);
+        let alice = alice_key();
+        assert_eq!(vm.selected_message_idx(), None);
+        assert_eq!(
+            vm.copyable_text_for_message(&alice, "m2").as_deref(),
+            Some("Light mode contrast verified")
+        );
+
+        assert!(vm.copy_message_text(&alice, "m2"));
+        assert_eq!(
+            vm.take_pending_clipboard_text().as_deref(),
+            Some("Light mode contrast verified")
+        );
+        assert_eq!(vm.status_notice(), Some("Message copied"));
+        assert_eq!(
+            vm.selected_message_idx(),
+            None,
+            "copying never selects the row"
+        );
+
+        // The same id in another chat is a different message.
+        let eng = ChatKey::new(Provider::Slack, "T1", "C-eng");
+        assert!(vm.copyable_text_for_message(&eng, "m2").is_none());
+    }
+
+    #[test]
+    fn copy_message_text_falls_back_to_the_ready_transcript_of_a_voice_note() {
+        use postbox_core::MediaKind;
+        use postbox_core::voice::{TranscriptRecord, TranscriptStatus};
+
+        let mut vm = vm_on_alice(&[
+            alice_message("v-placeholder", "Sent audio", Some(MediaKind::Voice)),
+            alice_message("v-empty", "", Some(MediaKind::Audio)),
+            alice_message("v-caption", "Listen to this", Some(MediaKind::Voice)),
+        ]);
+        let alice = alice_key();
+        for id in ["v-placeholder", "v-empty", "v-caption"] {
+            vm.m4.transcripts.insert(
+                (alice.clone(), id.to_owned()),
+                TranscriptStatus::Ready(TranscriptRecord {
+                    media_sha256: "sha".into(),
+                    language: "en".into(),
+                    raw_text: format!("transcript of {id}"),
+                    formatted_text: None,
+                    updated_at: 1,
+                }),
+            );
+        }
+
+        for id in ["v-placeholder", "v-empty"] {
+            assert!(vm.copy_message_text(&alice, id));
+            assert_eq!(
+                vm.take_pending_clipboard_text(),
+                Some(format!("transcript of {id}"))
+            );
+            assert_eq!(vm.status_notice(), Some("Transcript copied"));
+        }
+
+        // A real caption is what the bubble shows, so it wins over the transcript.
+        assert!(vm.copy_message_text(&alice, "v-caption"));
+        assert_eq!(
+            vm.take_pending_clipboard_text().as_deref(),
+            Some("Listen to this")
+        );
+        assert_eq!(vm.status_notice(), Some("Message copied"));
+
+        // `Ctrl+C` on a selected voice note copies the same text as the menu.
+        let ix = vm
+            .messages
+            .iter()
+            .position(|m| m.msg_id == "v-placeholder")
+            .unwrap();
+        assert!(vm.select_message_index(ix));
+        assert!(vm.copy_selected_message_text());
+        assert_eq!(
+            vm.take_pending_clipboard_text().as_deref(),
+            Some("transcript of v-placeholder")
+        );
+    }
+
+    #[test]
+    fn copy_message_text_reports_a_message_with_no_text() {
+        use postbox_core::MediaKind;
+
+        let mut vm = vm_on_alice(&[
+            alice_message("photo", "", Some(MediaKind::Image)),
+            alice_message("v-untranscribed", "Sent audio", Some(MediaKind::Voice)),
+        ]);
+        let alice = alice_key();
+        for id in ["photo", "v-untranscribed", "not-loaded"] {
+            assert!(vm.copyable_text_for_message(&alice, id).is_none(), "{id}");
+            assert!(!vm.copy_message_text(&alice, id), "{id}");
+            assert_eq!(vm.status_notice(), Some("Message has no text to copy"));
+            assert!(vm.take_pending_clipboard_text().is_none());
+        }
+
+        let deleted = vm.messages.iter().position(|m| m.msg_id == "m2").unwrap();
+        vm.messages[deleted].deleted = true;
+        assert!(!vm.copy_message_text(&alice, "m2"));
+    }
+
+    #[test]
+    fn copy_message_text_reaches_a_message_in_the_open_thread_panel() {
+        let mut vm = vm_on_alice(&[]);
+        let channel = ChatKey::new(Provider::Slack, "T1", "C-eng");
+        let mut reply = alice_message("1700.2", "Only in the thread", None);
+        reply.chat = channel.clone();
+        vm.thread_panel = Some(ThreadPanelState {
+            chat: channel.clone(),
+            root_msg_id: "1700.1".into(),
+            messages: vec![reply],
+            timeline_items: vec![],
+            composer_text: String::new(),
+            broadcast: false,
+            focus_on_broadcast: false,
+            exhausted: true,
+        });
+
+        assert!(vm.copy_message_text(&channel, "1700.2"));
+        assert_eq!(
+            vm.take_pending_clipboard_text().as_deref(),
+            Some("Only in the thread")
+        );
+        assert_eq!(vm.selected_message_idx(), None);
     }
 }
 

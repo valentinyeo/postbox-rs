@@ -1,4 +1,5 @@
 mod archive_undo;
+mod hibernate;
 
 use crate::geometry::RowGeometry;
 use crate::m3::{ComposerTarget, M3State};
@@ -20,6 +21,7 @@ use postbox_core::archive::{
 use postbox_core::deep_link::DeepLinkTarget;
 use postbox_core::dictation::DictationLanguage;
 use postbox_core::drafts::validate_draft_text;
+use postbox_core::hibernate::{HibernateRule, HibernateTarget};
 use postbox_core::outbox::{OutboxRecord, generate_client_id};
 use postbox_core::read::{PendingReadQueue, ReadState, should_auto_mark_read};
 use postbox_core::threads::{can_broadcast, in_thread, local_thread_root, replies_fold};
@@ -293,6 +295,14 @@ pub struct PostboxViewModel {
     pub(crate) update_check_requested: bool,
     /// Milestone 7: set by the "Restart to install update" palette entry.
     pub(crate) update_restart_requested: bool,
+    /// PORU-59: hibernated chats and workspaces in force, soonest wake first.
+    hibernations: Vec<HibernateRule>,
+    /// PORU-59: the chat or workspace the open wake-time picker will hibernate.
+    hibernate_pending: Option<(HibernateTarget, String)>,
+    /// PORU-59: the sidebar lists only hibernated chats.
+    show_hibernated_only: bool,
+    /// PORU-59: test clock `(now_unix, tz_offset_secs)`; `None` reads the OS clock.
+    hibernate_clock_override: Option<(i64, i32)>,
 }
 
 impl PostboxViewModel {
@@ -302,6 +312,10 @@ impl PostboxViewModel {
         let archive_table = store.load_archive_table().unwrap_or_default();
         let read_state = store.load_read_state().unwrap_or_default();
         let pending_reads = store.load_pending_reads().unwrap_or_default();
+        let _ = store.prune_expired_hibernations(now_epoch_secs());
+        let hibernations = store
+            .list_active_hibernations(now_epoch_secs())
+            .unwrap_or_default();
         let mut drafts = BTreeMap::new();
         if let Ok(loaded) = store.list_drafts() {
             for draft in loaded {
@@ -401,6 +415,10 @@ impl PostboxViewModel {
             notification_gate: postbox_core::toast::NotificationGate::new(),
             update_check_requested: false,
             update_restart_requested: false,
+            hibernations,
+            hibernate_pending: None,
+            show_hibernated_only: false,
+            hibernate_clock_override: None,
         }
     }
 
@@ -1322,6 +1340,7 @@ impl PostboxViewModel {
                     || c.key.id.to_ascii_lowercase().contains(&needle)
             });
         }
+        self.retain_for_hibernation(&view, &mut chats);
 
         self.chats = chats;
 
@@ -1664,9 +1683,10 @@ impl PostboxViewModel {
             return self.select_chat_index(idx);
         }
         if let Ok(Some(chat)) = self.store.get_chat(key) {
-            self.active_view = Some(ViewTab::CombinedInbox);
+            self.active_view = Some(self.view_for_offscreen_chat(key));
             self.search_filter.clear();
             self.unread_only = false;
+            self.show_hibernated_only = false;
             self.show_archived_only = chat.is_archived();
             if !chat.is_archived() && chat.unread_count == 0 && self.show_archived_inline() {
                 self.show_archived_by_view.insert("all".to_owned(), false);
@@ -1766,6 +1786,7 @@ impl PostboxViewModel {
         self.user_viewed = false;
         self.active_view = Some(ViewTab::CombinedInbox);
         self.show_archived_only = false;
+        self.show_hibernated_only = false;
         self.bulk_selected.clear();
         self.refresh_chats();
         self.observe_dictation_context();
@@ -1785,6 +1806,7 @@ impl PostboxViewModel {
         self.user_viewed = false;
         self.active_view = Some(account.to_view_tab());
         self.show_archived_only = false;
+        self.show_hibernated_only = false;
         self.bulk_selected.clear();
         self.refresh_chats();
         self.observe_dictation_context();
@@ -1810,6 +1832,7 @@ impl PostboxViewModel {
         self.user_viewed = false;
         self.active_view = Some(account.to_view_tab());
         self.show_archived_only = false;
+        self.show_hibernated_only = false;
         self.bulk_selected.clear();
         self.refresh_chats();
         self.observe_dictation_context();
@@ -2815,8 +2838,13 @@ impl PostboxViewModel {
         &self.palette.query
     }
 
-    pub fn palette_placeholder(&self) -> &'static str {
-        self.palette.placeholder()
+    pub fn palette_placeholder(&self) -> String {
+        if self.palette.mode == PaletteMode::HibernateTime
+            && let Some((_, label)) = &self.hibernate_pending
+        {
+            return format!("Hibernate {label} until... (e.g. Mon 9:00, 4h, tomorrow)");
+        }
+        self.palette.placeholder().to_owned()
     }
 
     pub fn palette_entries(&self) -> &[PaletteEntry] {
@@ -2896,6 +2924,7 @@ impl PostboxViewModel {
         self.palette.open = false;
         self.palette.query.clear();
         self.palette.selected_index = 0;
+        self.hibernate_pending = None;
         self.focus = FocusTarget::ChatList;
         if was_search && !self.search_filter.is_empty() {
             self.search_filter.clear();
@@ -2978,6 +3007,10 @@ impl PostboxViewModel {
     }
 
     pub(crate) fn rebuild_palette_entries(&mut self) {
+        if self.palette.mode == PaletteMode::HibernateTime {
+            self.rebuild_hibernate_time_entries();
+            return;
+        }
         let selected_chat = self.selected_chat();
         let slack_threads_enabled = selected_chat
             .filter(|c| c.key.provider == Provider::Slack)
@@ -3020,7 +3053,8 @@ impl PostboxViewModel {
             update_label: self.m7.update_label(),
             restart_label: self.m7.restart_label(),
         };
-        let commands = build_palette_items(&catalog_ctx);
+        let mut commands = build_palette_items(&catalog_ctx);
+        commands.extend(self.hibernate_palette_commands());
 
         let trimmed = self.palette.query.trim();
         let archived_chats = if !trimmed.is_empty()
@@ -3120,6 +3154,9 @@ impl PostboxViewModel {
             PaletteEntryKind::Command(cmd) => {
                 self.execute_palette_command(cmd, archive_snapshot.as_ref())
             }
+            PaletteEntryKind::HibernateOption { wake_at_unix } => {
+                self.confirm_hibernation(*wake_at_unix)
+            }
         }
     }
 
@@ -3153,6 +3190,24 @@ impl PostboxViewModel {
                 self.palette.open = false;
                 self.palette.query.clear();
                 self.toggle_dictation(true);
+                return true;
+            }
+            PaletteCommand::HibernateSelectedChat => {
+                if !self.hibernate_selected_chat() {
+                    self.close_palette();
+                }
+                return true;
+            }
+            PaletteCommand::HibernateWorkspace {
+                provider,
+                account,
+                label,
+            } => {
+                let target = HibernateTarget::Workspace {
+                    provider: *provider,
+                    account: account.clone(),
+                };
+                self.open_hibernate_picker(target, label.clone());
                 return true;
             }
             _ => {
@@ -3383,10 +3438,16 @@ impl PostboxViewModel {
                 self.request_external_video();
             }
             PaletteCommand::AttachFile => self.request_attachment_picker(),
+            PaletteCommand::WakeHibernated { target, label } => {
+                self.wake_hibernation(target, label);
+            }
+            PaletteCommand::ToggleHibernatedOnlyView => self.toggle_hibernated_only(),
             PaletteCommand::SearchChats
             | PaletteCommand::SortViews
             | PaletteCommand::OpenLinksInChat
-            | PaletteCommand::ShowShortcuts => unreachable!(),
+            | PaletteCommand::ShowShortcuts
+            | PaletteCommand::HibernateSelectedChat
+            | PaletteCommand::HibernateWorkspace { .. } => unreachable!(),
         }
         true
     }
@@ -3723,6 +3784,11 @@ impl PostboxViewModel {
         {
             return false;
         }
+        // PORU-59: a hibernated chat stays silent. The gate above already recorded the
+        // message, so waking the chat later does not replay it.
+        if self.is_chat_hibernated(&message.chat) {
+            return false;
+        }
         let title = message.sender_name.trim();
         let body = postbox_core::toast::preview_body(title, &message.body);
         notifier.notify_message(&message.chat, title, &body).is_ok()
@@ -3793,11 +3859,13 @@ impl PostboxViewModel {
             && (!self.search_filter.is_empty()
                 || self.unread_only
                 || self.show_archived_only
+                || self.show_hibernated_only
                 || !matches!(self.active_view, Some(ViewTab::CombinedInbox)))
         {
             self.search_filter.clear();
             self.unread_only = false;
             self.show_archived_only = false;
+            self.show_hibernated_only = false;
             self.active_view = Some(ViewTab::CombinedInbox);
             self.refresh_chats();
             return;
@@ -5175,6 +5243,145 @@ mod tests {
         assert_eq!(reply_snippet(&msg), "[Media]");
         msg.filename = Some("report.pdf".into());
         assert_eq!(reply_snippet(&msg), "report.pdf");
+    }
+
+    /// Friday 2026-12-04 15:00 UTC.
+    const FRIDAY_3PM_UTC: i64 = 1_796_396_400;
+    /// Monday 2026-12-07 09:00 UTC.
+    const MONDAY_9AM_UTC: i64 = 1_796_634_000;
+
+    fn incoming(chat: &ChatKey, ts: &str) -> Message {
+        Message {
+            chat: chat.clone(),
+            msg_id: format!("in-{ts}"),
+            sender_id: "bob".into(),
+            sender_name: "Bob".into(),
+            from_me: false,
+            ts: ts.into(),
+            body: "Deploy is done".into(),
+            reply_to_id: None,
+            reply_broadcast: false,
+            media_kind: None,
+            mime_type: None,
+            filename: None,
+            file_size: None,
+            reactions: vec![],
+            read_status: ReadStatus::Read,
+            deleted: false,
+        }
+    }
+
+    fn palette_entry(vm: &PostboxViewModel, label: &str) -> PaletteEntry {
+        vm.palette_entries()
+            .iter()
+            .find(|entry| entry.label == label)
+            .cloned()
+            .unwrap()
+    }
+
+    fn shows(vm: &PostboxViewModel, key: &ChatKey) -> bool {
+        vm.chats().iter().any(|chat| &chat.key == key)
+    }
+
+    #[test]
+    fn hibernate_workspace_from_ctrl_k_hides_mutes_and_wakes_on_monday() {
+        let mut vm = PostboxViewModel::new(seeded_store(), Keymap::postbox_defaults(), "0.1.0");
+        vm.set_hibernate_clock(FRIDAY_3PM_UTC, 0);
+        let eng = ChatKey::new(Provider::Slack, "T1", "C-eng");
+        let platform = postbox_platform::MemoryPlatform::default();
+        assert!(shows(&vm, &eng));
+
+        vm.open_palette();
+        vm.set_palette_query("hibernate acme");
+        let top = vm.palette_entries()[0].label.clone();
+        assert_eq!(top, "Hibernate workspace: Acme Slack");
+        assert!(vm.execute_palette_selected());
+        assert!(vm.palette_open());
+        assert_eq!(vm.palette_mode(), PaletteMode::HibernateTime);
+        assert_eq!(vm.palette_entries()[0].label, "Monday morning");
+        assert!(vm.execute_palette_selected());
+
+        assert!(!vm.palette_open());
+        assert_eq!(
+            vm.status_notice(),
+            Some("Hibernated Acme Slack until Mon 09:00")
+        );
+        assert!(vm.is_chat_hibernated(&eng));
+        assert!(!shows(&vm, &eng));
+        let now = FRIDAY_3PM_UTC;
+        let saved = vm.store().list_active_hibernations(now).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].wake_at_unix, MONDAY_9AM_UTC);
+
+        let message = incoming(&eng, "2026-12-04T15:01:00Z");
+        let toasted = vm.notify_incoming(&message, FRIDAY_3PM_UTC + 60, false, &platform);
+        assert!(!toasted);
+        assert_eq!(platform.notification_count(), 0);
+
+        assert!(vm.switch_to_view_key("slack:T1"));
+        assert!(shows(&vm, &eng));
+        assert!(vm.active_view_hibernation().is_some());
+        assert!(vm.switch_to_view_key("all"));
+        assert!(!shows(&vm, &eng));
+
+        vm.set_hibernate_clock(MONDAY_9AM_UTC, 0);
+        assert_eq!(vm.wake_due_hibernations(), 1);
+        assert_eq!(vm.status_notice(), Some("Acme Slack is awake"));
+        assert!(vm.hibernations().is_empty());
+        assert!(shows(&vm, &eng));
+        assert_eq!(vm.wake_due_hibernations(), 0);
+
+        let message = incoming(&eng, "2026-12-07T09:01:00Z");
+        let toasted = vm.notify_incoming(&message, MONDAY_9AM_UTC + 60, false, &platform);
+        assert!(toasted);
+        assert_eq!(platform.notification_count(), 1);
+    }
+
+    #[test]
+    fn hibernate_chat_with_custom_time_lists_reopens_and_wakes_early() {
+        let mut vm = PostboxViewModel::new(seeded_store(), Keymap::postbox_defaults(), "0.1.0");
+        vm.set_hibernate_clock(FRIDAY_3PM_UTC, 0);
+        let alice = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
+        assert!(vm.select_chat_key(&alice));
+
+        vm.open_palette();
+        vm.set_palette_query("snooze chat");
+        let entry = palette_entry(&vm, "Hibernate chat: Alice Light");
+        assert!(vm.execute_palette_entry(&entry));
+        assert_eq!(vm.palette_mode(), PaletteMode::HibernateTime);
+        vm.set_palette_query("tue 14:30");
+        assert_eq!(vm.palette_entries()[0].label, "Custom: Tue 14:30");
+        assert!(vm.execute_palette_selected());
+
+        assert_eq!(
+            vm.status_notice(),
+            Some("Hibernated Alice Light until Tue 14:30")
+        );
+        assert!(!shows(&vm, &alice));
+
+        vm.open_palette();
+        vm.set_palette_query("show hibernated");
+        let entry = palette_entry(&vm, "Show hibernated chats");
+        assert!(vm.execute_palette_entry(&entry));
+        assert!(vm.show_hibernated_only());
+        let titles: Vec<&str> = vm.chats().iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(titles, ["Alice Light"]);
+        vm.toggle_hibernated_only();
+        assert!(!vm.show_hibernated_only());
+        assert!(!shows(&vm, &alice));
+
+        assert!(vm.select_chat_key(&alice));
+        let view = vm.active_view().map(ViewTab::view_key);
+        assert_eq!(view.as_deref(), Some("whatsapp:main"));
+
+        vm.open_palette();
+        vm.set_palette_query("unhibernate");
+        let entry = palette_entry(&vm, "Wake Alice Light (hibernated until Tue 14:30)");
+        assert!(vm.execute_palette_entry(&entry));
+        assert_eq!(vm.status_notice(), Some("Alice Light is awake"));
+        assert!(!vm.is_chat_hibernated(&alice));
+        assert!(vm.switch_to_view_key("all"));
+        assert!(shows(&vm, &alice));
     }
 }
 

@@ -403,6 +403,17 @@ CREATE TABLE IF NOT EXISTS voice_positions (
 
 CREATE INDEX IF NOT EXISTS idx_voice_positions_seq
     ON voice_positions (seq ASC);
+
+CREATE TABLE IF NOT EXISTS hibernations (
+    target_key TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    wake_at_unix INTEGER NOT NULL,
+    created_at_unix INTEGER NOT NULL,
+    label TEXT NOT NULL DEFAULT ''
+);
 "#;
 
 const SETTING_THEME: &str = "ui.theme";

@@ -8,6 +8,12 @@ pub const PLAYED_VOICE_CAP: usize = 2048;
 pub const VOICE_POS_CAP: usize = 64;
 pub const VOICE_POS_END_CLEAR_MS: u64 = 500;
 pub const VOICE_SENT_FIFO_CAP: usize = 32;
+/// Voice notes longer than this get a headline-and-bullets summary above the player.
+pub const VOICE_SUMMARY_MIN_DURATION_MS: u64 = 30_000;
+/// Transcript length that stands in for 30 seconds of speech when the duration is unknown.
+pub const VOICE_SUMMARY_MIN_CHARS: usize = 350;
+/// Most bullets a stored summary may carry; more means the model wrote an essay.
+const VOICE_SUMMARY_MAX_BULLETS: usize = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum PlaybackSpeed {
@@ -129,11 +135,89 @@ pub struct TranscriptRecord {
 }
 
 impl TranscriptRecord {
-    /// Text shown and copied in the UI: always the raw Deepgram transcript, verbatim. A
-    /// `formatted_text` cached by older builds is never displayed.
+    /// Text shown and copied in the UI: always the raw Deepgram transcript, verbatim. The
+    /// summary in `formatted_text` only ever renders above the player, never in its place.
     pub fn display_text(&self) -> &str {
         &self.raw_text
     }
+
+    /// The cached headline-and-bullets summary. Numbered essays cached by older builds are not
+    /// summaries, so they read as `None` and get regenerated.
+    pub fn summary(&self) -> Option<VoiceSummary> {
+        self.formatted_text.as_deref().and_then(parse_voice_summary)
+    }
+}
+
+/// Whether a voice note is long enough to summarize: over 30 seconds, or, with an unknown
+/// duration `0`, at least [`VOICE_SUMMARY_MIN_CHARS`] of transcript.
+pub fn should_summarize_voice(dur_ms: u64, raw_text: &str) -> bool {
+    if raw_text.trim().is_empty() {
+        return false;
+    }
+    if dur_ms > 0 {
+        dur_ms > VOICE_SUMMARY_MIN_DURATION_MS
+    } else {
+        raw_text.chars().count() >= VOICE_SUMMARY_MIN_CHARS
+    }
+}
+
+/// A scannable voice note summary: one headline naming the point, then 1-6 short bullets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceSummary {
+    pub headline: String,
+    pub bullets: Vec<String>,
+}
+
+impl VoiceSummary {
+    /// Canonical stored form, `headline\n- bullet\n- bullet`, which [`parse_voice_summary`]
+    /// reads back unchanged.
+    pub fn to_storage_string(&self) -> String {
+        let bullets: Vec<String> = self.bullets.iter().map(|b| format!("- {b}")).collect();
+        format!("{}\n{}", self.headline, bullets.join("\n"))
+    }
+}
+
+/// Parses `headline` + `- bullet` lines. Markdown bold and heading marks are stripped. Returns
+/// `None` for anything else, including the numbered `1. ...` essays older builds cached.
+pub fn parse_voice_summary(raw: &str) -> Option<VoiceSummary> {
+    let mut lines = raw.lines().map(str::trim).filter(|line| !line.is_empty());
+    let first = lines.next()?;
+    if is_numbered_item(first) || strip_bullet_marker(first).is_some() {
+        return None;
+    }
+    let headline = plain_text(first.trim_start_matches('#'));
+    if headline.is_empty() {
+        return None;
+    }
+    let mut bullets = Vec::new();
+    for line in lines {
+        let bullet = plain_text(strip_bullet_marker(line)?);
+        if bullet.is_empty() || bullets.len() == VOICE_SUMMARY_MAX_BULLETS {
+            return None;
+        }
+        bullets.push(bullet);
+    }
+    if bullets.is_empty() {
+        return None;
+    }
+    Some(VoiceSummary { headline, bullets })
+}
+
+/// `1. ` / `12) ` style list items.
+fn is_numbered_item(line: &str) -> bool {
+    let rest = line.trim_start_matches(|c: char| c.is_ascii_digit());
+    rest.len() < line.len()
+        && (rest.starts_with(". ") || rest.starts_with(") ") || rest == "." || rest == ")")
+}
+
+fn strip_bullet_marker(line: &str) -> Option<&str> {
+    ["- ", "* ", "\u{2022} "]
+        .into_iter()
+        .find_map(|marker| line.strip_prefix(marker))
+}
+
+fn plain_text(text: &str) -> String {
+    text.replace("**", "").trim().to_owned()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -282,6 +366,99 @@ mod tests {
             TranscriptStatus::Ready(rec).display_text(),
             Some("hallo also ich wollte nur kurz sagen")
         );
+    }
+
+    fn record_with(formatted_text: Option<&str>) -> TranscriptRecord {
+        TranscriptRecord {
+            media_sha256: "sha".into(),
+            language: "de".into(),
+            raw_text: "also ich wollte nur kurz sagen".into(),
+            formatted_text: formatted_text.map(str::to_owned),
+            updated_at: 1,
+        }
+    }
+
+    #[test]
+    fn summary_parses_headline_and_bullets_and_strips_markdown() {
+        let raw = [
+            "",
+            "**Angebot für Berlin bis Freitag bestätigen**",
+            "- Preis: 4.200 EUR netto",
+            "* Lieferung am **12. März**",
+            "\u{2022} Offen: wer zahlt die Anfahrt?",
+            "",
+        ]
+        .join("\n");
+        let parsed = parse_voice_summary(&raw).unwrap();
+        assert_eq!(parsed.headline, "Angebot für Berlin bis Freitag bestätigen");
+        assert_eq!(
+            parsed.bullets,
+            [
+                "Preis: 4.200 EUR netto",
+                "Lieferung am 12. März",
+                "Offen: wer zahlt die Anfahrt?",
+            ]
+        );
+        assert_eq!(
+            parse_voice_summary("# Call Ada back\n- About the venue").unwrap(),
+            VoiceSummary {
+                headline: "Call Ada back".into(),
+                bullets: vec!["About the venue".into()],
+            }
+        );
+    }
+
+    #[test]
+    fn summary_round_trips_through_storage_string() {
+        let summary = VoiceSummary {
+            headline: "Meet Thursday at 14:00".into(),
+            bullets: vec!["Bring the prototype".into(), "Ada books the room".into()],
+        };
+        let stored = summary.to_storage_string();
+        assert_eq!(
+            stored,
+            "Meet Thursday at 14:00\n- Bring the prototype\n- Ada books the room"
+        );
+        assert_eq!(parse_voice_summary(&stored), Some(summary));
+    }
+
+    #[test]
+    fn legacy_numbered_essays_and_malformed_text_are_not_summaries() {
+        for text in [
+            "1. Begrüßung\n2. Termin am Freitag",
+            "1) Call Alice\n- tomorrow",
+            "12. Point\n- detail",
+            "Headline without bullets",
+            "- Bullet without a headline\n- another",
+            "Headline\nplain sentence instead of a bullet",
+            "Headline\n- ",
+            "**\n- bullet",
+            "Headline\n- 1\n- 2\n- 3\n- 4\n- 5\n- 6\n- 7",
+            "",
+        ] {
+            assert_eq!(parse_voice_summary(text), None, "{text:?}");
+        }
+        assert!(parse_voice_summary("3.5 hours left on the quote\n- send it today").is_some());
+    }
+
+    #[test]
+    fn only_notes_over_thirty_seconds_or_long_unknown_ones_are_summarized() {
+        let long_text = "a".repeat(VOICE_SUMMARY_MIN_CHARS);
+        assert!(!should_summarize_voice(30_000, &long_text));
+        assert!(should_summarize_voice(30_001, "short words"));
+        assert!(!should_summarize_voice(15_000, &long_text));
+        assert!(!should_summarize_voice(120_000, "   "));
+        assert!(should_summarize_voice(0, &long_text));
+        assert!(!should_summarize_voice(0, &"a".repeat(VOICE_SUMMARY_MIN_CHARS - 1)));
+    }
+
+    #[test]
+    fn record_summary_reads_only_valid_summaries() {
+        assert_eq!(record_with(None).summary(), None);
+        assert_eq!(record_with(Some("1. Begrüßung")).summary(), None);
+        let rec = record_with(Some("Kurz gesagt: Termin steht\n- Freitag 10 Uhr"));
+        assert_eq!(rec.summary().unwrap().bullets, ["Freitag 10 Uhr"]);
+        assert_eq!(rec.display_text(), "also ich wollte nur kurz sagen");
     }
 
     #[test]

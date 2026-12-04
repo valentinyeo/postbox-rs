@@ -6,8 +6,8 @@
 use postbox_audio::{encode_voice_note, transcript_txt_path, write_transcript_sidecars};
 use postbox_core::outbox::{MAX_PENDING_SENDS, OutboxKind, OutboxRecord};
 use postbox_core::voice::{
-    AudioDeviceInfo, PlaybackSpeed, TranscriptError, TranscriptStatus, VoicePlaybackStatus,
-    VoiceRecordState,
+    AudioDeviceInfo, PlaybackSpeed, TranscriptError, TranscriptStatus, VOICE_SUMMARY_MIN_CHARS,
+    VoicePlaybackStatus, VoiceRecordState,
 };
 use postbox_core::{Account, Chat, ChatKey, MediaKind, Message, Provider, ReadStatus};
 use postbox_keymap::{Action, Keymap};
@@ -901,7 +901,7 @@ fn escape_closes_overlay_modals_before_cancelling_recording_and_thread_composer_
 }
 
 #[test]
-fn transcripts_never_request_llm_formatting_and_always_show_raw_text() {
+fn short_voice_notes_never_request_summaries_and_always_show_raw_text() {
     let dir = std::env::temp_dir().join(format!("postbox_m4_raw_{}", std::process::id()));
     let (mut vm, chat1, _) = seeded_voice_vm(&dir);
     vm.set_llm_format_key_available(true);
@@ -960,6 +960,123 @@ fn transcripts_never_request_llm_formatting_and_always_show_raw_text() {
         vm.take_pending_clipboard_text().as_deref(),
         Some("um so the raw words")
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The `FormatTranscript` requests among the emitted sync commands.
+fn summary_requests(vm: &mut PostboxViewModel) -> Vec<SyncCommand> {
+    vm.take_emitted_sync_commands()
+        .into_iter()
+        .filter(|c| matches!(c, SyncCommand::FormatTranscript { .. }))
+        .collect()
+}
+
+#[test]
+fn long_voice_notes_request_one_summary_per_session_and_keep_raw_text() {
+    let dir = std::env::temp_dir().join(format!("postbox_m4_summary_{}", std::process::id()));
+    let (mut vm, chat1, _) = seeded_voice_vm(&dir);
+    let long_raw = "also ich wollte dir kurz sagen dass wir das Angebot anpassen ".repeat(7);
+    assert!(long_raw.chars().count() >= VOICE_SUMMARY_MIN_CHARS);
+
+    // v1: long note of unknown length with a numbered essay cached by an older build.
+    // v2: long note that already has a summary. v3: 0.5 s note with the same long text.
+    vm.store()
+        .cache_raw_transcript("sha-v1", "de", &long_raw, 100)
+        .unwrap();
+    vm.store()
+        .save_formatted_transcript("sha-v1", "1. Begrüßung\n2. Angebot", 101)
+        .unwrap();
+    vm.store()
+        .cache_raw_transcript("sha-v2", "de", &long_raw, 100)
+        .unwrap();
+    vm.store()
+        .save_formatted_transcript("sha-v2", "Angebot anpassen\n- bis Freitag", 101)
+        .unwrap();
+    vm.store()
+        .cache_raw_transcript("sha-v3", "de", &long_raw, 100)
+        .unwrap();
+    for (id, bytes) in [
+        ("v1", b"not an ogg file".to_vec()),
+        ("v2", b"not an ogg file".to_vec()),
+        ("v3", sample_ogg_bytes()),
+    ] {
+        let path = dir.join(format!("{id}.ogg"));
+        std::fs::write(&path, bytes).unwrap();
+        vm.apply_sync_event(SyncEvent::MediaDownloaded {
+            chat: chat1.clone(),
+            msg_id: id.into(),
+            path,
+            mime_type: "audio/ogg".into(),
+            sha256: format!("sha-{id}"),
+        });
+    }
+    assert_eq!(vm.voice_duration_ms(&chat1, "v1"), None);
+    assert!(vm.voice_duration_ms(&chat1, "v3").is_some_and(|ms| ms <= 30_000));
+
+    // Without an LLM key nothing is requested.
+    vm.select_chat_index(1);
+    vm.select_chat_index(0);
+    assert!(summary_requests(&mut vm).is_empty());
+
+    // With a key, only the long unsummarized note is requested, once per session.
+    vm.set_llm_format_key_available(true);
+    vm.select_chat_index(1);
+    vm.select_chat_index(0);
+    assert_eq!(
+        summary_requests(&mut vm),
+        [SyncCommand::FormatTranscript {
+            chat: chat1.clone(),
+            msg_id: "v1".into(),
+            sha256: "sha-v1".into(),
+            raw_text: long_raw.clone(),
+            from_me: false,
+            contact_name: "Alice".into(),
+            local_path: Some(dir.join("v1.ogg")),
+        }]
+    );
+    vm.select_chat_index(1);
+    vm.select_chat_index(0);
+    assert!(summary_requests(&mut vm).is_empty());
+
+    // The legacy essay is not a summary; display and copy stay the verbatim raw transcript.
+    let TranscriptStatus::Ready(rec) = vm.transcript_status(&chat1, "v1") else {
+        panic!("v1 not ready");
+    };
+    assert_eq!(rec.summary(), None);
+    assert_eq!(rec.display_text(), long_raw);
+
+    // A malformed reply is dropped; a summary is stored in canonical form.
+    for reply in ["1. Begrüßung", "**Angebot anpassen**\n* bis Freitag\n* 4.200 EUR"] {
+        vm.apply_sync_event(SyncEvent::TranscriptFormatted {
+            chat: chat1.clone(),
+            msg_id: "v1".into(),
+            sha256: "sha-v1".into(),
+            formatted_text: reply.into(),
+        });
+    }
+    let canonical = "Angebot anpassen\n- bis Freitag\n- 4.200 EUR";
+    let TranscriptStatus::Ready(rec) = vm.transcript_status(&chat1, "v1") else {
+        panic!("v1 not ready");
+    };
+    assert_eq!(rec.formatted_text.as_deref(), Some(canonical));
+    assert_eq!(rec.summary().unwrap().headline, "Angebot anpassen");
+    assert_eq!(rec.display_text(), long_raw);
+    assert_eq!(
+        vm.store()
+            .get_transcript_record("sha-v1")
+            .unwrap()
+            .unwrap()
+            .formatted_text
+            .as_deref(),
+        Some(canonical)
+    );
+
+    vm.select_message_index(0);
+    assert!(vm.copy_selected_transcript());
+    assert_eq!(vm.take_pending_clipboard_text(), Some(long_raw.clone()));
+    assert!(vm.copy_message_text(&chat1, "v1"));
+    assert_eq!(vm.take_pending_clipboard_text(), Some(long_raw));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

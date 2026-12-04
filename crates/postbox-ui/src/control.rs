@@ -560,7 +560,7 @@ mod tests {
     }
 
     #[test]
-    fn view_switches_to_an_account_or_reports_an_unknown_view() {
+    fn view_accepts_all_and_account_keys_but_rejects_bare_names() {
         let mut h = Harness::new("view");
         let ok = handle(
             &mut h.vm,
@@ -572,14 +572,27 @@ mod tests {
         assert!(ok.ok, "{ok:?}");
         assert_eq!(h.vm.active_view_key(), "slack:T01");
 
-        let bad = handle(
+        let all = handle(
             &mut h.vm,
             &ControlRequest::View {
-                target: "slack:T99".into(),
+                target: "all".into(),
             },
             &h.telemetry,
         );
-        assert!(!bad.ok);
+        assert!(all.ok, "{all:?}");
+        assert_eq!(h.vm.active_view_key(), "all");
+
+        for target in ["inbox", "whatsapp", "slack:T99"] {
+            let bad = handle(
+                &mut h.vm,
+                &ControlRequest::View {
+                    target: target.into(),
+                },
+                &h.telemetry,
+            );
+            assert!(!bad.ok, "{target}: {bad:?}");
+            assert_eq!(h.vm.active_view_key(), "all");
+        }
     }
 
     #[test]

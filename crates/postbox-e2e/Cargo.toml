@@ -40,3 +40,4 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 postbox-ui = { workspace = true }
+syn = { version = "2.0.119", features = ["full", "visit"] }

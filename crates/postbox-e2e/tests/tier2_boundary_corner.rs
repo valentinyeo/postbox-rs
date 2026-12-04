@@ -994,15 +994,14 @@ fn t2_a04_window_title_empty_label_fallback_invariant() {
 
 #[test]
 fn t2_a04_combined_inbox_ignores_pins_vs_account_honors_pins() {
-    let ws = E2eWorkspace::new("t2_a04_pins");
-    let mut old_pin = mk_chat(
+    let mut ws = E2eWorkspace::new("t2_a04_pins");
+    let old_pin = mk_chat(
         Provider::Whatsapp,
         "personal",
         "pin@s.whatsapp.net",
         "Old Pinned",
         "2026-11-01T00:00:00Z",
     );
-    old_pin.pinned = true;
     let new_unpinned = mk_chat(
         Provider::Whatsapp,
         "personal",
@@ -1011,6 +1010,7 @@ fn t2_a04_combined_inbox_ignores_pins_vs_account_honors_pins() {
         "2026-11-26T12:00:00Z",
     );
     ws.store.upsert_chat(&old_pin, 100).unwrap();
+    ws.store.pin_chat(&old_pin.key, 100).unwrap();
     ws.store.upsert_chat(&new_unpinned, 200).unwrap();
 
     let per_account = ws.store.list_inbox_chats(false, 10).unwrap();
@@ -1022,8 +1022,7 @@ fn t2_a04_combined_inbox_ignores_pins_vs_account_honors_pins() {
     assert!(per_account[1].last_msg_ts > per_account[0].last_msg_ts);
 
     // Unpinning `old_pin` restores strict recency order in Store
-    old_pin.pinned = false;
-    ws.store.upsert_chat(&old_pin, 300).unwrap();
+    ws.store.unpin_chat(&old_pin.key).unwrap();
     let recency = ws.store.list_inbox_chats(false, 10).unwrap();
     assert_eq!(recency.len(), 2);
     assert_eq!(recency[0].key, new_unpinned.key);

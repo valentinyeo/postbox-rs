@@ -859,4 +859,85 @@ mod tests {
         assert!((-14 * 3_600..=14 * 3_600).contains(&offset), "{offset}");
         assert_eq!(offset % 60, 0, "offsets are whole minutes");
     }
+
+    #[test]
+    fn hub_refresh_cannot_clear_local_pins() -> Result<(), StoreError> {
+        use postbox_core::{Chat, ViewTab};
+
+        let mut store = Store::open_in_memory()?;
+        let chat = Chat {
+            key: ChatKey::new(Provider::Whatsapp, "personal", "chat-1"),
+            title: "Pinned chat".into(),
+            is_group: false,
+            archived_local: false,
+            archived_remote: false,
+            pinned: false,
+            unread_count: 0,
+            last_msg_ts: "2026-11-26T12:00:00Z".into(),
+            last_msg_preview: String::new(),
+            avatar_hash: None,
+        };
+        store.upsert_chat(&chat, 100)?;
+        store.pin_chat(&chat.key, 101)?;
+
+        for batch in [false, true] {
+            if batch {
+                store.upsert_chats_batch(std::slice::from_ref(&chat), 102)?;
+            } else {
+                store.upsert_chat(&chat, 102)?;
+            }
+            let listed = store.list_inbox_chats(false, 10)?;
+            assert_eq!(listed.len(), 1);
+            assert!(listed[0].pinned && store.is_pinned(&chat.key)?);
+            assert!(store.get_chat(&chat.key)?.unwrap().pinned);
+            let cached: bool = store
+                .conn
+                .query_row("SELECT pinned FROM chats", [], |row| row.get(0))?;
+            assert!(cached);
+        }
+
+        // Stale on-disk cache values must not affect any Chat read or sort path.
+        store.conn.execute("UPDATE chats SET pinned = 0", [])?;
+        assert!(store.get_chat(&chat.key)?.unwrap().pinned);
+        for include_archived in [false, true] {
+            assert!(store.list_inbox_chats(include_archived, 10)?[0].pinned);
+        }
+        for view in [
+            ViewTab::CombinedInbox,
+            ViewTab::Account {
+                provider: Provider::Whatsapp,
+                account: "personal".into(),
+                label: "Personal".into(),
+            },
+        ] {
+            let listed = store.list_chats_filtered(&view, false, false, false, 10)?;
+            assert!(listed[0].pinned && store.is_pinned(&chat.key)?);
+        }
+
+        for key in [
+            ChatKey::new(Provider::Whatsapp, "business", "chat-1"),
+            ChatKey::new(Provider::Signal, "personal", "chat-1"),
+            ChatKey::new(Provider::Whatsapp, "personal", "chat-2"),
+        ] {
+            let other = Chat {
+                key,
+                pinned: true,
+                ..chat.clone()
+            };
+            store.upsert_chat(&other, 103)?;
+            assert!(!store.get_chat(&other.key)?.unwrap().pinned);
+            assert!(!store.is_pinned(&other.key)?);
+        }
+
+        store.unpin_chat(&chat.key)?;
+        let hub_chat = Chat {
+            pinned: true,
+            ..chat
+        };
+        store.upsert_chat(&hub_chat, 104)?;
+        store.upsert_chats_batch(std::slice::from_ref(&hub_chat), 105)?;
+        assert!(!store.is_pinned(&hub_chat.key)?);
+        assert!(store.list_inbox_chats(false, 10)?.iter().all(|c| !c.pinned));
+        Ok(())
+    }
 }

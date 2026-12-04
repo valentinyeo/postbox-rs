@@ -4149,6 +4149,7 @@ mod tests {
         };
         store.upsert_chat(&c1, 100).unwrap();
         store.upsert_chat(&c2, 100).unwrap();
+        store.pin_chat(&c2.key, 100).unwrap();
         store.upsert_chat(&c3, 100).unwrap();
 
         store

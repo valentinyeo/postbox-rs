@@ -691,7 +691,7 @@ fn t3_08_postboxctl_drives_theme_font_view_and_hub_archive() {
 
 #[test]
 fn t3_09_chord_combined_inbox_vs_account_views_and_pins() {
-    let ws = E2eWorkspace::new("t3_09_chord_pins");
+    let mut ws = E2eWorkspace::new("t3_09_chord_pins");
     let km = Keymap::postbox_defaults();
     let mut chord = InboxChord::default();
     assert!(!chord.on_key('g', 100, true, false));
@@ -709,14 +709,13 @@ fn t3_09_chord_combined_inbox_vs_account_views_and_pins() {
         Some(Action::ToggleArchived)
     );
 
-    let mut pinned = mk_chat(
+    let pinned = mk_chat(
         Provider::Whatsapp,
         "personal",
         "pin@s.whatsapp.net",
         "Pinned",
         "2026-11-10T00:00:00Z",
     );
-    pinned.pinned = true;
     let unpinned = mk_chat(
         Provider::Whatsapp,
         "personal",
@@ -725,6 +724,7 @@ fn t3_09_chord_combined_inbox_vs_account_views_and_pins() {
         "2026-11-26T12:00:00Z",
     );
     ws.store.upsert_chat(&pinned, 100).unwrap();
+    ws.store.pin_chat(&pinned.key, 100).unwrap();
     ws.store.upsert_chat(&unpinned, 200).unwrap();
     assert_eq!(
         ws.store.list_inbox_chats(false, 10).unwrap()[0].key,

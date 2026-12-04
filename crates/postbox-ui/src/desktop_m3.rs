@@ -1408,7 +1408,7 @@ impl PostboxShell {
                         this.sync_after_vm_change(window, cx);
                     });
                 })
-                .child("+"),
+                .child(sized_icon(IconName::Plus, 13.0)),
         );
         Some(row.into_any_element())
     }
@@ -1500,9 +1500,8 @@ impl PostboxShell {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .text_size(px(12.0))
                                         .text_color(rgb(0xFFFFFF))
-                                        .child("▶"),
+                                        .child(sized_icon(IconName::Play, 18.0)),
                                 ),
                         )
                     });
@@ -1521,9 +1520,9 @@ impl PostboxShell {
                         .text_size(px(TYPE_LABEL_PX))
                         .text_color(rgb(p.foreground))
                         .child(if card.provider == UnfurlProvider::Page {
-                            card.site.clone()
+                            card.site.clone().into_any_element()
                         } else {
-                            "▶".to_owned()
+                            sized_icon(IconName::Play, 18.0).into_any_element()
                         }),
                 );
             }
@@ -1665,6 +1664,7 @@ impl PostboxShell {
                     );
             }
 
+            let remove_icon_px = if item.is_image { 10.0 } else { 12.0 };
             chip = chip.child(
                 div()
                     .id(SharedString::from(format!("staged-remove-{idx}")))
@@ -1694,7 +1694,7 @@ impl PostboxShell {
                         this.vm.remove_staged_attachment(idx);
                         this.sync_after_vm_change(window, cx);
                     }))
-                    .child("×"),
+                    .child(sized_icon(IconName::X, remove_icon_px)),
             );
 
             strip = strip.child(chip);
@@ -2413,7 +2413,7 @@ impl PostboxShell {
                                             this.vm.close_emoji_picker();
                                             this.sync_after_vm_change(window, cx);
                                         }))
-                                        .child("×"),
+                                        .child(sized_icon(IconName::X, 13.0)),
                                 ),
                         )
                         .when_some(quick_reactions, |el, strip| el.child(strip))
@@ -2572,7 +2572,7 @@ impl PostboxShell {
                                             this.vm.close_giphy_picker();
                                             this.sync_after_vm_change(window, cx);
                                         }))
-                                        .child("×"),
+                                        .child(sized_icon(IconName::X, 13.0)),
                                 ),
                         )
                         .child(
@@ -2700,6 +2700,13 @@ pub(crate) fn lightbox_control_fg(enabled: bool, p: &ShadcnPalette) -> u32 {
     } else {
         p.muted_foreground
     }
+}
+
+/// A Lucide icon drawn `size_px` square.
+pub(crate) fn sized_icon(name: IconName, size_px: f32) -> gpui_kit::component::Icon {
+    gpui_kit::component::Icon::new(name)
+        .w(px(size_px))
+        .h(px(size_px))
 }
 
 pub(crate) fn lightbox_icon(name: IconName) -> gpui_kit::component::Icon {

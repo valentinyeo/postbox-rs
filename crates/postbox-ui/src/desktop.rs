@@ -33,7 +33,7 @@ use gpui_kit::{
     hsla, img, px, rgb, size,
 };
 use postbox_core::threads::replies_line;
-use postbox_core::{ChatKey, FontScale, Provider, ThemeChoice};
+use postbox_core::{ChatKey, FontScale, Message, Provider, ThemeChoice};
 use postbox_keymap::{Action as PbAction, Keymap, f1_shortcut_groups};
 use postbox_media::paste::PasteStageResult;
 use postbox_media::unfurl::omit_unfurled_url_from_body;
@@ -278,6 +278,30 @@ pub(crate) fn media_width_cap(id_prefix: &str, natural_px: f32) -> f32 {
     } else {
         natural_px
     }
+}
+
+/// Generic captions bridges put on audio messages, which repeat what the voice pill already shows.
+const MEDIA_PLACEHOLDER_BODIES: &[&str] = &[
+    "audio",
+    "[audio]",
+    "sent audio",
+    "received audio",
+    "voice message",
+    "sent voice message",
+    "received voice message",
+    "voice note",
+    "sent voice note",
+    "received voice note",
+];
+
+/// True when `body_text` only repeats a generic placeholder such as `Sent audio` under a message
+/// that already renders as an inline voice note, so the bubble drops it. Real captions stay.
+pub(crate) fn should_hide_media_placeholder_body(msg: &Message, body_text: &str) -> bool {
+    let body = body_text.trim();
+    msg.media_kind.is_some_and(|kind| kind.is_voice_or_audio())
+        && MEDIA_PLACEHOLDER_BODIES
+            .iter()
+            .any(|placeholder| body.eq_ignore_ascii_case(placeholder))
 }
 
 /// A link label with a break opportunity after every `/`, `?`, `&` and `-`.
@@ -713,12 +737,11 @@ struct RailItemSpec {
     key: String,
 }
 
-/// One circular header icon button: a lucide icon or a text glyph.
+/// One circular header icon button carrying a lucide icon.
 struct HeaderButtonSpec {
     id: SharedString,
     label: String,
-    glyph: Option<&'static str>,
-    icon: Option<gpui_kit::component::IconName>,
+    icon: gpui_kit::component::IconName,
 }
 
 /// Text and state of one right-click menu row.
@@ -1875,7 +1898,7 @@ impl PostboxShell {
             .into_any_element()
     }
 
-    /// Circular 28px header icon button. `glyph` covers the few icons the asset set lacks.
+    /// Circular 28px header icon button.
     fn render_header_icon_button(
         &self,
         p: &ShadcnPalette,
@@ -1883,13 +1906,8 @@ impl PostboxShell {
         cx: &mut Context<Self>,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> AnyElement {
-        let HeaderButtonSpec {
-            id,
-            label,
-            glyph,
-            icon,
-        } = spec;
-        let mut button = div()
+        let HeaderButtonSpec { id, label, icon } = spec;
+        div()
             .id(id)
             .test_support()
             .aria_label(label)
@@ -1909,18 +1927,13 @@ impl PostboxShell {
             .hover(|style| style.bg(rgb(p.muted)))
             .on_click(cx.listener(move |this, _, window, cx| {
                 on_click(this, window, cx);
-            }));
-        if let Some(icon) = icon {
-            button = button.child(
+            }))
+            .child(
                 div()
                     .text_size(px(14.0))
                     .child(gpui_kit::component::Icon::new(icon)),
-            );
-        }
-        if let Some(glyph) = glyph {
-            button = button.child(glyph);
-        }
-        button.into_any_element()
+            )
+            .into_any_element()
     }
 
     /// One circular rail item: dark container, left active pill bar, optional corner sub-label.
@@ -2639,11 +2652,16 @@ impl PostboxShell {
                     } else {
                         bubble_meta
                     };
+                    let tick_icon = if *read_ticks == ReadTickDisplay::SingleMuted {
+                        gpui_kit::assets::IconName::Check
+                    } else {
+                        gpui_kit::assets::IconName::CheckCheck
+                    };
                     meta_row = meta_row.child(
                         div()
-                            .text_size(px(label_px))
+                            .flex_shrink_0()
                             .text_color(rgb(tick_color))
-                            .child(read_ticks.symbol()),
+                            .child(small_icon(tick_icon)),
                     );
                 }
 
@@ -2731,7 +2749,8 @@ impl PostboxShell {
                     content_children.push(media_el);
                 }
 
-                if !body_text.is_empty() {
+                if !body_text.is_empty() && !should_hide_media_placeholder_body(message, &body_text)
+                {
                     content_children.push(
                         div()
                             .id(SharedString::from(format!("{id_prefix}-body-{ix}")))
@@ -3539,8 +3558,7 @@ impl PostboxShell {
                 HeaderButtonSpec {
                     id: SharedString::from("chat-header-jump-btn"),
                     label: "Jump to latest".to_owned(),
-                    glyph: None,
-                    icon: Some(gpui_kit::component::IconName::ArrowDown),
+                    icon: gpui_kit::component::IconName::ArrowDown,
                 },
                 cx,
                 |this, window, cx| {
@@ -3553,8 +3571,7 @@ impl PostboxShell {
             HeaderButtonSpec {
                 id: SharedString::from("chat-header-search-btn"),
                 label: "Search in chat".to_owned(),
-                glyph: None,
-                icon: Some(gpui_kit::component::IconName::Search),
+                icon: gpui_kit::component::IconName::Search,
             },
             cx,
             |this, window, cx| {
@@ -3572,8 +3589,7 @@ impl PostboxShell {
                 HeaderButtonSpec {
                     id: SharedString::from("chat-header-thread-btn"),
                     label: "Toggle thread panel".to_owned(),
-                    glyph: None,
-                    icon: Some(icon),
+                    icon,
                 },
                 cx,
                 |this, window, cx| {
@@ -3652,8 +3668,7 @@ impl PostboxShell {
                 HeaderButtonSpec {
                     id: SharedString::from("thread-close-btn"),
                     label: "Close thread".to_owned(),
-                    glyph: Some("\u{00D7}"),
-                    icon: None,
+                    icon: gpui_kit::component::IconName::Close,
                 },
                 cx,
                 |this, window, cx| {
@@ -5480,6 +5495,58 @@ mod radius_tests {
 #[cfg(test)]
 mod message_group_tests {
     use super::*;
+    use postbox_core::{MediaKind, ReadStatus};
+
+    fn media_message(media_kind: Option<MediaKind>) -> Message {
+        Message {
+            chat: ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net"),
+            msg_id: "m1".into(),
+            sender_id: "alice".into(),
+            sender_name: "Alice".into(),
+            from_me: true,
+            ts: "2026-12-04T10:00:00Z".into(),
+            body: String::new(),
+            reply_to_id: None,
+            reply_broadcast: false,
+            media_kind,
+            mime_type: None,
+            filename: None,
+            file_size: None,
+            reactions: vec![],
+            read_status: ReadStatus::None,
+            deleted: false,
+        }
+    }
+
+    #[test]
+    fn voice_notes_drop_generic_audio_placeholders() {
+        let voice = media_message(Some(MediaKind::Voice));
+        let audio = media_message(Some(MediaKind::Audio));
+        for body in [
+            "Sent audio",
+            "received audio",
+            " Audio ",
+            "[Audio]",
+            "Voice message",
+            "SENT VOICE MESSAGE",
+            "Sent voice note",
+        ] {
+            assert!(should_hide_media_placeholder_body(&voice, body), "{body}");
+            assert!(should_hide_media_placeholder_body(&audio, body), "{body}");
+        }
+    }
+
+    #[test]
+    fn real_captions_and_other_media_keep_their_body() {
+        let voice = media_message(Some(MediaKind::Voice));
+        for body in ["Sent audio of the meeting", "Listen to this", ""] {
+            assert!(!should_hide_media_placeholder_body(&voice, body), "{body}");
+        }
+        for kind in [None, Some(MediaKind::Image), Some(MediaKind::Video)] {
+            let msg = media_message(kind);
+            assert!(!should_hide_media_placeholder_body(&msg, "Sent audio"));
+        }
+    }
 
     #[test]
     fn slack_display_style_only_applies_to_folded_main_timeline() {
@@ -9212,6 +9279,115 @@ mod desktop_tests {
         .unwrap();
 
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[gpui_kit::test]
+    fn m4_voice_bubble_is_one_row_and_hides_sent_audio(cx: &mut TestAppContext) {
+        let data_dir = unique_desktop_test_dir("m4_voice_one_row");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let pcm: Vec<i16> = (0..24_000)
+            .map(|i| {
+                ((2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 48_000.0).sin() * 12_000.0)
+                    as i16
+            })
+            .collect();
+        let ogg_bytes = postbox_audio::encode_voice_note(&pcm).unwrap().ogg_bytes;
+        let voice_path = data_dir.join("placeholder.ogg");
+        std::fs::write(&voice_path, &ogg_bytes).unwrap();
+
+        let mut ctx = seeded_launch_ctx();
+        ctx.data_dir = data_dir.clone();
+        let alice_key = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
+        let notes = [
+            ("v_placeholder", true, "Sent audio"),
+            ("v_caption", false, "Listen to this"),
+        ];
+        for (n, (id, from_me, body)) in notes.into_iter().enumerate() {
+            ctx.store
+                .upsert_message(&Message {
+                    chat: alice_key.clone(),
+                    msg_id: id.into(),
+                    sender_id: "alice".into(),
+                    sender_name: "Alice".into(),
+                    from_me,
+                    ts: format!("2026-12-04T10:0{n}:00Z"),
+                    body: body.into(),
+                    reply_to_id: None,
+                    reply_broadcast: false,
+                    media_kind: Some(postbox_core::MediaKind::Voice),
+                    mime_type: Some("audio/ogg".into()),
+                    filename: None,
+                    file_size: Some(ogg_bytes.len() as u64),
+                    reactions: vec![],
+                    read_status: ReadStatus::None,
+                    deleted: false,
+                })
+                .unwrap();
+        }
+
+        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+        cx.run_until_parked();
+        let (p_ix, c_ix) = cx.update(|cx| {
+            let vm = &shell.read(cx).vm;
+            let row = |id: &str| {
+                vm.timeline_items()
+                    .iter()
+                    .position(|item| {
+                        matches!(item, TimelineItem::MessageRow { message, .. }
+                        if message.msg_id == id)
+                    })
+                    .unwrap()
+            };
+            (row("v_placeholder"), row("v_caption"))
+        });
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // "Sent audio" only repeats the pill, so it is dropped; a real caption stays.
+            assert!(window.try_find(format!("msg-voice-{p_ix}")).is_some());
+            assert!(window.try_find(format!("msg-body-{p_ix}")).is_none());
+            assert!(window.try_find(format!("msg-voice-{c_ix}")).is_some());
+            assert!(window.try_find(format!("msg-body-{c_ix}")).is_some());
+            // Not downloaded yet: the round button carries the download icon.
+            assert_eq!(
+                window.find(format!("msg-voice-play-{p_ix}")).label(),
+                Some("Download voice note")
+            );
+            // Play, waveform, clock and speed share one row, with no footer line under it.
+            let mid_y = |id: String| window.find(id).bounds().center().y;
+            let play_y = mid_y(format!("msg-voice-play-{p_ix}"));
+            for part in ["wave", "clock", "speed"] {
+                let y = mid_y(format!("msg-voice-{part}-{p_ix}"));
+                assert!((y - play_y).abs() <= px(1.0), "{part} off row");
+            }
+            let pill = window.find(format!("msg-voice-{p_ix}")).bounds();
+            assert!(pill.size.height < px(31.0), "pill is {pill:?}");
+            let played = format!("msg-voice-played-{p_ix}");
+            assert!(window.try_find(played).is_none());
+
+            shell.update(cx, |this, cx| {
+                this.vm.apply_sync_event(SyncEvent::MediaDownloaded {
+                    chat: alice_key.clone(),
+                    msg_id: "v_placeholder".into(),
+                    path: voice_path.clone(),
+                    mime_type: "audio/ogg".into(),
+                    sha256: "sha-placeholder".into(),
+                });
+                this.sync_after_vm_change(window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find(format!("msg-voice-play-{p_ix}")).label(),
+                Some("Play voice note")
+            );
+            assert!(window.try_find(format!("msg-body-{p_ix}")).is_none());
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

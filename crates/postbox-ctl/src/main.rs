@@ -20,7 +20,7 @@ commands:
   font <60..160>                  text scale percentage
   chats [--provider P] [--archived] [--all] [--limit N]
   search <text>                   full-text search across messages
-  view <id|inbox|whatsapp|slack|telegram|signal>
+  view <all|provider:account>
   select <id> [--provider P] [--account A]
   messages [id] [--limit N]
   archive <id>
@@ -166,7 +166,7 @@ fn build_request(positional: &[String], options: &Options) -> Result<ControlRequ
             let target = ids
                 .first()
                 .cloned()
-                .ok_or_else(|| "usage: postboxctl view <id|inbox|provider>".to_owned())?;
+                .ok_or_else(|| "usage: postboxctl view <all|provider:account>".to_owned())?;
             Ok(ControlRequest::View { target })
         }
         "select" => {
@@ -330,6 +330,14 @@ mod tests {
     }
 
     #[test]
+    fn view_usage_matches_the_handler_contract() {
+        assert!(USAGE.contains("view <all|provider:account>"));
+        assert!(!USAGE.contains("inbox|whatsapp"));
+        let err = parse_args(&args(&["view"])).unwrap_err();
+        assert!(err.contains("view <all|provider:account>"));
+    }
+
+    #[test]
     fn every_documented_command_parses() {
         assert_eq!(
             parse_args(&args(&["status"])).unwrap().request,
@@ -381,9 +389,9 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_args(&args(&["view", "inbox"])).unwrap().request,
+            parse_args(&args(&["view", "all"])).unwrap().request,
             ControlRequest::View {
-                target: "inbox".into()
+                target: "all".into()
             }
         );
         assert_eq!(

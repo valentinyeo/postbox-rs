@@ -1287,15 +1287,14 @@ fn t1_a06_mark_read_wire_for_whatsapp_slack_signal_telegram() {
 
 #[test]
 fn t1_a06_pinned_chats_sort_above_unpinned_in_store() {
-    let ws = E2eWorkspace::new("t1_a06_pins");
-    let mut pinned = sample_chat(
+    let mut ws = E2eWorkspace::new("t1_a06_pins");
+    let pinned = sample_chat(
         Provider::Whatsapp,
         "personal",
         "pin@s.whatsapp.net",
         "Pinned Older",
         "2026-11-20T00:00:00Z",
     );
-    pinned.pinned = true;
     let newer = sample_chat(
         Provider::Whatsapp,
         "personal",
@@ -1304,6 +1303,7 @@ fn t1_a06_pinned_chats_sort_above_unpinned_in_store() {
         "2026-11-26T12:00:00Z",
     );
     ws.store.upsert_chat(&pinned, 100).unwrap();
+    ws.store.pin_chat(&pinned.key, 100).unwrap();
     ws.store.upsert_chat(&newer, 200).unwrap();
 
     let list = ws.store.list_inbox_chats(false, 10).unwrap();
@@ -2639,9 +2639,9 @@ fn t1_a13_postboxctl_cli_emits_valid_json_for_supported_commands() {
             },
         ),
         (
-            &["view", "inbox"],
+            &["view", "all"],
             ControlRequest::View {
-                target: "inbox".into(),
+                target: "all".into(),
             },
         ),
         (
@@ -2703,7 +2703,7 @@ fn t1_a13_postboxctl_round_trips_every_command_over_a_real_endpoint() {
         &["status"][..],
         &["theme", "amoled"][..],
         &["font", "125"][..],
-        &["view", "inbox"][..],
+        &["view", "all"][..],
         &["search", "hello"][..],
         &["archive", "c1"][..],
     ] {
@@ -2752,7 +2752,7 @@ fn t1_a13_control_request_all_11_variants_and_telemetry_schema() {
             text: "DXVA".into(),
         },
         ControlRequest::View {
-            target: "inbox".into(),
+            target: "all".into(),
         },
         ControlRequest::Select {
             id: "1@s.whatsapp.net".into(),
@@ -2906,4 +2906,153 @@ fn t1_a13_clean_exit_record_write_read_and_delete_lifecycle() {
 
     // M8 seam (`m7_os`): wire `CrashRecorder` clean `last-exit.txt` write + startup read-and-delete.
     let _hooks = M8HookRegistry::current();
+}
+
+#[test]
+fn ci_jobs_keep_timeouts_and_release_dependencies() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let workflow = fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
+    for job in ["core-linux", "desktop-windows", "release-windows"] {
+        let header = format!("  {job}:");
+        let mut lines = workflow.lines().skip_while(|line| *line != header);
+        assert_eq!(lines.next(), Some(header.as_str()), "missing job {job}");
+        let body: Vec<_> = lines
+            .take_while(|line| !line.starts_with("  ") || line.starts_with("    "))
+            .collect();
+        assert!(
+            body.contains(&"    timeout-minutes: 18"),
+            "{job} must time out after 18 minutes"
+        );
+        if job == "release-windows" {
+            assert!(body.contains(&"    needs: [core-linux, desktop-windows]"));
+        }
+    }
+}
+
+const DIRECT_PROVIDER_HOSTS: [&str; 4] = [
+    "api.slack.com",
+    "api.telegram.org",
+    "web.whatsapp.com",
+    "chat.signal.org",
+];
+
+#[derive(Default)]
+struct ProviderHostScan {
+    found: Vec<&'static str>,
+}
+
+impl ProviderHostScan {
+    fn check(&mut self, text: &str) {
+        for host in DIRECT_PROVIDER_HOSTS {
+            if text.contains(host) {
+                self.found.push(host);
+            }
+        }
+    }
+}
+
+fn is_test_only(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("cfg")
+            && attr
+                .parse_args::<syn::Path>()
+                .is_ok_and(|path| path.is_ident("test"))
+    })
+}
+
+impl<'ast> syn::visit::Visit<'ast> for ProviderHostScan {
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        if !is_test_only(&item.attrs) {
+            syn::visit::visit_item_mod(self, item);
+        }
+    }
+
+    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+        if !is_test_only(&item.attrs) {
+            syn::visit::visit_item_fn(self, item);
+        }
+    }
+
+    fn visit_lit_str(&mut self, literal: &'ast syn::LitStr) {
+        self.check(&literal.value());
+    }
+
+    fn visit_lit_byte_str(&mut self, literal: &'ast syn::LitByteStr) {
+        self.check(&String::from_utf8_lossy(&literal.value()));
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        self.check(&mac.tokens.to_string());
+    }
+}
+
+#[test]
+fn production_sources_use_hub_transport_and_isolate_unsafe_exceptions() {
+    use syn::visit::Visit;
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let crates = root.join("crates");
+    let platform = crates.join("postbox-platform/src");
+    let mut pending: Vec<_> = fs::read_dir(&crates)
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("src"))
+        .filter(|path| path.is_dir())
+        .collect();
+    assert!(!pending.is_empty());
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let source = fs::read_to_string(&path).unwrap();
+                let compact: String = source.chars().filter(|c| !c.is_whitespace()).collect();
+                let allows_unsafe = compact.split("allow(").skip(1).any(|tail| {
+                    tail.split(')')
+                        .next()
+                        .unwrap()
+                        .split(',')
+                        .any(|lint| lint == "unsafe_code")
+                });
+                assert!(
+                    !allows_unsafe || path.starts_with(&platform),
+                    "unsafe exception outside platform boundary: {}",
+                    path.display()
+                );
+                let file = syn::parse_file(&source).unwrap();
+                let mut scan = ProviderHostScan::default();
+                scan.visit_file(&file);
+                assert!(
+                    scan.found.is_empty(),
+                    "direct provider hosts in {}: {:?}",
+                    path.display(),
+                    scan.found
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn provider_host_scan_skips_tests_without_skipping_later_production_code() {
+    use syn::visit::Visit;
+
+    let file = syn::parse_file(
+        r#"
+        #[cfg(test)]
+        mod tests {
+            const HOST: &str = "api.slack.com";
+        }
+        #[cfg(test)]
+        fn test_fixture() { let _ = "api.telegram.org"; }
+        fn production() {
+            let _ = "web.whatsapp.com";
+            let _ = format!("https://chat.signal.org");
+        }
+        "#,
+    )
+    .unwrap();
+    let mut scan = ProviderHostScan::default();
+    scan.visit_file(&file);
+    assert_eq!(scan.found, ["web.whatsapp.com", "chat.signal.org"]);
 }

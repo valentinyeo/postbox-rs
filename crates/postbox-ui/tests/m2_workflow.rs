@@ -89,7 +89,7 @@ fn combined_inbox_vs_account_views_saved_order_preserves_absent_slots() {
         })
         .unwrap();
 
-    let mut wa_old_pinned = mk_chat(
+    let wa_old_pinned = mk_chat(
         Provider::Whatsapp,
         "personal",
         "1@s.whatsapp.net",
@@ -97,7 +97,6 @@ fn combined_inbox_vs_account_views_saved_order_preserves_absent_slots() {
         "2026-11-26T08:00:00Z",
         0,
     );
-    wa_old_pinned.pinned = true;
     let wa_new = mk_chat(
         Provider::Whatsapp,
         "personal",
@@ -107,6 +106,7 @@ fn combined_inbox_vs_account_views_saved_order_preserves_absent_slots() {
         0,
     );
     store.upsert_chat(&wa_old_pinned, 100).unwrap();
+    store.pin_chat(&wa_old_pinned.key, 100).unwrap();
     store.upsert_chat(&wa_new, 100).unwrap();
 
     let mut vm = PostboxViewModel::new(store, Keymap::postbox_defaults(), "0.1.0");

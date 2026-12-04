@@ -647,7 +647,12 @@ impl Store {
                 provider, account_id, chat_id, title, is_group,
                 archived_local, archived_remote, pinned, unread_count,
                 last_msg_ts, last_msg_preview, avatar_hash, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                EXISTS (SELECT 1 FROM pins
+                        WHERE provider = ?1 AND account_id = ?2 AND chat_id = ?3),
+                ?8, ?9, ?10, ?11, ?12
+            )
             ON CONFLICT(provider, account_id, chat_id) DO UPDATE SET
                 title = excluded.title,
                 is_group = excluded.is_group,
@@ -668,7 +673,6 @@ impl Store {
                 i64::from(chat.is_group),
                 i64::from(chat.archived_local),
                 i64::from(chat.archived_remote),
-                i64::from(chat.pinned),
                 i64::from(chat.unread_count),
                 norm_ts,
                 chat.last_msg_preview,
@@ -701,16 +705,18 @@ impl Store {
             let mut existing_stmt = tx.prepare(
                 "SELECT title, last_msg_ts FROM chats WHERE provider = ?1 AND account_id = ?2 AND chat_id = ?3",
             )?;
-            let mut pin_stmt = tx.prepare(
-                "SELECT 1 FROM pins WHERE provider = ?1 AND account_id = ?2 AND chat_id = ?3",
-            )?;
             let mut upsert_stmt = tx.prepare(
                 r#"
                 INSERT INTO chats (
                     provider, account_id, chat_id, title, is_group,
                     archived_local, archived_remote, pinned, unread_count,
                     last_msg_ts, last_msg_preview, avatar_hash, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                    EXISTS (SELECT 1 FROM pins
+                            WHERE provider = ?1 AND account_id = ?2 AND chat_id = ?3),
+                    ?8, ?9, ?10, ?11, ?12
+                )
                 ON CONFLICT(provider, account_id, chat_id) DO UPDATE SET
                     title = excluded.title,
                     is_group = excluded.is_group,
@@ -733,15 +739,6 @@ impl Store {
                     )
                     .optional()?;
 
-                let is_locally_pinned = pin_stmt
-                    .query_row(
-                        params![chat.key.provider.as_str(), chat.key.account, chat.key.id],
-                        |_| Ok(()),
-                    )
-                    .optional()?
-                    .is_some();
-
-                let effective_pinned = chat.pinned || is_locally_pinned;
                 let new_norm = normalize_timestamp(&chat.last_msg_ts);
                 let effective_ts = match existing.as_ref() {
                     Some((_, prev_ts)) if !prev_ts.is_empty() => {
@@ -763,7 +760,6 @@ impl Store {
                     i64::from(chat.is_group),
                     i64::from(chat.archived_local),
                     i64::from(chat.archived_remote),
-                    i64::from(effective_pinned),
                     i64::from(chat.unread_count),
                     effective_ts,
                     chat.last_msg_preview,
@@ -888,7 +884,12 @@ impl Store {
             .query_row(
                 r#"
                 SELECT provider, account_id, chat_id, title, is_group,
-                       archived_local, archived_remote, pinned, unread_count,
+                       archived_local, archived_remote,
+                       EXISTS (SELECT 1 FROM pins
+                               WHERE pins.provider = chats.provider
+                                 AND pins.account_id = chats.account_id
+                                 AND pins.chat_id = chats.chat_id) AS pinned,
+                       unread_count,
                        last_msg_ts, last_msg_preview, avatar_hash
                 FROM chats
                 WHERE provider = ?1 AND account_id = ?2 AND chat_id = ?3
@@ -908,7 +909,12 @@ impl Store {
         let sql = if include_archived {
             r#"
             SELECT provider, account_id, chat_id, title, is_group,
-                   archived_local, archived_remote, pinned, unread_count,
+                   archived_local, archived_remote,
+                   EXISTS (SELECT 1 FROM pins
+                           WHERE pins.provider = chats.provider
+                             AND pins.account_id = chats.account_id
+                             AND pins.chat_id = chats.chat_id) AS pinned,
+                   unread_count,
                    last_msg_ts, last_msg_preview, avatar_hash
             FROM chats
             ORDER BY pinned DESC, last_msg_ts DESC
@@ -917,7 +923,12 @@ impl Store {
         } else {
             r#"
             SELECT provider, account_id, chat_id, title, is_group,
-                   archived_local, archived_remote, pinned, unread_count,
+                   archived_local, archived_remote,
+                   EXISTS (SELECT 1 FROM pins
+                           WHERE pins.provider = chats.provider
+                             AND pins.account_id = chats.account_id
+                             AND pins.chat_id = chats.chat_id) AS pinned,
+                   unread_count,
                    last_msg_ts, last_msg_preview, avatar_hash
             FROM chats
             WHERE archived_local = 0 AND archived_remote = 0
@@ -966,7 +977,12 @@ impl Store {
                 let sql = format!(
                     r#"
                     SELECT provider, account_id, chat_id, title, is_group,
-                           archived_local, archived_remote, pinned, unread_count,
+                           archived_local, archived_remote,
+                           EXISTS (SELECT 1 FROM pins
+                                   WHERE pins.provider = chats.provider
+                                     AND pins.account_id = chats.account_id
+                                     AND pins.chat_id = chats.chat_id) AS pinned,
+                           unread_count,
                            last_msg_ts, last_msg_preview, avatar_hash
                     FROM chats
                     {where_sql}
@@ -990,7 +1006,12 @@ impl Store {
                 let sql = format!(
                     r#"
                     SELECT provider, account_id, chat_id, title, is_group,
-                           archived_local, archived_remote, pinned, unread_count,
+                           archived_local, archived_remote,
+                           EXISTS (SELECT 1 FROM pins
+                                   WHERE pins.provider = chats.provider
+                                     AND pins.account_id = chats.account_id
+                                     AND pins.chat_id = chats.chat_id) AS pinned,
+                           unread_count,
                            last_msg_ts, last_msg_preview, avatar_hash
                     FROM chats
                     {where_sql}
@@ -1747,6 +1768,11 @@ mod tests {
             .pragma_query_value(None, "cache_size", |row| row.get(0))
             .unwrap();
         assert_eq!(file_cache_size, -2_000);
+        let journal_mode: String = file_store
+            .conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        assert_eq!(journal_mode, "wal");
         drop(file_store);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("db-wal"));
@@ -2385,7 +2411,7 @@ mod tests {
 
     #[test]
     fn accounts_and_filtered_chats_honor_inbox_vs_account_sorting_and_archive_rules() {
-        let store = Store::open_in_memory().unwrap();
+        let mut store = Store::open_in_memory().unwrap();
         let wa = Account {
             provider: Provider::Whatsapp,
             account_id: "main".into(),
@@ -2454,6 +2480,7 @@ mod tests {
         ] {
             store.upsert_chat(c, 100).unwrap();
         }
+        store.pin_chat(&wa_pinned.key, 100).unwrap();
         assert_eq!(
             store.get_chat(&wa_pinned.key).unwrap(),
             Some(wa_pinned.clone())

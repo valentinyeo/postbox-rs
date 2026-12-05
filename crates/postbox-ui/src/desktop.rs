@@ -4747,8 +4747,8 @@ impl Render for PostboxShell {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .gap_2()
-                    .px_3()
+                    .gap_2p5()
+                    .px_2p5()
                     .py_1p5()
                     .rounded(px(REPLY_PREVIEW_RADIUS_PX))
                     .bg(rgb(p.secondary))
@@ -4759,21 +4759,40 @@ impl Render for PostboxShell {
                             .flex_1()
                             .min_w_0()
                             .flex()
-                            .flex_col()
+                            .flex_row()
+                            .items_stretch()
+                            .gap_2p5()
                             .child(
                                 div()
-                                    .text_size(px(TYPE_LABEL_PX))
-                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                    .text_color(rgb(p.foreground))
-                                    .truncate()
-                                    .child(format!("Replying to {sender}")),
+                                    .id("composer-reply-quote-bar")
+                                    .test_support()
+                                    .w(px(2.0))
+                                    .my_0p5()
+                                    .rounded_full()
+                                    .flex_shrink_0()
+                                    .bg(rgb(p.muted_foreground)),
                             )
                             .child(
                                 div()
-                                    .text_size(px(TYPE_TIME_PX))
-                                    .text_color(rgb(p.muted_foreground))
-                                    .truncate()
-                                    .child(snippet),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(TYPE_LABEL_PX))
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(rgb(p.foreground))
+                                            .truncate()
+                                            .child(format!("Replying to {sender}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(TYPE_TIME_PX))
+                                            .text_color(rgb(p.muted_foreground))
+                                            .truncate()
+                                            .child(snippet),
+                                    ),
                             ),
                     )
                     .child(
@@ -8529,6 +8548,11 @@ mod desktop_tests {
             );
             window.render_frame(cx);
             assert!(window.try_find("composer-reply-preview").is_some());
+            let preview = window.find("composer-reply-preview").bounds();
+            let bar = window.find("composer-reply-quote-bar").bounds();
+            assert!(bar.size.width <= px(3.0));
+            assert!(bar.size.height > px(0.0));
+            assert!(bar.left() > preview.left());
             window.click("composer-reply-cancel-btn", cx);
         })
         .unwrap();

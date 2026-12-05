@@ -1028,6 +1028,7 @@ impl PostboxShell {
                             this.sync_after_vm_change(window, cx);
                         } else if this.vm.submit_composer_message() {
                             state.update(cx, |input, cx| input.clean(window, cx));
+                            this.vm.set_focus(FocusTarget::Composer);
                             this.sync_after_vm_change(window, cx);
                         }
                     }
@@ -1036,7 +1037,12 @@ impl PostboxShell {
                         cx.notify();
                     }
                     InputEvent::Blur => {
-                        if !this.vm.voice_record_state().is_active()
+                        // GPUI also reports a blur when the window loses OS focus (Alt+Tab, a
+                        // Windows toast) while the composer keeps window focus. Only a real move
+                        // elsewhere hands the keys to the chat list.
+                        let still_focused = state.read(cx).focus_handle(cx).is_focused(window);
+                        if !still_focused
+                            && !this.vm.voice_record_state().is_active()
                             && !this.vm.is_dictation_active()
                         {
                             this.vm.set_composer_focused(false);
@@ -1082,6 +1088,7 @@ impl PostboxShell {
                             this.sync_after_vm_change(window, cx);
                         } else if this.vm.submit_thread_reply() {
                             state.update(cx, |input, cx| input.clean(window, cx));
+                            this.vm.set_focus(FocusTarget::ThreadComposer);
                             this.sync_after_vm_change(window, cx);
                         }
                     }
@@ -1326,6 +1333,13 @@ impl PostboxShell {
         cx: &mut Context<Self>,
     ) {
         self.sync_selections_to_vm(cx);
+        // A sync batch re-applies `vm.focus()`. If the view model drifted to the chat list while
+        // the composer still holds focus, that would move typing into chat-list keys mid-word.
+        if self.vm.focus() == FocusTarget::ChatList
+            && self.composer.read(cx).focus_handle(cx).is_focused(window)
+        {
+            self.vm.set_focus(FocusTarget::Composer);
+        }
         let mut total_prepended = 0usize;
         for ev in events {
             total_prepended += self.vm.apply_sync_event(ev);
@@ -1348,39 +1362,32 @@ impl PostboxShell {
     }
 
     fn sync_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.vm.voice_record_state().is_active()
+        let voice_owns_keys = self.vm.voice_record_state().is_active()
             && !self.vm.palette_open()
             && !self.vm.shortcuts_open()
             && self.vm.lightbox().is_none()
             && self.vm.emoji_picker().is_none()
-            && !self.vm.giphy_picker().is_open()
-        {
-            self.voice_record_focus.focus(window, cx);
-            return;
-        }
-        match self.vm.focus() {
-            FocusTarget::ChatList => self.sidebar_focus.focus(window, cx),
-            FocusTarget::MessageList => self.message_list_focus.focus(window, cx),
-            FocusTarget::Composer => self
-                .composer
-                .update(cx, |input, cx| input.focus(window, cx)),
-            FocusTarget::ThreadComposer => self
-                .thread_composer
-                .update(cx, |input, cx| input.focus(window, cx)),
-            FocusTarget::ThreadBroadcast => self.thread_broadcast_focus.focus(window, cx),
-            FocusTarget::Palette => self
-                .palette_state
-                .update(cx, |state, cx| state.focus(window, cx)),
-            FocusTarget::ShortcutsOverlay => self.root_focus.focus(window, cx),
-            FocusTarget::Lightbox => self.lightbox_focus.focus(window, cx),
-            FocusTarget::EmojiPicker => self
-                .emoji_search_input
-                .update(cx, |input, cx| input.focus(window, cx)),
-            FocusTarget::GiphyPicker => self
-                .giphy_search_input
-                .update(cx, |input, cx| input.focus(window, cx)),
-            FocusTarget::VideoPlayer => self.video_player_focus.focus(window, cx),
-        }
+            && !self.vm.giphy_picker().is_open();
+        let handle = if voice_owns_keys {
+            self.voice_record_focus.clone()
+        } else {
+            match self.vm.focus() {
+                FocusTarget::ChatList => self.sidebar_focus.clone(),
+                FocusTarget::MessageList => self.message_list_focus.clone(),
+                FocusTarget::Composer => self.composer.read(cx).focus_handle(cx),
+                FocusTarget::ThreadComposer => self.thread_composer.read(cx).focus_handle(cx),
+                FocusTarget::ThreadBroadcast => self.thread_broadcast_focus.clone(),
+                FocusTarget::Palette => self.palette_state.read(cx).focus_handle(cx),
+                FocusTarget::ShortcutsOverlay => self.root_focus.clone(),
+                FocusTarget::Lightbox => self.lightbox_focus.clone(),
+                FocusTarget::EmojiPicker => self.emoji_search_input.read(cx).focus_handle(cx),
+                FocusTarget::GiphyPicker => self.giphy_search_input.read(cx).focus_handle(cx),
+                FocusTarget::VideoPlayer => self.video_player_focus.clone(),
+            }
+        };
+        // Every background sync batch lands here. Focusing the bare handle is a no-op when it
+        // already holds focus, unlike the inputs' own `focus()`, which restarts the caret blink.
+        handle.focus(window, cx);
     }
 
     /// M5.5 RAM diet: drops the previous chat's inline media and animated GIF textures when the
@@ -3878,6 +3885,7 @@ impl PostboxShell {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.sync_selections_to_vm(cx);
                                     this.vm.submit_thread_reply();
+                                    this.vm.set_focus(FocusTarget::ThreadComposer);
                                     this.sync_after_vm_change(window, cx);
                                 }))
                                 .child("Reply"),
@@ -4811,6 +4819,7 @@ impl Render for PostboxShell {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.vm.cancel_reply();
+                                this.vm.set_focus(FocusTarget::Composer);
                                 this.sync_after_vm_change(window, cx);
                             }))
                             .child(small_icon(gpui_kit::assets::IconName::X)),
@@ -4855,6 +4864,15 @@ impl Render for PostboxShell {
                     }
                 }),
             )
+            // `Textarea` propagates a submitting Enter, and the message list around the card binds
+            // Enter to `OpenImageLightbox`: sending must never also open a highlighted image.
+            .on_action(cx.listener(|this, _: &OpenImageLightbox, _, cx| {
+                if this.vm.composer_text().trim().is_empty()
+                    && this.vm.staged_attachments().is_empty()
+                {
+                    cx.propagate();
+                }
+            }))
             .on_action(cx.listener(|this, _: &PasteImage, window, cx| {
                 let plat = NativePlatform::default();
                 let payload = plat
@@ -14158,6 +14176,169 @@ mod desktop_tests {
         .unwrap();
 
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    // --- PORU-67: the caret stays in the composer while a sent message is in flight -----------
+
+    fn open_chat_key(shell: &Entity<PostboxShell>, cx: &App) -> ChatKey {
+        shell.read(cx).vm.selected_chat().unwrap().key.clone()
+    }
+
+    fn outbox_bodies(shell: &Entity<PostboxShell>, cx: &App) -> Vec<String> {
+        let outbox = shell.read(cx).vm.store().list_outbox().unwrap();
+        outbox.into_iter().map(|row| row.text_body).collect()
+    }
+
+    /// `u` toggles `Unread only` in the chat list, so it shows where the keys went: it must type
+    /// into the composer, and the open chat must stay open.
+    fn assert_u_types_into_the_composer(
+        cx: &mut TestAppContext,
+        handle: WindowHandle<Root>,
+        shell: &Entity<PostboxShell>,
+        chat: &ChatKey,
+    ) {
+        press_and_settle(cx, handle, "u");
+        cx.update(|cx| {
+            let vm = &shell.read(cx).vm;
+            assert!(!vm.unread_only(), "u must not toggle Unread only");
+            assert_eq!(&open_chat_key(shell, cx), chat, "the open chat stays open");
+            assert_eq!(vm.composer_text(), "u", "u types into the composer");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn clicking_send_keeps_the_caret_in_the_composer(cx: &mut TestAppContext) {
+        let (handle, shell) = open_active_shell(cx);
+        click_and_settle(cx, handle, "chat-row-0");
+        let chat = cx.update(|cx| open_chat_key(&shell, cx));
+        cx.update_window(handle.into(), |_, window, cx| window.input("first", cx))
+            .unwrap();
+        cx.run_until_parked();
+
+        click_and_settle(cx, handle, "composer-send-btn");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(outbox_bodies(&shell, cx), ["first"]);
+            assert_composer_has_focus(&shell, window, cx, "clicking send");
+            let padding = Point {
+                x: px(3.0),
+                y: px(3.0),
+            };
+            window.click_at("composer-container", padding, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_composer_has_focus(&shell, window, cx, "clicking the composer card padding");
+        })
+        .unwrap();
+
+        assert_u_types_into_the_composer(cx, handle, &shell, &chat);
+    }
+
+    #[gpui_kit::test]
+    fn leaving_the_window_while_a_send_is_in_flight_keeps_the_caret_in_the_composer(
+        cx: &mut TestAppContext,
+    ) {
+        let (handle, shell) = open_active_shell(cx);
+        click_and_settle(cx, handle, "chat-row-0");
+        let chat = cx.update(|cx| open_chat_key(&shell, cx));
+        cx.update_window(handle.into(), |_, window, cx| window.input("msg 1", cx))
+            .unwrap();
+        cx.run_until_parked();
+        press_and_settle(cx, handle, "enter");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(outbox_bodies(&shell, cx), ["msg 1"]);
+            assert!(shell.read(cx).vm.lightbox().is_none());
+            assert_composer_has_focus(&shell, window, cx, "sending with Enter");
+        })
+        .unwrap();
+
+        // Alt+Tab or a Windows toast: GPUI blurs the composer once the window is inactive.
+        let mut visual = gpui_kit::VisualTestContext::from_window(handle.into(), cx);
+        visual.deactivate_window();
+        cx.update_window(handle.into(), |_, window, cx| {
+            assert!(!window.is_window_active());
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // The send round-trip lands while the user is away.
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                assert_eq!(
+                    this.vm.focus(),
+                    FocusTarget::Composer,
+                    "the inactive-window blur keeps the composer"
+                );
+                this.apply_sync_events(
+                    vec![
+                        SyncEvent::OutboxUpdated {
+                            chat: chat.clone(),
+                            notice: None,
+                        },
+                        SyncEvent::MessagesUpdated {
+                            chat: chat.clone(),
+                            prepended: 0,
+                            exhausted: false,
+                        },
+                        SyncEvent::ChatsUpdated { reset: false },
+                    ],
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    this.vm.focus(),
+                    FocusTarget::Composer,
+                    "background sync keeps the composer"
+                );
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_composer_has_focus(&shell, window, cx, "returning to the window");
+        })
+        .unwrap();
+
+        assert_u_types_into_the_composer(cx, handle, &shell, &chat);
+    }
+
+    #[gpui_kit::test]
+    fn cancelling_a_reply_keeps_the_caret_in_the_composer(cx: &mut TestAppContext) {
+        let (handle, shell) = open_active_shell(cx);
+        let chat = cx.update(|cx| open_chat_key(&shell, cx));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.hover("msg-bubble-1", cx);
+            window.click("msg-reply-btn-1", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(shell.read(cx).vm.reply_to_msg_id(), Some("m1"));
+            assert_composer_has_focus(&shell, window, cx, "starting a reply");
+        })
+        .unwrap();
+
+        click_and_settle(cx, handle, "composer-reply-cancel-btn");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(shell.read(cx).vm.reply_to_msg_id(), None);
+            assert_composer_has_focus(&shell, window, cx, "cancelling the reply");
+        })
+        .unwrap();
+
+        assert_u_types_into_the_composer(cx, handle, &shell, &chat);
     }
 
     // --- PORU-47: archiving opens the next chat down, and Ctrl+Z / Z takes it back ----------

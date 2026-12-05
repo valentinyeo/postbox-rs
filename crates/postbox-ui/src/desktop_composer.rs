@@ -5,6 +5,7 @@
 
 use crate::desktop::{COMPOSER_ACTION_BUTTON_PX, COMPOSER_MENU_WIDTH_PX, PostboxShell};
 use crate::theme::ShadcnPalette;
+use crate::viewmodel::FocusTarget;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -185,6 +186,8 @@ impl PostboxShell {
                         } else {
                             this.vm.submit_composer_message();
                         }
+                        // The next message is typed right away, while this one is still in flight.
+                        this.vm.set_focus(FocusTarget::Composer);
                         this.sync_after_vm_change(window, cx);
                     }))
                     .child(

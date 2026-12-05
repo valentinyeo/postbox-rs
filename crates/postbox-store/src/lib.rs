@@ -2166,6 +2166,85 @@ mod tests {
     }
 
     #[test]
+    fn sms_account_chat_and_message_round_trip_into_the_combined_inbox() {
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .upsert_account(&Account {
+                provider: Provider::Sms,
+                account_id: "sms".into(),
+                label: "SMS".into(),
+                state: "connected".into(),
+                sort_order: 4,
+                last_event_at: None,
+            })
+            .unwrap();
+        let accounts = store.list_accounts().unwrap();
+        let sms_account = accounts
+            .iter()
+            .find(|a| a.provider == Provider::Sms)
+            .unwrap();
+        assert_eq!(sms_account.view_key(), "sms:sms");
+        assert_eq!(sms_account.label, "SMS");
+
+        let rows = [
+            (Provider::Whatsapp, "main", "wa@s.whatsapp.net", "09"),
+            (Provider::Slack, "T1", "slack:T1:C1", "10"),
+            (Provider::Sms, "sms", "sms:conv-42", "11"),
+            (Provider::Telegram, "telegram", "telegram:1", "08"),
+            (Provider::Signal, "signal", "signal:u1", "07"),
+        ];
+        for (provider, account, id, hour) in rows {
+            let ts = format!("2026-12-05T{hour}:00:00Z");
+            store
+                .upsert_chat(&sample_chat(provider, account, id, id, &ts), 100)
+                .unwrap();
+        }
+        let inbox = store
+            .list_chats_filtered(&ViewTab::CombinedInbox, false, false, false, 50)
+            .unwrap();
+        let ids: Vec<&str> = inbox.iter().map(|c| c.key.id.as_str()).collect();
+        let expected = [
+            "sms:conv-42",
+            "slack:T1:C1",
+            "wa@s.whatsapp.net",
+            "telegram:1",
+            "signal:u1",
+        ];
+        assert_eq!(ids, expected);
+        assert_eq!(inbox[0].key.provider, Provider::Sms);
+        assert_eq!(inbox[0].key.account, "sms");
+
+        let sms_key = ChatKey::new(Provider::Sms, "sms", "sms:conv-42");
+        store
+            .upsert_message(&Message {
+                chat: sms_key.clone(),
+                msg_id: "sms-1".into(),
+                sender_id: "+15550100".into(),
+                sender_name: "Mom".into(),
+                from_me: false,
+                ts: "2026-12-05T11:00:00Z".into(),
+                body: "Pick up oat milk".into(),
+                reply_to_id: None,
+                reply_broadcast: false,
+                media_kind: None,
+                mime_type: None,
+                filename: None,
+                file_size: None,
+                reactions: vec![],
+                read_status: ReadStatus::None,
+                deleted: false,
+            })
+            .unwrap();
+        let loaded = store.list_messages(&sms_key, 10, None).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].chat, sms_key);
+        assert_eq!(loaded[0].body, "Pick up oat milk");
+        let hits = store.search_messages_fts("oat", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].chat, sms_key);
+    }
+
+    #[test]
     fn upsert_message_round_trips_all_fields_and_paginates_chronologically() {
         let mut store = Store::open_in_memory().unwrap();
         let chat = ChatKey::new(Provider::Whatsapp, "main", "49123@s.whatsapp.net");

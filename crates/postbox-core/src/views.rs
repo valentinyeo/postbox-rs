@@ -2,11 +2,12 @@ use crate::{Account, Chat, ChatKey, Provider};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
-pub const DEFAULT_PROVIDER_ORDER: [Provider; 4] = [
+pub const DEFAULT_PROVIDER_ORDER: [Provider; 5] = [
     Provider::Whatsapp,
     Provider::Slack,
     Provider::Telegram,
     Provider::Signal,
+    Provider::Sms,
 ];
 
 /// Parses `"provider:account"` (`messenger_view.zig:75-80`).
@@ -30,8 +31,11 @@ pub fn format_account_label(provider: Provider, account: &str, workspace_or_name
         Provider::Slack => "Slack",
         Provider::Telegram => "Telegram",
         Provider::Signal => "Signal",
+        Provider::Sms => "SMS",
     };
-    if provider == Provider::Signal || (provider == Provider::Telegram && account == "telegram") {
+    if matches!(provider, Provider::Signal | Provider::Sms)
+        || (provider == Provider::Telegram && account == "telegram")
+    {
         return prefix.to_owned();
     }
     let suffix = if !workspace_or_name.is_empty() {
@@ -393,6 +397,19 @@ mod tests {
             activity.retain(&key, "2026-11-26T10:05:00Z"),
             "2026-11-26T10:05:00Z"
         );
+    }
+
+    #[test]
+    fn sms_account_label_view_key_and_default_order() {
+        assert_eq!(format_account_label(Provider::Sms, "sms", ""), "SMS");
+        let named = format_account_label(Provider::Sms, "sms", "Pixel 9");
+        assert_eq!(named, "SMS");
+        assert_eq!(DEFAULT_PROVIDER_ORDER.last(), Some(&Provider::Sms));
+        assert_eq!(parse_view_key("sms:sms"), Some((Provider::Sms, "sms")));
+        let merged = merge_order(&[], &[sample_account(Provider::Sms, "sms", "SMS")]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].view_key(), "sms:sms");
+        assert_eq!(merged[0].label, "SMS");
     }
 
     #[test]

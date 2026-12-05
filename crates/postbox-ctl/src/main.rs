@@ -72,7 +72,7 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
                     .next()
                     .ok_or_else(|| "--provider needs a value".to_owned())?;
                 options.provider = Some(Provider::parse(raw).ok_or_else(|| {
-                    format!("unknown provider: {raw} (whatsapp|slack|telegram|signal)")
+                    format!("unknown provider: {raw} (whatsapp|slack|telegram|signal|sms)")
                 })?);
             }
             "--account" => {

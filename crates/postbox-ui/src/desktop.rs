@@ -124,6 +124,7 @@ pub fn rail_provider_badge(provider: Provider) -> &'static str {
         Provider::Slack => "SL",
         Provider::Telegram => "TG",
         Provider::Signal => "SG",
+        Provider::Sms => "SM",
     }
 }
 
@@ -134,6 +135,7 @@ pub fn sidebar_provider_glyph(provider: Provider) -> &'static str {
         Provider::Slack => "S",
         Provider::Telegram => "TG",
         Provider::Signal => "SG",
+        Provider::Sms => "SM",
     }
 }
 
@@ -144,6 +146,7 @@ pub fn sidebar_provider_color(provider: Provider) -> u32 {
         Provider::Slack => 0x4A154B,
         Provider::Telegram => 0x2AABEE,
         Provider::Signal => 0x3A76F0,
+        Provider::Sms => 0x0F766E,
     }
 }
 
@@ -154,6 +157,7 @@ pub fn provider_display_name(provider: Provider) -> &'static str {
         Provider::Slack => "Slack",
         Provider::Telegram => "Telegram",
         Provider::Signal => "Signal",
+        Provider::Sms => "SMS",
     }
 }
 
@@ -5637,6 +5641,24 @@ mod radius_tests {
         assert_eq!(sidebar_provider_glyph(Provider::Telegram), "TG");
         assert_eq!(sidebar_provider_glyph(Provider::Signal), "SG");
         assert_eq!(rail_provider_badge(Provider::Whatsapp), "WA");
+    }
+
+    #[test]
+    fn sms_provider_identity_reads_as_sms_with_a_legible_badge() {
+        assert_eq!(rail_provider_badge(Provider::Sms), "SM");
+        assert_eq!(sidebar_provider_glyph(Provider::Sms), "SM");
+        assert_eq!(provider_display_name(Provider::Sms), "SMS");
+        let color = sidebar_provider_color(Provider::Sms);
+        assert!(crate::theme::contrast_ratio(0xFFFFFF, color) >= 4.5);
+        for other in [
+            Provider::Whatsapp,
+            Provider::Slack,
+            Provider::Telegram,
+            Provider::Signal,
+        ] {
+            assert_ne!(sidebar_provider_color(other), color);
+            assert_ne!(rail_provider_badge(other), "SM");
+        }
     }
 }
 

@@ -501,6 +501,7 @@ mod tests {
                 (Provider::Slack, "slack"),
                 (Provider::Signal, "signal"),
                 (Provider::Telegram, "telegram"),
+                (Provider::Sms, "sms"),
             ] {
                 assert_eq!(provider_query_name(provider), name);
                 let request = chats_request_for_provider(archived, 500, Some(provider));

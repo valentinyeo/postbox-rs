@@ -40,6 +40,7 @@ pub fn missing_chat_note(provider: Provider) -> &'static str {
         Provider::Slack => "Could not find that Slack channel.",
         Provider::Telegram => "Could not find that Telegram chat.",
         Provider::Signal => "Could not find that Signal chat.",
+        Provider::Sms => "Could not find that SMS chat.",
     }
 }
 
@@ -159,6 +160,7 @@ mod tests {
             Provider::Slack,
             Provider::Telegram,
             Provider::Signal,
+            Provider::Sms,
         ] {
             let chat = ChatKey::new(provider, "account /?#%", "chat/é@host");
             let url = build(&chat, Some("message/?#% é"));

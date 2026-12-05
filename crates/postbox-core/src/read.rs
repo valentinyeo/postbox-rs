@@ -221,6 +221,7 @@ pub enum ReceiptCapability {
     TelegramDm,
     Signal,
     SignalDm,
+    Sms,
 }
 
 impl ReceiptCapability {
@@ -233,6 +234,7 @@ impl ReceiptCapability {
             (Provider::Telegram, true) => Self::Telegram,
             (Provider::Signal, false) => Self::SignalDm,
             (Provider::Signal, true) => Self::Signal,
+            (Provider::Sms, _) => Self::Sms,
         }
     }
 }
@@ -279,7 +281,8 @@ pub fn compute_tick(
     match cap {
         ReceiptCapability::WhatsappDm
         | ReceiptCapability::TelegramDm
-        | ReceiptCapability::SignalDm => {
+        | ReceiptCapability::SignalDm
+        | ReceiptCapability::Sms => {
             if read_by >= 1 {
                 ReceiptTick::Read
             } else if delivered >= 1 {
@@ -422,5 +425,41 @@ mod tests {
         assert_eq!(select_read_message_id(&msgs), Some("m_real"));
         // If only reaction-only and own messages exist, returns None.
         assert_eq!(select_read_message_id(&msgs[1..]), None);
+    }
+
+    #[test]
+    fn sms_chats_take_message_receipts_and_select_the_newest_incoming_id() {
+        for is_group in [false, true] {
+            let cap = ReceiptCapability::for_chat(Provider::Sms, is_group);
+            assert_eq!(cap, ReceiptCapability::Sms);
+            let own = |d, r| compute_tick(cap, true, true, false, d, r);
+            assert_eq!(own(0, 0), ReceiptTick::Sent);
+            assert_eq!(own(1, 0), ReceiptTick::Delivered);
+            assert_eq!(own(1, 1), ReceiptTick::Read);
+            let incoming = compute_tick(cap, false, true, false, 1, 1);
+            assert_eq!(incoming, ReceiptTick::None);
+        }
+
+        let chat = ChatKey::new(Provider::Sms, "sms", "sms:conv-42");
+        let msg = |id: &str, from_me: bool| Message {
+            chat: chat.clone(),
+            msg_id: id.into(),
+            sender_id: "+15550100".into(),
+            sender_name: "Mom".into(),
+            from_me,
+            ts: "2026-12-05T10:00:00Z".into(),
+            body: "hi".into(),
+            reply_to_id: None,
+            reply_broadcast: false,
+            media_kind: None,
+            mime_type: None,
+            filename: None,
+            file_size: None,
+            reactions: Vec::new(),
+            read_status: ReadStatus::None,
+            deleted: false,
+        };
+        let msgs = vec![msg("sms_in", false), msg("sms_out", true)];
+        assert_eq!(select_read_message_id(&msgs), Some("sms_in"));
     }
 }

@@ -175,7 +175,7 @@ pub fn rank_mentions(
 /// Formats provider-specific mention insertion syntax (`mention_index.zig:64-73`):
 /// - Slack: `<@handle>` (or `<!here>` for `@here`)
 /// - WhatsApp: `@handle`
-/// - Signal / Telegram: `@display_name`
+/// - Signal / Telegram / SMS: `@display_name`
 pub fn format_mention_insertion(provider: Provider, m: &MentionMatch) -> String {
     if m.is_here {
         return match provider {
@@ -194,7 +194,7 @@ pub fn format_mention_insertion(provider: Provider, m: &MentionMatch) -> String 
     match provider {
         Provider::Slack => format!("<@{handle}>"),
         Provider::Whatsapp => format!("@{handle}"),
-        Provider::Signal | Provider::Telegram => format!("@{}", c.display_name),
+        Provider::Signal | Provider::Telegram | Provider::Sms => format!("@{}", c.display_name),
     }
 }
 

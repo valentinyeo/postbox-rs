@@ -236,6 +236,32 @@ mod tests {
     }
 
     #[test]
+    fn normalizes_sms_chats_and_messages_into_the_sms_view() {
+        let chats = normalize_chats(
+            r#"[{"jid":"sms:conv-42","provider":"sms","account":"ignored","name":"Mom"}]"#,
+            "hub",
+        )
+        .unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].provider, Provider::Sms);
+        assert_eq!(chats[0].view_account, "sms");
+        assert!(!chats[0].is_group);
+        let chat = chats[0].to_core_chat(false, false);
+        let expected = postbox_core::ChatKey::new(Provider::Sms, "sms", "sms:conv-42");
+        assert_eq!(chat.key, expected);
+        assert_eq!(chat.title, "Mom");
+
+        let raw = r#"[{"MsgID":"sms-1","ChatJID":"sms:conv-42","FromMe":false,"Timestamp":"2026-12-05T10:00:00Z","Text":"Call me"}]"#;
+        let msgs = normalize_messages(raw, "sms:conv-42").unwrap();
+        assert_eq!(msgs.len(), 1);
+        let core = msgs[0].to_core_message(&chat.key, false);
+        assert_eq!(core.chat, expected);
+        assert_eq!(core.msg_id, "sms-1");
+        assert_eq!(core.body, "Call me");
+        assert!(!core.from_me);
+    }
+
+    #[test]
     fn sse_parser_validates_id_match_and_backoff_handles_eof_and_wake_poll() {
         let mut parser = SseParser::new();
         let good = b": heartbeat\r\n\r\nid: 42\r\ndata: {\"id\":42,\"kind\":\"msg\",\"chat\":\"c1\"}\r\n\r\n";

@@ -238,7 +238,10 @@ async fn start_mock_hub(
                     ("POST", "/v1/wazig/archive") => {
                         let val: Value = serde_json::from_slice(body).unwrap_or(json!({}));
                         let chat = val["chat"].as_str().unwrap_or("");
-                        if chat.starts_with("signal:") || chat.starts_with("telegram:") {
+                        if chat.starts_with("signal:")
+                            || chat.starts_with("telegram:")
+                            || chat.starts_with("sms:")
+                        {
                             (
                                 502,
                                 "application/json",
@@ -828,6 +831,10 @@ async fn archive_batch_partial_failure_and_signal_502_local_fallback() {
     );
     assert_eq!(
         client.archive("telegram:123", true).await.unwrap(),
+        ArchiveOutcome::ManagedLocally
+    );
+    assert_eq!(
+        client.archive("sms:conv-42", true).await.unwrap(),
         ArchiveOutcome::ManagedLocally
     );
     assert_eq!(

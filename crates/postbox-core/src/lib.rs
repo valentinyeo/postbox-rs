@@ -34,6 +34,7 @@ pub enum Provider {
     Slack,
     Telegram,
     Signal,
+    Sms,
 }
 
 impl Provider {
@@ -43,6 +44,7 @@ impl Provider {
             Self::Slack => "slack",
             Self::Telegram => "telegram",
             Self::Signal => "signal",
+            Self::Sms => "sms",
         }
     }
 
@@ -52,6 +54,7 @@ impl Provider {
             "slack" => Some(Self::Slack),
             "telegram" => Some(Self::Telegram),
             "signal" => Some(Self::Signal),
+            "sms" => Some(Self::Sms),
             _ => None,
         }
     }
@@ -465,6 +468,17 @@ mod tests {
         let personal = ChatKey::new(Provider::Whatsapp, "personal", "12345@s.whatsapp.net");
         let business = ChatKey::new(Provider::Whatsapp, "business", "12345@s.whatsapp.net");
         assert_ne!(personal, business);
+    }
+
+    #[test]
+    fn sms_provider_round_trips_through_str_parse_and_serde() {
+        assert_eq!(Provider::Sms.as_str(), "sms");
+        assert_eq!(Provider::parse("sms"), Some(Provider::Sms));
+        assert_eq!(Provider::parse("SMS"), Some(Provider::Sms));
+        let json = serde_json::to_string(&Provider::Sms).unwrap();
+        assert_eq!(json, "\"sms\"");
+        let decoded: Provider = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, Provider::Sms);
     }
 
     #[test]

@@ -249,6 +249,7 @@ pub enum ProviderBadge {
     WhatsappMark,
     TelegramMark,
     SignalMark,
+    SmsMark,
     Letter(&'static str),
 }
 
@@ -283,6 +284,13 @@ pub const fn provider_badge(
         Provider::Signal => {
             if brand_marks_enabled {
                 ProviderBadge::SignalMark
+            } else {
+                ProviderBadge::Letter("S")
+            }
+        }
+        Provider::Sms => {
+            if brand_marks_enabled {
+                ProviderBadge::SmsMark
             } else {
                 ProviderBadge::Letter("S")
             }

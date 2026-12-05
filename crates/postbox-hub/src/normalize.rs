@@ -32,6 +32,9 @@ pub fn view_account(
     if provider == Provider::Telegram && jid.starts_with("telegram:") {
         return "telegram".to_owned();
     }
+    if provider == Provider::Sms && jid.starts_with("sms:") {
+        return "sms".to_owned();
+    }
     if let Some(acc) = row
         .get("account")
         .and_then(Value::as_str)
@@ -111,6 +114,7 @@ fn parse_strict_provider(raw: &str) -> Result<Provider, HubError> {
         "slack" => Ok(Provider::Slack),
         "telegram" => Ok(Provider::Telegram),
         "signal" => Ok(Provider::Signal),
+        "sms" => Ok(Provider::Sms),
         _ => Err(HubError::BadProvider),
     }
 }

@@ -146,6 +146,8 @@ pub(crate) fn sse_event_provider(ev: &SseEvent) -> Option<Provider> {
         Some(Provider::Telegram)
     } else if ev.chat.starts_with("signal:") {
         Some(Provider::Signal)
+    } else if ev.chat.starts_with("sms:") {
+        Some(Provider::Sms)
     } else if !ev.account.is_empty()
         || [
             "@s.whatsapp.net",
@@ -2774,7 +2776,10 @@ impl SyncEngine {
         let Some(item) = queue.peek_ready(now_epoch_millis().max(0) as u64).cloned() else {
             return;
         };
-        let needs_message_id = matches!(item.chat.provider, Provider::Signal | Provider::Telegram);
+        let needs_message_id = matches!(
+            item.chat.provider,
+            Provider::Signal | Provider::Telegram | Provider::Sms
+        );
         let msg_id = if needs_message_id {
             let messages = self
                 .store
@@ -3433,6 +3438,7 @@ mod tests {
             ("slack:T1:C1", Provider::Slack),
             ("telegram:123", Provider::Telegram),
             ("signal:u1", Provider::Signal),
+            ("sms:conv-42", Provider::Sms),
         ] {
             for account in ["", "account"] {
                 assert_eq!(
@@ -3476,6 +3482,7 @@ mod tests {
             ("slack:T1:C1", Provider::Slack),
             ("telegram:123", Provider::Telegram),
             ("signal:u1", Provider::Signal),
+            ("sms:conv-42", Provider::Sms),
         ] {
             let event = sse_event("msg", chat, "");
             assert_eq!(
@@ -5016,6 +5023,42 @@ mod tests {
         );
         assert!(calls[0].contains("\"chat\":\"signal:u1\""));
         assert!(calls[0].contains("\"message_id\":\"sig_m42\""));
+        assert!(engine.store.load_pending_reads().unwrap().is_empty());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn drain_pending_reads_sends_the_newest_incoming_sms_id() {
+        let sms = ChatKey::new(Provider::Sms, "sms", "sms:conv-42");
+        let mut store = Store::open_in_memory().unwrap();
+        let mut q = PendingReadQueue::new();
+        q.enqueue(sms);
+        store.save_pending_reads(&q).unwrap();
+
+        let state = Arc::new(Mutex::new(MockState {
+            messages_by_chat: HashMap::from([(
+                "sms:conv-42".to_owned(),
+                r#"[
+                    {"MsgID":"sms_own","ChatJID":"sms:conv-42","FromMe":true,"Timestamp":"2026-12-05T10:01:00Z","Text":"ok"},
+                    {"MsgID":"sms_in","ChatJID":"sms:conv-42","FromMe":false,"Timestamp":"2026-12-05T10:00:00Z","Text":"Call me"}
+                ]"#
+                .to_owned(),
+            )]),
+            ..Default::default()
+        }));
+
+        let (endpoint, server) = start_mock_server(state.clone()).await;
+        let client = HubClient::new(endpoint, "test-token").unwrap();
+        let (_bridge, worker) = create_sync_bridge();
+        let mut engine = SyncEngine::new(client, store, worker);
+
+        engine.drain_pending_reads().await;
+
+        let calls = state.lock().unwrap().mark_read_bodies.clone();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].contains("\"chat\":\"sms:conv-42\""));
+        assert!(calls[0].contains("\"message_id\":\"sms_in\""));
         assert!(engine.store.load_pending_reads().unwrap().is_empty());
 
         server.abort();

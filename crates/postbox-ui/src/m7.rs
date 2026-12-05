@@ -546,6 +546,7 @@ mod tests {
                 "Could not find that Telegram chat.",
             ),
             ("postbox://signal/a/c", "Could not find that Signal chat."),
+            ("postbox://sms/a/c", "Could not find that SMS chat."),
         ] {
             let mut state = M7State::new();
             state.accept_link(url, 0, |_| false);

@@ -311,7 +311,10 @@ impl HubClient {
         if (200..300).contains(&status) {
             return Ok(ArchiveOutcome::Completed);
         }
-        if status == 502 && (chat.starts_with("signal:") || chat.starts_with("telegram:")) {
+        let bridge_managed = ["signal:", "telegram:", "sms:"]
+            .into_iter()
+            .any(|prefix| chat.starts_with(prefix));
+        if status == 502 && bridge_managed {
             return Ok(ArchiveOutcome::ManagedLocally);
         }
         Err(HubError::HttpStatus {

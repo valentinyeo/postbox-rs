@@ -710,6 +710,11 @@ impl RealSizeInbox {
                             format!("Signal Peer {local_idx:02}"),
                         )
                     }
+                    Provider::Sms => (
+                        format!("sms:conv-{local_idx:05}"),
+                        false,
+                        format!("SMS Contact {local_idx:02}"),
+                    ),
                 };
 
                 let pinned = global_chat_idx < 12 && global_chat_idx % 2 == 0;

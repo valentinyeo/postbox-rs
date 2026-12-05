@@ -106,7 +106,7 @@ pub fn send_failure_reason(provider: Provider, status: u16, body: &str) -> Strin
         Provider::Telegram => {
             classify_telegram_send_failure(status, body).map(|f| f.reason().to_owned())
         }
-        Provider::Whatsapp | Provider::Slack => None,
+        Provider::Whatsapp | Provider::Slack | Provider::Sms => None,
     };
     classified
         .or_else(|| extract_hub_error_detail(body))

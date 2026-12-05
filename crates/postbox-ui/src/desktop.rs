@@ -49,6 +49,8 @@ pub const RADIUS_GROUPED_INNER_PX: f32 = 6.0;
 pub const RADIUS_MODAL_PX: f32 = 18.0;
 pub const RADIUS_ROW_PX: f32 = 12.0;
 pub const RADIUS_CHIP_PX: f32 = 9999.0;
+/// Nested reply quotes and the composer reply preview keep the row radius, never a pill.
+pub const REPLY_PREVIEW_RADIUS_PX: f32 = RADIUS_ROW_PX;
 /// Glyph size of the compact icon buttons on the hover bar and the reply preview.
 const SMALL_ICON_PX: f32 = 14.0;
 
@@ -2808,7 +2810,7 @@ impl PostboxShell {
                             .test_support()
                             .px_2()
                             .py_0p5()
-                            .rounded(px(RADIUS_BUBBLE_PX))
+                            .rounded(px(REPLY_PREVIEW_RADIUS_PX))
                             .bg(rgb(p.secondary))
                             .when(narrow, |el| el.w_full().max_w_full().min_w_0())
                             .text_size(px(label_px))
@@ -4745,33 +4747,52 @@ impl Render for PostboxShell {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .gap_2()
+                    .gap_2p5()
                     .px_2p5()
-                    .py_1()
-                    .rounded(px(RADIUS_BUBBLE_PX))
+                    .py_1p5()
+                    .rounded(px(REPLY_PREVIEW_RADIUS_PX))
                     .bg(rgb(p.secondary))
-                    .border_l_2()
-                    .border_color(rgb(p.primary))
+                    .border_1()
+                    .border_color(rgb(p.border))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .flex()
-                            .flex_col()
+                            .flex_row()
+                            .items_stretch()
+                            .gap_2p5()
                             .child(
                                 div()
-                                    .text_size(px(TYPE_LABEL_PX))
-                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                    .text_color(rgb(p.foreground))
-                                    .truncate()
-                                    .child(format!("Replying to {sender}")),
+                                    .id("composer-reply-quote-bar")
+                                    .test_support()
+                                    .w(px(2.0))
+                                    .my_0p5()
+                                    .rounded_full()
+                                    .flex_shrink_0()
+                                    .bg(rgb(p.muted_foreground)),
                             )
                             .child(
                                 div()
-                                    .text_size(px(TYPE_TIME_PX))
-                                    .text_color(rgb(p.muted_foreground))
-                                    .truncate()
-                                    .child(snippet),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(TYPE_LABEL_PX))
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(rgb(p.foreground))
+                                            .truncate()
+                                            .child(format!("Replying to {sender}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(TYPE_TIME_PX))
+                                            .text_color(rgb(p.muted_foreground))
+                                            .truncate()
+                                            .child(snippet),
+                                    ),
                             ),
                     )
                     .child(
@@ -5508,6 +5529,12 @@ mod radius_tests {
         assert_eq!(RADIUS_MODAL_PX, 18.0);
         let chip_radius = RADIUS_CHIP_PX;
         assert!(chip_radius >= 9999.0);
+    }
+
+    #[test]
+    fn reply_preview_quotes_are_rows_not_pills() {
+        assert_eq!(REPLY_PREVIEW_RADIUS_PX, RADIUS_ROW_PX);
+        assert!(REPLY_PREVIEW_RADIUS_PX < RADIUS_BUBBLE_PX);
     }
 
     #[test]
@@ -8521,6 +8548,11 @@ mod desktop_tests {
             );
             window.render_frame(cx);
             assert!(window.try_find("composer-reply-preview").is_some());
+            let preview = window.find("composer-reply-preview").bounds();
+            let bar = window.find("composer-reply-quote-bar").bounds();
+            assert!(bar.size.width <= px(3.0));
+            assert!(bar.size.height > px(0.0));
+            assert!(bar.left() > preview.left());
             window.click("composer-reply-cancel-btn", cx);
         })
         .unwrap();

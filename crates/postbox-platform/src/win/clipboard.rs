@@ -13,16 +13,18 @@ use std::ffi::OsString;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
-use windows::Win32::Foundation::{HANDLE, HGLOBAL};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
     GetDIBits, GetObjectW, HBITMAP, HDC, HGDIOBJ,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    RegisterClipboardFormatW,
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::core::w;
 
@@ -253,4 +255,76 @@ pub fn read_clipboard_payload() -> Result<ClipboardPayload, PlatformError> {
     }
 
     Ok(ClipboardPayload::Empty)
+}
+
+fn set_clipboard_format_bytes(format: u32, bytes: &[u8]) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Err("clipboard image payload is empty".to_owned());
+    }
+    // SAFETY: `GlobalAlloc` allocates `bytes.len()` moveable bytes; any failure before
+    // `SetClipboardData` succeeds frees `hglobal` via `GlobalFree`.
+    let hglobal = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }
+        .map_err(|err| format!("GlobalAlloc failed: {err}"))?;
+    // SAFETY: `hglobal` is a freshly allocated valid moveable handle.
+    let ptr = unsafe { GlobalLock(hglobal) };
+    if ptr.is_null() {
+        // SAFETY: `hglobal` has not been handed to the clipboard.
+        unsafe {
+            let _ = GlobalFree(Some(hglobal));
+        }
+        return Err("GlobalLock returned null".to_owned());
+    }
+    // SAFETY: `ptr` points to at least `bytes.len()` writable bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
+        let _ = GlobalUnlock(hglobal);
+    }
+    // SAFETY: Clipboard is open and `hglobal` is unlocked. On success Windows owns `hglobal`.
+    if let Err(err) = unsafe { SetClipboardData(format, Some(HANDLE(hglobal.0))) } {
+        // SAFETY: `SetClipboardData` failed, so this process still owns `hglobal`.
+        unsafe {
+            let _ = GlobalFree(Some(hglobal));
+        }
+        return Err(format!("SetClipboardData({format}) failed: {err}"));
+    }
+    Ok(())
+}
+
+/// Writes both `CF_DIB` and registered `"PNG"` formats to the Windows clipboard, retrying
+/// `OpenClipboard` briefly if another process holds the clipboard lock.
+pub fn write_image_to_windows_clipboard(png_bytes: &[u8], dib_bytes: &[u8]) -> Result<(), String> {
+    let mut opened = false;
+    let mut last_err = String::new();
+    for attempt in 0..5 {
+        // SAFETY: Opening the thread clipboard with no owner HWND; closed unconditionally by
+        // `_guard`.
+        match unsafe { OpenClipboard(None) } {
+            Ok(()) => {
+                opened = true;
+                break;
+            }
+            Err(err) => {
+                last_err = err.to_string();
+                if attempt < 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        }
+    }
+    if !opened {
+        return Err(format!("OpenClipboard failed: {last_err}"));
+    }
+    let _guard = ClipboardGuard;
+
+    // SAFETY: Clipboard is open via `_guard`.
+    unsafe { EmptyClipboard() }.map_err(|err| format!("EmptyClipboard failed: {err}"))?;
+
+    set_clipboard_format_bytes(CF_DIB, dib_bytes)?;
+
+    // SAFETY: `w!("PNG")` is a static NUL-terminated UTF-16 literal.
+    let png_fmt = unsafe { RegisterClipboardFormatW(w!("PNG")) };
+    if png_fmt != 0 {
+        set_clipboard_format_bytes(png_fmt, png_bytes)?;
+    }
+    Ok(())
 }

@@ -1,5 +1,7 @@
 use postbox_core::{ChatKey, MediaKind, Message};
-use postbox_platform::{external_image_extension_allowed, external_video_extension_allowed};
+use postbox_platform::{
+    MAX_CLIPBOARD_BYTES, external_image_extension_allowed, external_video_extension_allowed,
+};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -507,6 +509,77 @@ fn truncate_chars(s: &str, max: usize) -> String {
     truncated.trim_end().to_owned()
 }
 
+/// Encoded PNG and Windows `CF_DIB` representations of one image for clipboard writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardImagePayload {
+    pub png_bytes: Vec<u8>,
+    pub dib_bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Decodes an image file into both PNG bytes and a bottom-up 32bpp `CF_DIB` payload so
+/// Windows apps (including Clipboard History `Win+V`) and GPUI can paste it reliably.
+pub fn encode_image_for_clipboard(path: &Path) -> Result<ClipboardImagePayload, String> {
+    let meta = std::fs::metadata(path).map_err(|err| format!("read image metadata: {err}"))?;
+    if meta.len() > MAX_CLIPBOARD_BYTES as u64 {
+        return Err("image file is too large for clipboard".to_owned());
+    }
+    let raw = std::fs::read(path).map_err(|err| format!("read image: {err}"))?;
+    let decoded = image::load_from_memory(&raw).map_err(|err| format!("decode image: {err}"))?;
+    let rgba = decoded.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    if width == 0 || height == 0 {
+        return Err("image has zero dimensions".to_owned());
+    }
+    let bi_width = i32::try_from(width).map_err(|_| "image width overflows".to_owned())?;
+    let bi_height = i32::try_from(height).map_err(|_| "image height overflows".to_owned())?;
+    let pixel_bytes_u64 = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "image dimensions overflow".to_owned())?;
+    let dib_total = pixel_bytes_u64
+        .checked_add(40)
+        .ok_or_else(|| "image size overflows".to_owned())?;
+    if dib_total > MAX_CLIPBOARD_BYTES as u64 {
+        return Err("image is too large for clipboard".to_owned());
+    }
+    let bi_size_image =
+        u32::try_from(pixel_bytes_u64).map_err(|_| "image size overflows".to_owned())?;
+
+    let mut png_bytes = Vec::new();
+    image::DynamicImage::ImageRgba8(rgba.clone())
+        .write_to(&mut io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .map_err(|err| format!("encode png: {err}"))?;
+
+    let mut dib_bytes = Vec::with_capacity(dib_total as usize);
+    dib_bytes.extend_from_slice(&40u32.to_le_bytes());
+    dib_bytes.extend_from_slice(&bi_width.to_le_bytes());
+    dib_bytes.extend_from_slice(&bi_height.to_le_bytes());
+    dib_bytes.extend_from_slice(&1u16.to_le_bytes());
+    dib_bytes.extend_from_slice(&32u16.to_le_bytes());
+    dib_bytes.extend_from_slice(&0u32.to_le_bytes());
+    dib_bytes.extend_from_slice(&bi_size_image.to_le_bytes());
+    dib_bytes.extend_from_slice(&0i32.to_le_bytes());
+    dib_bytes.extend_from_slice(&0i32.to_le_bytes());
+    dib_bytes.extend_from_slice(&0u32.to_le_bytes());
+    dib_bytes.extend_from_slice(&0u32.to_le_bytes());
+
+    for y in (0..height).rev() {
+        for x in 0..width {
+            let [r, g, b, a] = rgba.get_pixel(x, y).0;
+            dib_bytes.extend_from_slice(&[b, g, r, a]);
+        }
+    }
+
+    Ok(ClipboardImagePayload {
+        png_bytes,
+        dib_bytes,
+        width,
+        height,
+    })
+}
+
 /// `CON.jpg`, `nul.png` and friends cannot be created on Windows.
 fn is_reserved_device_name(stem: &str) -> bool {
     let upper = stem.to_ascii_uppercase();
@@ -792,6 +865,48 @@ mod tests {
         let (bare, _) = cached_photo(&dir, "no-extension");
         assert_eq!(save(&bare, Some("talk.webm"), "m1"), "talk.webm");
         assert_eq!(save(&bare, Some("talk.bat"), "m1"), "talk");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encode_image_for_clipboard_outputs_valid_png_and_bottom_up_bgra_dib() {
+        let dir = scratch_dir("clipboard-encode");
+        let src = dir.join("sample.png");
+        let mut img = image::RgbaImage::new(2, 2);
+        img.put_pixel(0, 0, image::Rgba([255, 10, 20, 255]));
+        img.put_pixel(1, 0, image::Rgba([30, 255, 40, 200]));
+        img.put_pixel(0, 1, image::Rgba([50, 60, 255, 128]));
+        img.put_pixel(1, 1, image::Rgba([100, 150, 200, 255]));
+        img.save(&src).unwrap();
+
+        let payload = encode_image_for_clipboard(&src).unwrap();
+        assert_eq!((payload.width, payload.height), (2, 2));
+        assert!(payload.png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let decoded = image::load_from_memory(&payload.png_bytes)
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(decoded.dimensions(), (2, 2));
+        assert_eq!(decoded.get_pixel(0, 0).0, [255, 10, 20, 255]);
+        assert_eq!(decoded.get_pixel(1, 1).0, [100, 150, 200, 255]);
+
+        assert_eq!(payload.dib_bytes.len(), 40 + 2 * 2 * 4);
+        let dib = &payload.dib_bytes;
+        assert_eq!(u32::from_le_bytes(dib[0..4].try_into().unwrap()), 40);
+        assert_eq!(i32::from_le_bytes(dib[4..8].try_into().unwrap()), 2);
+        assert_eq!(i32::from_le_bytes(dib[8..12].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(dib[12..14].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(dib[14..16].try_into().unwrap()), 32);
+        assert_eq!(u32::from_le_bytes(dib[16..20].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(dib[20..24].try_into().unwrap()), 16);
+        assert_eq!(
+            &dib[40..],
+            &[
+                255, 60, 50, 128, // (0, 1) bottom-left as BGRA
+                200, 150, 100, 255, // (1, 1) bottom-right as BGRA
+                20, 10, 255, 255, // (0, 0) top-left as BGRA
+                40, 255, 30, 200, // (1, 0) top-right as BGRA
+            ]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

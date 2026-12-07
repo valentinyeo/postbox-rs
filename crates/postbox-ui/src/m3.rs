@@ -804,6 +804,34 @@ impl PostboxViewModel {
         self.with_lightbox(|lb| lb.notice.take().is_some())
     }
 
+    /// Shows a short confirmation or error chip in the lightbox control bar when open.
+    pub fn set_lightbox_notice(&mut self, notice: impl Into<String>) {
+        if let Some(lb) = self.m3.lightbox.as_mut() {
+            lb.notice = Some(notice.into());
+        }
+    }
+
+    /// Queues the photo open in the lightbox for the OS clipboard and reports the outcome in
+    /// both the status line and the lightbox control bar.
+    pub fn copy_lightbox_image(&mut self) -> bool {
+        let path = self
+            .m3
+            .lightbox
+            .as_ref()
+            .and_then(|lb| lb.current())
+            .and_then(|cur| cur.local_path.clone())
+            .filter(|path| path.is_file());
+        let Some(path) = path else {
+            self.set_status_notice("Image not downloaded yet");
+            self.set_lightbox_notice("Image not downloaded yet");
+            return false;
+        };
+        self.m4.pending_clipboard_image = Some(path);
+        self.set_status_notice("Image copied");
+        self.set_lightbox_notice("Image copied");
+        true
+    }
+
     /// Copies the photo open in the lightbox into the user's `Downloads` folder.
     pub fn download_current_lightbox_image(&mut self) -> Result<PathBuf, String> {
         let dir = self.m3.downloads_dir.clone();

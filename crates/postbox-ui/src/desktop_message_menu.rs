@@ -36,6 +36,8 @@ pub(crate) struct MessageContextMenu {
     pub(crate) msg_id: String,
     /// Reply sits in the main timeline only, matching the hover bar; a thread row has none.
     pub(crate) allow_reply: bool,
+    /// Downloaded viewer images (`Image | Gif | Sticker`) offer `Copy image`.
+    pub(crate) allow_copy_image: bool,
     /// Only confirmed Slack messages offer an official Slack permalink.
     pub(crate) allow_copy_slack_link: bool,
     /// Only your own confirmed message can be deleted for everyone.
@@ -51,6 +53,7 @@ impl MessageContextMenu {
     pub(crate) fn estimated_height(&self) -> f32 {
         let items = 2
             + usize::from(self.allow_reply)
+            + usize::from(self.allow_copy_image)
             + usize::from(self.allow_copy_slack_link)
             + usize::from(self.allow_delete);
         let footer = usize::from(self.timestamp_label.is_some());
@@ -258,6 +261,23 @@ impl PostboxShell {
             },
             cx,
         ));
+        if menu.allow_copy_image {
+            rows.push(self.render_message_menu_item(
+                p,
+                menu,
+                MessageMenuItem {
+                    id: "msg-menu-copy-image",
+                    label: "Copy image",
+                    shortcut: None,
+                    label_color: p.foreground,
+                    enabled: true,
+                    action: |vm, chat, msg_id| {
+                        vm.copy_message_image(chat, msg_id);
+                    },
+                },
+                cx,
+            ));
+        }
         if menu.allow_copy_slack_link {
             rows.push(self.render_message_menu_item(
                 p,
@@ -363,6 +383,7 @@ mod tests {
             chat: ChatKey::new(postbox_core::Provider::Whatsapp, "main", "a@s.whatsapp.net"),
             msg_id: "m1".into(),
             allow_reply,
+            allow_copy_image: false,
             allow_copy_slack_link: false,
             allow_delete,
             timestamp_label: stamped.then(|| "Sent Jan 15, 2025, 12:00".to_owned()),
@@ -423,6 +444,13 @@ mod tests {
         with_slack_link.allow_copy_slack_link = true;
         assert_eq!(
             with_slack_link.estimated_height() - bare,
+            MESSAGE_MENU_ITEM_HEIGHT_PX + MESSAGE_MENU_GAP_PX
+        );
+
+        let mut with_copy_image = menu(false, false, false);
+        with_copy_image.allow_copy_image = true;
+        assert_eq!(
+            with_copy_image.estimated_height() - bare,
             MESSAGE_MENU_ITEM_HEIGHT_PX + MESSAGE_MENU_GAP_PX
         );
     }

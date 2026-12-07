@@ -12937,7 +12937,7 @@ mod desktop_tests {
                 .unwrap_or_default();
             assert_eq!(clip, selected);
             assert_eq!(shell.read(cx).vm.status_notice(), Some("Selection copied"));
-            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(""));
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(String::new()));
         });
 
         right_click_message(cx, handle, &shell, "sel-1");

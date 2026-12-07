@@ -133,6 +133,20 @@ pub fn open_external_image(path: &Path) -> Result<(), PlatformError> {
     }
 }
 
+/// Writes both `CF_DIB` and registered `"PNG"` formats to the Windows clipboard with
+/// `OpenClipboard` retry. Returns an error on non-Windows platforms.
+pub fn write_image_to_windows_clipboard(png_bytes: &[u8], dib_bytes: &[u8]) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        crate::win::clipboard::write_image_to_windows_clipboard(png_bytes, dib_bytes)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (png_bytes, dib_bytes);
+        Err("Windows clipboard helper is only available on Windows".to_owned())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

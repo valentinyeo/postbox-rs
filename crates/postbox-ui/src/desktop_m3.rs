@@ -20,11 +20,11 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, ClickEvent, Context, Div, Entity, FocusHandle, InteractiveElement as _,
     IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement as _,
-    Pixels, Point, RenderImage, ScrollDelta, ScrollEvent, SharedString, Stateful,
+    Pixels, Point, RenderImage, ScrollDelta, ScrollEvent, SharedString, Size, Stateful,
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div, hsla, img, point,
     px, relative, rgb,
 };
-use postbox_core::{ChatKey, Message, Provider};
+use postbox_core::{ChatKey, MediaKind, Message, Provider};
 use postbox_keymap::Action as PbAction;
 use postbox_media::decode::{
     BitmapLru, DecodedImage, decode_circle_avatar_file, decode_file_sync,
@@ -68,6 +68,22 @@ struct BodyStyle<'a> {
 /// Faint blue behind a mention pill. Link text uses the theme's accessible blue, checked
 /// against the surface it sits on.
 pub(crate) const SLACK_MENTION_BG: u32 = 0x1E293B;
+
+/// Maximum thumbnail width for each image card inside a multi-attachment row in the main timeline
+/// so two screenshots sit cleanly side by side like Slack.
+const MULTI_MEDIA_THUMB_MAX_W_PX: f32 = 240.0;
+
+struct InlineMediaCardSpec<'a> {
+    chat: &'a ChatKey,
+    media_id: &'a str,
+    kind: MediaKind,
+    filename: Option<&'a str>,
+    file_size: Option<u64>,
+    id_prefix: &'a str,
+    image_id: String,
+    attach_id: String,
+    in_group: bool,
+}
 
 /// Texture key prefixes. M5.5 purges by prefix on chat switch and on minimize/idle, so these
 /// must stay in sync with the `*_tex_key` builders below.
@@ -478,11 +494,23 @@ impl PostboxShell {
         {
             return true;
         }
-        for msg in self.vm.messages() {
+        let thread_msgs: &[Message] = self
+            .vm
+            .thread_panel()
+            .map_or(&[], |panel| panel.messages.as_slice());
+        for msg in self.vm.messages().iter().chain(thread_msgs.iter()) {
             if let Some(path) = self.vm.media_path_for(&msg.chat, &msg.msg_id) {
                 let key = inline_media_tex_key(&msg.chat.id, &msg.msg_id, path);
                 if self.gpu_textures.peek(&key).is_some_and(|e| e.is_animated) {
                     return true;
+                }
+            }
+            for extra in self.vm.extra_media_for(&msg.chat, &msg.msg_id) {
+                if let Some(path) = self.vm.media_path_for(&msg.chat, &extra.media_id) {
+                    let key = inline_media_tex_key(&msg.chat.id, &extra.media_id, path);
+                    if self.gpu_textures.peek(&key).is_some_and(|e| e.is_animated) {
+                        return true;
+                    }
                 }
             }
         }
@@ -557,16 +585,29 @@ impl PostboxShell {
         // 1. Inline message images/GIFs/stickers. While the lightbox covers the chat they are
         //    hidden, so they leave the texture budget to the full-size photo.
         let inline_visible = self.vm.lightbox().is_none();
-        let msgs: Vec<(String, String, PathBuf)> = self
-            .vm
-            .messages()
-            .iter()
-            .filter(|m| inline_visible && postbox_media::lightbox::is_viewer_image(m))
-            .filter_map(|m| {
-                let p = self.vm.media_path_for(&m.chat, &m.msg_id)?;
-                Some((m.chat.id.clone(), m.msg_id.clone(), p.clone()))
-            })
-            .collect();
+        let mut msgs: Vec<(String, String, PathBuf)> = Vec::new();
+        if inline_visible {
+            let thread_msgs: &[Message] = self
+                .vm
+                .thread_panel()
+                .map_or(&[], |panel| panel.messages.as_slice());
+            for m in self.vm.messages().iter().chain(thread_msgs.iter()) {
+                if postbox_media::lightbox::is_viewer_image(m)
+                    && let Some(p) = self.vm.media_path_for(&m.chat, &m.msg_id)
+                {
+                    msgs.push((m.chat.id.clone(), m.msg_id.clone(), p.clone()));
+                }
+                if !m.deleted {
+                    for extra in self.vm.extra_media_for(&m.chat, &m.msg_id) {
+                        if extra.media_kind.is_viewer_image()
+                            && let Some(p) = self.vm.media_path_for(&m.chat, &extra.media_id)
+                        {
+                            msgs.push((m.chat.id.clone(), extra.media_id.clone(), p.clone()));
+                        }
+                    }
+                }
+            }
+        }
         for (chat_id, msg_id, path) in msgs {
             let key = inline_media_tex_key(&chat_id, &msg_id, &path);
             self.gpu_textures.enqueue(DecodeJob {
@@ -1219,6 +1260,121 @@ impl PostboxShell {
         parts
     }
 
+    fn render_inline_media_card(
+        &self,
+        spec: InlineMediaCardSpec<'_>,
+        p: &ShadcnPalette,
+        shell: &Entity<Self>,
+    ) -> AnyElement {
+        if let Some(path) = self.vm.media_path_for(spec.chat, spec.media_id) {
+            let key = inline_media_tex_key(&spec.chat.id, spec.media_id, path);
+            if let Some(entry) = self.gpu_textures.peek(&key)
+                && let Some(frame) = entry.frame_at(self.gif_tick)
+            {
+                let shell_click = shell.clone();
+                let open_id = spec.media_id.to_owned();
+                // A thread column is narrower than a preview can be, so the picture shrinks to
+                // the room the row actually has instead of overhanging the panel edge.
+                let mut max_w = crate::desktop::media_width_cap(spec.id_prefix, entry.width as f32);
+                if spec.in_group && spec.id_prefix != "thread" {
+                    max_w = max_w.min(MULTI_MEDIA_THUMB_MAX_W_PX);
+                }
+                let media_w = (entry.width as f32).min(max_w);
+                let media_h = if entry.width > 0 {
+                    (entry.height as f32 * media_w / entry.width as f32).round()
+                } else {
+                    entry.height as f32
+                };
+                return div()
+                    .id(SharedString::from(spec.image_id))
+                    .test_support()
+                    .w(px(media_w))
+                    .max_w_full()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .rounded(px(RADIUS_BUBBLE_PX))
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        shell_click.update(cx, |this, cx| {
+                            let now = this.now_ms();
+                            this.vm.open_lightbox_for_message(&open_id, now);
+                            this.sync_after_vm_change(window, cx);
+                        });
+                    })
+                    .child(
+                        img(frame)
+                            .w(px(media_w))
+                            .h(px(media_h))
+                            .object_fit(ObjectFit::Contain)
+                            .rounded(px(RADIUS_BUBBLE_PX)),
+                    )
+                    .into_any_element();
+            }
+        }
+
+        // Attachment / loading / oversized / retry / gone pill
+        let label = self.vm.attachment_display_label_for_item(
+            spec.chat,
+            spec.media_id,
+            spec.kind,
+            spec.filename,
+            spec.file_size,
+        );
+        let shell_dl = shell.clone();
+        let is_image_like = spec.kind.is_viewer_image();
+        let click_id = spec.media_id.to_owned();
+        div()
+            .id(SharedString::from(spec.attach_id))
+            .test_support()
+            .px_2p5()
+            .py_1p5()
+            .rounded(px(RADIUS_BUBBLE_PX))
+            .bg(rgb(p.secondary))
+            .border_1()
+            .border_color(rgb(p.border))
+            .when(spec.id_prefix == "thread", |el| {
+                el.max_w(px(crate::desktop::THREAD_MEDIA_MAX_WIDTH_PX))
+                    .min_w_0()
+            })
+            .text_size(px(TYPE_LABEL_PX))
+            .text_color(rgb(p.foreground))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                shell_dl.update(cx, |this, cx| {
+                    let now = this.now_ms();
+                    if is_image_like
+                        && this
+                            .vm
+                            .selected_chat()
+                            .and_then(|c| this.vm.media_path_for(&c.key, &click_id))
+                            .is_some()
+                    {
+                        this.vm.open_lightbox_for_message(&click_id, now);
+                    } else {
+                        this.vm.request_explicit_media_download(&click_id);
+                    }
+                    this.sync_after_vm_change(window, cx);
+                });
+            })
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .child(label),
+            )
+            .into_any_element()
+    }
+
     pub(crate) fn render_inline_media_element(
         &self,
         msg: &Message,
@@ -1227,123 +1383,93 @@ impl PostboxShell {
         id_prefix: &str,
         shell: &Entity<Self>,
     ) -> Option<AnyElement> {
-        let kind = msg.media_kind?;
-        if kind.is_voice_or_audio() {
-            return Some(self.render_voice_note_pill(msg, p, ix, id_prefix, shell));
-        }
-        // Milestone 6: videos render their cached thumbnail + play badge + duration chip.
-        if self.vm.is_video_message_id(&msg.msg_id)
-            && let Some(el) = self.render_video_bubble(msg, p, ix, id_prefix, shell)
-        {
-            return Some(el);
-        }
-        let label = self.vm.attachment_display_label(msg);
-        let msg_id = msg.msg_id.clone();
-
-        if let Some(path) = self.vm.media_path_for(&msg.chat, &msg.msg_id) {
-            let key = inline_media_tex_key(&msg.chat.id, &msg.msg_id, path);
-            if let Some(entry) = self.gpu_textures.peek(&key)
-                && let Some(frame) = entry.frame_at(self.gif_tick)
+        let extras = if msg.deleted {
+            &[][..]
+        } else {
+            self.vm.extra_media_for(&msg.chat, &msg.msg_id)
+        };
+        if extras.is_empty() {
+            let kind = msg.media_kind?;
+            if kind.is_voice_or_audio() {
+                return Some(self.render_voice_note_pill(msg, p, ix, id_prefix, shell));
+            }
+            // Milestone 6: videos render their cached thumbnail + play badge + duration chip.
+            if self.vm.is_video_message_id(&msg.msg_id)
+                && let Some(el) = self.render_video_bubble(msg, p, ix, id_prefix, shell)
             {
-                let shell_click = shell.clone();
-                let open_id = msg_id.clone();
-                // A thread column is narrower than a preview can be, so the picture shrinks to
-                // the room the row actually has instead of overhanging the panel edge.
-                let max_w = crate::desktop::media_width_cap(id_prefix, entry.width as f32);
-                let media_w = (entry.width as f32).min(max_w);
-                let media_h = if entry.width > 0 {
-                    (entry.height as f32 * media_w / entry.width as f32).round()
-                } else {
-                    entry.height as f32
-                };
-                return Some(
-                    div()
-                        .id(SharedString::from(format!("{id_prefix}-media-{ix}")))
-                        .test_support()
-                        .w(px(media_w))
-                        .max_w_full()
-                        .flex_shrink_0()
-                        .cursor_pointer()
-                        .rounded(px(RADIUS_BUBBLE_PX))
-                        .overflow_hidden()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .on_click(move |_, window, cx| {
-                            cx.stop_propagation();
-                            shell_click.update(cx, |this, cx| {
-                                let now = this.now_ms();
-                                this.vm.open_lightbox_for_message(&open_id, now);
-                                this.sync_after_vm_change(window, cx);
-                            });
-                        })
-                        .child(
-                            img(frame)
-                                .w(px(media_w))
-                                .h(px(media_h))
-                                .object_fit(ObjectFit::Contain)
-                                .rounded(px(RADIUS_BUBBLE_PX)),
-                        )
-                        .into_any_element(),
-                );
+                return Some(el);
+            }
+            return Some(self.render_inline_media_card(
+                InlineMediaCardSpec {
+                    chat: &msg.chat,
+                    media_id: &msg.msg_id,
+                    kind,
+                    filename: msg.filename.as_deref(),
+                    file_size: msg.file_size,
+                    id_prefix,
+                    image_id: format!("{id_prefix}-media-{ix}"),
+                    attach_id: format!("{id_prefix}-attach-{ix}"),
+                    in_group: false,
+                },
+                p,
+                shell,
+            ));
+        }
+
+        let mut cards = Vec::with_capacity(extras.len() + 1);
+        if let Some(kind) = msg.media_kind {
+            if kind.is_voice_or_audio() {
+                cards.push(self.render_voice_note_pill(msg, p, ix, id_prefix, shell));
+            } else if self.vm.is_video_message_id(&msg.msg_id)
+                && let Some(el) = self.render_video_bubble(msg, p, ix, id_prefix, shell)
+            {
+                cards.push(el);
+            } else {
+                cards.push(self.render_inline_media_card(
+                    InlineMediaCardSpec {
+                        chat: &msg.chat,
+                        media_id: &msg.msg_id,
+                        kind,
+                        filename: msg.filename.as_deref(),
+                        file_size: msg.file_size,
+                        id_prefix,
+                        image_id: format!("{id_prefix}-media-{ix}"),
+                        attach_id: format!("{id_prefix}-attach-{ix}"),
+                        in_group: true,
+                    },
+                    p,
+                    shell,
+                ));
             }
         }
-
-        // Attachment / loading / oversized / retry / gone pill
-        let shell_dl = shell.clone();
-        let is_image_like = matches!(
-            kind,
-            postbox_core::MediaKind::Image
-                | postbox_core::MediaKind::Gif
-                | postbox_core::MediaKind::Sticker
-        );
-        let click_id = msg_id;
+        for extra in extras {
+            cards.push(self.render_inline_media_card(
+                InlineMediaCardSpec {
+                    chat: &msg.chat,
+                    media_id: &extra.media_id,
+                    kind: extra.media_kind,
+                    filename: extra.filename.as_deref(),
+                    file_size: extra.file_size,
+                    id_prefix,
+                    image_id: format!("{id_prefix}-media-{ix}-file-{}", extra.file_index),
+                    attach_id: format!("{id_prefix}-attach-{ix}-file-{}", extra.file_index),
+                    in_group: true,
+                },
+                p,
+                shell,
+            ));
+        }
         Some(
             div()
-                .id(SharedString::from(format!("{id_prefix}-attach-{ix}")))
+                .id(SharedString::from(format!("{id_prefix}-media-group-{ix}")))
                 .test_support()
-                .px_2p5()
-                .py_1p5()
-                .rounded(px(RADIUS_BUBBLE_PX))
-                .bg(rgb(p.secondary))
-                .border_1()
-                .border_color(rgb(p.border))
-                .when(id_prefix == "thread", |el| {
-                    el.max_w(px(crate::desktop::THREAD_MEDIA_MAX_WIDTH_PX))
-                        .min_w_0()
-                })
-                .text_size(px(TYPE_LABEL_PX))
-                .text_color(rgb(p.foreground))
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    shell_dl.update(cx, |this, cx| {
-                        let now = this.now_ms();
-                        if is_image_like
-                            && this
-                                .vm
-                                .selected_chat()
-                                .and_then(|c| this.vm.media_path_for(&c.key, &click_id))
-                                .is_some()
-                        {
-                            this.vm.open_lightbox_for_message(&click_id, now);
-                        } else {
-                            this.vm.request_explicit_media_download(&click_id);
-                        }
-                        this.sync_after_vm_change(window, cx);
-                    });
-                })
-                .child(
-                    div()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .child(label),
-                )
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_start()
+                .gap_2()
+                .max_w_full()
+                .children(cards)
                 .into_any_element(),
         )
     }
@@ -1884,6 +2010,44 @@ impl PostboxShell {
         cx.notify();
     }
 
+    /// Opens the lightbox right-click menu at `position`, closing any chat or message menu.
+    pub(crate) fn open_lightbox_menu(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.vm.lightbox().is_none() {
+            return;
+        }
+        self.chat_menu = None;
+        self.message_menu = None;
+        self.lightbox_menu = Some(LightboxContextMenu { position });
+        cx.notify();
+    }
+
+    pub(crate) fn close_lightbox_menu(&mut self, cx: &mut Context<Self>) {
+        if self.lightbox_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Copies the open photo to the clipboard and hides the confirmation chip a few seconds later.
+    pub(crate) fn copy_lightbox_image_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.vm.copy_lightbox_image();
+        Self::clear_media_notices_later(cx);
+        self.sync_after_vm_change(window, cx);
+    }
+
+    fn copy_lightbox_slack_link_ui(
+        &mut self,
+        chat: &ChatKey,
+        base_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.vm.copy_slack_link(chat, base_id) {
+            self.vm.set_lightbox_notice("Slack link copied");
+            Self::clear_media_notices_later(cx);
+        }
+        self.sync_after_vm_change(window, cx);
+    }
+
     /// Saves the open photo to Downloads and hides the confirmation chip a few seconds later.
     pub(crate) fn download_lightbox_image_ui(&mut self, cx: &mut Context<Self>) {
         let _ = self.vm.download_current_lightbox_image();
@@ -1923,6 +2087,7 @@ impl PostboxShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.lightbox_menu = None;
         match control {
             LightboxControl::Prev => {
                 self.end_lightbox_drag();
@@ -1948,6 +2113,7 @@ impl PostboxShell {
             LightboxControl::ZoomIn => {
                 self.apply_lightbox_zoom(PbAction::ZoomInLightbox, window, cx);
             }
+            LightboxControl::CopyImage => self.copy_lightbox_image_ui(window, cx),
             LightboxControl::Download => self.download_lightbox_image_ui(cx),
             LightboxControl::OpenExternal => self.open_lightbox_externally_ui(cx),
         }
@@ -2099,6 +2265,12 @@ impl PostboxShell {
             .text_color(rgb(lightbox_control_fg(lb.can_zoom_in(), p)))
             .hover(move |style| style.bg(hover_bg))
             .child(lightbox_icon(IconName::ZoomIn));
+        let copy = lightbox_control(LightboxControl::CopyImage, cx)
+            .px_3()
+            .gap_1p5()
+            .hover(move |style| style.bg(hover_bg))
+            .child(lightbox_icon(IconName::Copy))
+            .child("Copy");
         let download = lightbox_control(LightboxControl::Download, cx)
             .px_3()
             .gap_1p5()
@@ -2138,6 +2310,7 @@ impl PostboxShell {
             .child(zoom_reset)
             .child(zoom_in)
             .child(divider())
+            .child(copy)
             .child(download)
             .child(open_external);
         if let Some(notice) = lb.notice.clone() {
@@ -2151,6 +2324,158 @@ impl PostboxShell {
             );
         }
         bar.into_any_element()
+    }
+
+    fn render_lightbox_context_menu(
+        &self,
+        lb: &LightboxState,
+        p: &ShadcnPalette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let menu = self.lightbox_menu.as_ref()?;
+        let cur = lb.current();
+        let has_local = cur.and_then(|item| item.local_path.as_ref()).is_some();
+        let slack_target = cur.and_then(|item| {
+            let base_id = item
+                .msg_id
+                .split_once(":file:")
+                .map(|(b, _)| b)
+                .unwrap_or(&item.msg_id);
+            self.vm
+                .slack_link_for_message(&item.chat, base_id)
+                .map(|_| (item.chat.clone(), base_id.to_owned()))
+        });
+        let height = lightbox_menu_estimated_height(slack_target.is_some());
+        let position = clamp_lightbox_menu_position(menu.position, height, window.viewport_size());
+        let action_fg = if has_local {
+            p.foreground
+        } else {
+            p.muted_foreground
+        };
+
+        let mut rows = vec![
+            lightbox_menu_item(
+                p,
+                LightboxMenuItem {
+                    id: "lightbox-menu-copy",
+                    label: "Copy image",
+                    shortcut: Some("Ctrl+C"),
+                    label_color: action_fg,
+                    enabled: has_local,
+                },
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.lightbox_menu = None;
+                    this.copy_lightbox_image_ui(window, cx);
+                }),
+            ),
+            lightbox_menu_item(
+                p,
+                LightboxMenuItem {
+                    id: "lightbox-menu-download",
+                    label: "Download",
+                    shortcut: Some("S"),
+                    label_color: action_fg,
+                    enabled: has_local,
+                },
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.lightbox_menu = None;
+                    this.download_lightbox_image_ui(cx);
+                }),
+            ),
+            lightbox_menu_item(
+                p,
+                LightboxMenuItem {
+                    id: "lightbox-menu-open-external",
+                    label: "Open externally",
+                    shortcut: Some("O"),
+                    label_color: action_fg,
+                    enabled: has_local,
+                },
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.lightbox_menu = None;
+                    this.open_lightbox_externally_ui(cx);
+                }),
+            ),
+        ];
+
+        if let Some((chat, base_id)) = slack_target {
+            rows.push(
+                div()
+                    .h(px(1.0))
+                    .my_1()
+                    .mx_1()
+                    .bg(rgb(p.border))
+                    .into_any_element(),
+            );
+            rows.push(lightbox_menu_item(
+                p,
+                LightboxMenuItem {
+                    id: "lightbox-menu-copy-slack-link",
+                    label: "Copy Slack link",
+                    shortcut: None,
+                    label_color: p.foreground,
+                    enabled: true,
+                },
+                cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.lightbox_menu = None;
+                    this.copy_lightbox_slack_link_ui(&chat, &base_id, window, cx);
+                }),
+            ));
+        }
+
+        let card = div()
+            .id("lightbox-context-menu")
+            .test_support()
+            .occlude()
+            .absolute()
+            .left(position.x)
+            .top(position.y)
+            .w(px(LIGHTBOX_MENU_WIDTH_PX))
+            .p(px(LIGHTBOX_MENU_PADDING_PX))
+            .rounded(px(RADIUS_ROW_PX))
+            .bg(rgb(p.popover))
+            .border_1()
+            .border_color(rgb(p.border))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .children(rows);
+
+        Some(
+            div()
+                .id("lightbox-context-menu-backdrop")
+                .test_support()
+                .occlude()
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.lightbox_dragged = true;
+                        this.close_lightbox_menu(cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.open_lightbox_menu(event.position, cx);
+                    }),
+                )
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(card)
+                .into_any_element(),
+        )
     }
 
     pub(crate) fn render_lightbox_overlay(
@@ -2178,11 +2503,13 @@ impl PostboxShell {
         let next = edge_button(LightboxControl::Next, has_next, IconName::ChevronRight);
         let close = edge_button(LightboxControl::Close, true, IconName::X).h(px(40.0));
         let controls = self.render_lightbox_controls(lb, p, cx);
+        let context_menu = self.render_lightbox_context_menu(lb, p, window, cx);
 
         Some(
             div()
                 .id("lightbox-overlay")
                 .test_support()
+                .occlude()
                 .track_focus(focus)
                 .key_context("PostboxLightbox")
                 .absolute()
@@ -2190,8 +2517,21 @@ impl PostboxShell {
                 .bg(hsla(0.0, 0.0, 0.0, 0.85))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _, _, _| {
+                    cx.listener(|this, _, _, cx| {
+                        if this.lightbox_menu.take().is_some() {
+                            this.lightbox_dragged = true;
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
                         this.lightbox_dragged = false;
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.open_lightbox_menu(event.position, cx);
                     }),
                 )
                 .on_mouse_move(cx.listener(Self::on_lightbox_mouse_move))
@@ -2258,6 +2598,7 @@ impl PostboxShell {
                         .justify_center()
                         .child(controls),
                 )
+                .when_some(context_menu, |el, menu| el.child(menu))
                 .into_any_element(),
         )
     }
@@ -2662,6 +3003,96 @@ const LIGHTBOX_DRAG_SLOP_PX: f32 = 3.0;
 const LIGHTBOX_NOTICE_MS: u64 = 3000;
 const LIGHTBOX_BUTTON_PX: f32 = 36.0;
 const LIGHTBOX_ICON_PX: f32 = 18.0;
+const LIGHTBOX_MENU_WIDTH_PX: f32 = 220.0;
+const LIGHTBOX_MENU_PADDING_PX: f32 = 6.0;
+const LIGHTBOX_MENU_ITEM_HEIGHT_PX: f32 = 30.0;
+const LIGHTBOX_MENU_DIVIDER_PX: f32 = 9.0;
+const LIGHTBOX_MENU_GAP_PX: f32 = 2.0;
+const LIGHTBOX_MENU_VIEWPORT_MARGIN_PX: f32 = 8.0;
+
+/// An open right-click menu on the lightbox stage or photo.
+#[derive(Debug, Clone)]
+pub(crate) struct LightboxContextMenu {
+    pub(crate) position: Point<Pixels>,
+}
+
+fn lightbox_menu_estimated_height(has_slack_link: bool) -> f32 {
+    let items = 3 + usize::from(has_slack_link);
+    let dividers = usize::from(has_slack_link);
+    let children = items + dividers;
+    2.0 * (LIGHTBOX_MENU_PADDING_PX + 1.0)
+        + items as f32 * LIGHTBOX_MENU_ITEM_HEIGHT_PX
+        + dividers as f32 * LIGHTBOX_MENU_DIVIDER_PX
+        + (children - 1) as f32 * LIGHTBOX_MENU_GAP_PX
+}
+
+fn clamp_lightbox_menu_position(
+    anchor: Point<Pixels>,
+    menu_height: f32,
+    viewport: Size<Pixels>,
+) -> Point<Pixels> {
+    let margin = LIGHTBOX_MENU_VIEWPORT_MARGIN_PX;
+    let max_x = f32::from(viewport.width) - LIGHTBOX_MENU_WIDTH_PX - margin;
+    let max_y = f32::from(viewport.height) - menu_height - margin;
+    Point::new(
+        px(f32::from(anchor.x).clamp(margin, max_x.max(margin))),
+        px(f32::from(anchor.y).clamp(margin, max_y.max(margin))),
+    )
+}
+
+struct LightboxMenuItem {
+    id: &'static str,
+    label: &'static str,
+    shortcut: Option<&'static str>,
+    label_color: u32,
+    enabled: bool,
+}
+
+fn lightbox_menu_item(
+    p: &ShadcnPalette,
+    item: LightboxMenuItem,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
+) -> AnyElement {
+    let LightboxMenuItem {
+        id,
+        label,
+        shortcut,
+        label_color,
+        enabled,
+    } = item;
+    div()
+        .id(SharedString::from(id))
+        .test_support()
+        .aria_label(SharedString::from(label))
+        .px_2p5()
+        .h(px(LIGHTBOX_MENU_ITEM_HEIGHT_PX))
+        .rounded(px(RADIUS_ROW_PX - 4.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .when(enabled, |el| {
+            el.cursor_pointer()
+                .hover(|style| style.bg(rgb(p.accent)))
+                .on_click(on_click)
+        })
+        .child(
+            div()
+                .text_size(px(TYPE_LABEL_PX + 1.0))
+                .text_color(rgb(label_color))
+                .child(SharedString::from(label)),
+        )
+        .when_some(shortcut, |el, hint| {
+            el.child(
+                div()
+                    .font_family(crate::FONT_MONO)
+                    .text_size(px(TYPE_LABEL_PX))
+                    .text_color(rgb(p.muted_foreground))
+                    .child(hint),
+            )
+        })
+        .into_any_element()
+}
 
 /// A button in the lightbox chrome.
 #[derive(Clone, Copy)]
@@ -2672,6 +3103,7 @@ enum LightboxControl {
     ZoomOut,
     ResetZoom,
     ZoomIn,
+    CopyImage,
     Download,
     OpenExternal,
 }
@@ -2685,6 +3117,7 @@ impl LightboxControl {
             Self::ZoomOut => "lightbox-zoom-out",
             Self::ResetZoom => "lightbox-zoom-reset",
             Self::ZoomIn => "lightbox-zoom-in",
+            Self::CopyImage => "lightbox-copy",
             Self::Download => "lightbox-download",
             Self::OpenExternal => "lightbox-open-external",
         }
@@ -2698,6 +3131,7 @@ impl LightboxControl {
             Self::ZoomOut => "Zoom out",
             Self::ResetZoom => "Reset zoom",
             Self::ZoomIn => "Zoom in",
+            Self::CopyImage => "Copy",
             Self::Download => "Download photo",
             Self::OpenExternal => "Open externally",
         }

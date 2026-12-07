@@ -1,5 +1,7 @@
-use postbox_core::{ChatKey, MediaKind, Message};
-use postbox_platform::{external_image_extension_allowed, external_video_extension_allowed};
+use postbox_core::{ChatKey, ExtraMediaItem, MediaKind, Message};
+use postbox_platform::{
+    MAX_CLIPBOARD_BYTES, external_image_extension_allowed, external_video_extension_allowed,
+};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -72,6 +74,24 @@ pub fn is_viewer_image(msg: &Message) -> bool {
     }
 }
 
+fn is_extra_viewer_image(extra: &ExtraMediaItem) -> bool {
+    let is_video_mime = extra
+        .mime_type
+        .as_deref()
+        .is_some_and(|m| m.to_ascii_lowercase().starts_with("video/"));
+    match extra.media_kind {
+        MediaKind::Image | MediaKind::Sticker => true,
+        MediaKind::Gif => !is_video_mime,
+        _ => {
+            !is_video_mime
+                && extra
+                    .mime_type
+                    .as_deref()
+                    .is_some_and(|m| m.eq_ignore_ascii_case("image/gif"))
+        }
+    }
+}
+
 /// Strict external preview extension allowlist (`attachments.zig:3-12`).
 pub fn external_preview_allowed(path: &Path) -> bool {
     external_image_extension_allowed(path)
@@ -104,10 +124,12 @@ pub struct LightboxState {
 
 impl LightboxState {
     /// Builds a lightbox gallery from all viewer-eligible images in `messages` (chronological chat
-    /// order), selecting `target_msg_id`.
-    pub fn open_for_message(
+    /// order), including any extra viewer images from `extra_media` immediately after each
+    /// message's primary image, selecting `target_msg_id`.
+    pub fn open_for_message_with_extras(
         chat: &ChatKey,
         messages: &[Message],
+        extra_media: &std::collections::HashMap<String, Vec<ExtraMediaItem>>,
         target_msg_id: &str,
         media_paths: &std::collections::HashMap<String, PathBuf>,
         now_ms: u64,
@@ -115,24 +137,47 @@ impl LightboxState {
         let mut items = Vec::new();
         let mut target_index = None;
         for msg in messages {
-            if !is_viewer_image(msg) {
-                continue;
+            if is_viewer_image(msg) {
+                if msg.msg_id == target_msg_id {
+                    target_index = Some(items.len());
+                }
+                let is_animated_gif = msg.media_kind == Some(MediaKind::Gif)
+                    || msg
+                        .mime_type
+                        .as_deref()
+                        .is_some_and(|m| m.eq_ignore_ascii_case("image/gif"));
+                items.push(GalleryItem {
+                    msg_id: msg.msg_id.clone(),
+                    chat: chat.clone(),
+                    filename: msg.filename.clone(),
+                    local_path: media_paths.get(&msg.msg_id).cloned(),
+                    is_animated_gif,
+                });
             }
-            if msg.msg_id == target_msg_id {
-                target_index = Some(items.len());
+            if !msg.deleted
+                && let Some(extras) = extra_media.get(&msg.msg_id)
+            {
+                for extra in extras {
+                    if !is_extra_viewer_image(extra) {
+                        continue;
+                    }
+                    if extra.media_id == target_msg_id {
+                        target_index = Some(items.len());
+                    }
+                    let is_animated_gif = extra.media_kind == MediaKind::Gif
+                        || extra
+                            .mime_type
+                            .as_deref()
+                            .is_some_and(|m| m.eq_ignore_ascii_case("image/gif"));
+                    items.push(GalleryItem {
+                        msg_id: extra.media_id.clone(),
+                        chat: chat.clone(),
+                        filename: extra.filename.clone(),
+                        local_path: media_paths.get(&extra.media_id).cloned(),
+                        is_animated_gif,
+                    });
+                }
             }
-            let is_animated_gif = msg.media_kind == Some(MediaKind::Gif)
-                || msg
-                    .mime_type
-                    .as_deref()
-                    .is_some_and(|m| m.eq_ignore_ascii_case("image/gif"));
-            items.push(GalleryItem {
-                msg_id: msg.msg_id.clone(),
-                chat: chat.clone(),
-                filename: msg.filename.clone(),
-                local_path: media_paths.get(&msg.msg_id).cloned(),
-                is_animated_gif,
-            });
         }
         let index = target_index?;
         Some(Self {
@@ -146,6 +191,26 @@ impl LightboxState {
             pan_y: 0,
             notice: None,
         })
+    }
+
+    /// Builds a lightbox gallery from all viewer-eligible images in `messages` (chronological chat
+    /// order), selecting `target_msg_id`.
+    pub fn open_for_message(
+        chat: &ChatKey,
+        messages: &[Message],
+        target_msg_id: &str,
+        media_paths: &std::collections::HashMap<String, PathBuf>,
+        now_ms: u64,
+    ) -> Option<Self> {
+        let empty = std::collections::HashMap::new();
+        Self::open_for_message_with_extras(
+            chat,
+            messages,
+            &empty,
+            target_msg_id,
+            media_paths,
+            now_ms,
+        )
     }
 
     pub fn current(&self) -> Option<&GalleryItem> {
@@ -507,6 +572,80 @@ fn truncate_chars(s: &str, max: usize) -> String {
     truncated.trim_end().to_owned()
 }
 
+/// Encoded PNG and Windows `CF_DIB` representations of one image for clipboard writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardImagePayload {
+    pub png_bytes: Vec<u8>,
+    pub dib_bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Decodes an image file into both PNG bytes and a bottom-up 32bpp `CF_DIB` payload so
+/// Windows apps (including Clipboard History `Win+V`) and GPUI can paste it reliably.
+pub fn encode_image_for_clipboard(path: &Path) -> Result<ClipboardImagePayload, String> {
+    let meta = std::fs::metadata(path).map_err(|err| format!("read image metadata: {err}"))?;
+    if meta.len() > MAX_CLIPBOARD_BYTES as u64 {
+        return Err("image file is too large for clipboard".to_owned());
+    }
+    let raw = std::fs::read(path).map_err(|err| format!("read image: {err}"))?;
+    let decoded = image::load_from_memory(&raw).map_err(|err| format!("decode image: {err}"))?;
+    let rgba = decoded.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    if width == 0 || height == 0 {
+        return Err("image has zero dimensions".to_owned());
+    }
+    let bi_width = i32::try_from(width).map_err(|_| "image width overflows".to_owned())?;
+    let bi_height = i32::try_from(height).map_err(|_| "image height overflows".to_owned())?;
+    let pixel_bytes_u64 = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "image dimensions overflow".to_owned())?;
+    let dib_total = pixel_bytes_u64
+        .checked_add(40)
+        .ok_or_else(|| "image size overflows".to_owned())?;
+    if dib_total > MAX_CLIPBOARD_BYTES as u64 {
+        return Err("image is too large for clipboard".to_owned());
+    }
+    let bi_size_image =
+        u32::try_from(pixel_bytes_u64).map_err(|_| "image size overflows".to_owned())?;
+
+    let mut png_bytes = Vec::new();
+    image::DynamicImage::ImageRgba8(rgba.clone())
+        .write_to(
+            &mut io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
+        .map_err(|err| format!("encode png: {err}"))?;
+
+    let mut dib_bytes = Vec::with_capacity(dib_total as usize);
+    dib_bytes.extend_from_slice(&40u32.to_le_bytes());
+    dib_bytes.extend_from_slice(&bi_width.to_le_bytes());
+    dib_bytes.extend_from_slice(&bi_height.to_le_bytes());
+    dib_bytes.extend_from_slice(&1u16.to_le_bytes());
+    dib_bytes.extend_from_slice(&32u16.to_le_bytes());
+    dib_bytes.extend_from_slice(&0u32.to_le_bytes());
+    dib_bytes.extend_from_slice(&bi_size_image.to_le_bytes());
+    dib_bytes.extend_from_slice(&0i32.to_le_bytes());
+    dib_bytes.extend_from_slice(&0i32.to_le_bytes());
+    dib_bytes.extend_from_slice(&0u32.to_le_bytes());
+    dib_bytes.extend_from_slice(&0u32.to_le_bytes());
+
+    for y in (0..height).rev() {
+        for x in 0..width {
+            let [r, g, b, a] = rgba.get_pixel(x, y).0;
+            dib_bytes.extend_from_slice(&[b, g, r, a]);
+        }
+    }
+
+    Ok(ClipboardImagePayload {
+        png_bytes,
+        dib_bytes,
+        width,
+        height,
+    })
+}
+
 /// `CON.jpg`, `nul.png` and friends cannot be created on Windows.
 fn is_reserved_device_name(stem: &str) -> bool {
     let upper = stem.to_ascii_uppercase();
@@ -793,5 +932,110 @@ mod tests {
         assert_eq!(save(&bare, Some("talk.webm"), "m1"), "talk.webm");
         assert_eq!(save(&bare, Some("talk.bat"), "m1"), "talk");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encode_image_for_clipboard_outputs_valid_png_and_bottom_up_bgra_dib() {
+        let dir = scratch_dir("clipboard-encode");
+        let src = dir.join("sample.png");
+        let mut img = image::RgbaImage::new(2, 2);
+        img.put_pixel(0, 0, image::Rgba([255, 10, 20, 255]));
+        img.put_pixel(1, 0, image::Rgba([30, 255, 40, 200]));
+        img.put_pixel(0, 1, image::Rgba([50, 60, 255, 128]));
+        img.put_pixel(1, 1, image::Rgba([100, 150, 200, 255]));
+        img.save(&src).unwrap();
+
+        let payload = encode_image_for_clipboard(&src).unwrap();
+        assert_eq!((payload.width, payload.height), (2, 2));
+        assert!(payload.png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let decoded = image::load_from_memory(&payload.png_bytes)
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(decoded.dimensions(), (2, 2));
+        assert_eq!(decoded.get_pixel(0, 0).0, [255, 10, 20, 255]);
+        assert_eq!(decoded.get_pixel(1, 1).0, [100, 150, 200, 255]);
+
+        assert_eq!(payload.dib_bytes.len(), 40 + 2 * 2 * 4);
+        let dib = &payload.dib_bytes;
+        assert_eq!(u32::from_le_bytes(dib[0..4].try_into().unwrap()), 40);
+        assert_eq!(i32::from_le_bytes(dib[4..8].try_into().unwrap()), 2);
+        assert_eq!(i32::from_le_bytes(dib[8..12].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(dib[12..14].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(dib[14..16].try_into().unwrap()), 32);
+        assert_eq!(u32::from_le_bytes(dib[16..20].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(dib[20..24].try_into().unwrap()), 16);
+        assert_eq!(
+            &dib[40..],
+            &[
+                255, 60, 50, 128, // (0, 1) bottom-left as BGRA
+                200, 150, 100, 255, // (1, 1) bottom-right as BGRA
+                20, 10, 255, 255, // (0, 0) top-left as BGRA
+                40, 255, 30, 200, // (1, 0) top-right as BGRA
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lightbox_gallery_includes_extra_images_and_navigates_between_them() {
+        let chat = ChatKey::new(Provider::Slack, "T1", "slack:T1:C1");
+        let msgs = vec![photo(&chat, "1700.1")];
+        let mut extras = HashMap::new();
+        extras.insert(
+            "1700.1".to_owned(),
+            vec![
+                ExtraMediaItem {
+                    media_id: "1700.1:file:1".into(),
+                    file_index: 1,
+                    media_kind: MediaKind::Image,
+                    mime_type: Some("image/png".into()),
+                    filename: Some("second.png".into()),
+                    file_size: Some(2048),
+                },
+                ExtraMediaItem {
+                    media_id: "1700.1:file:2".into(),
+                    file_index: 2,
+                    media_kind: MediaKind::Document,
+                    mime_type: Some("application/pdf".into()),
+                    filename: Some("ignore.pdf".into()),
+                    file_size: Some(4096),
+                },
+            ],
+        );
+        let mut paths = HashMap::new();
+        paths.insert("1700.1".to_owned(), PathBuf::from("one.jpg"));
+        paths.insert("1700.1:file:1".to_owned(), PathBuf::from("two.png"));
+
+        let mut lb = LightboxState::open_for_message_with_extras(
+            &chat,
+            &msgs,
+            &extras,
+            "1700.1:file:1",
+            &paths,
+            1000,
+        )
+        .expect("extra image must open lightbox");
+        assert_eq!(lb.items.len(), 2);
+        assert_eq!(lb.index, 1);
+        assert_eq!(lb.position_label(), "2 / 2");
+        assert_eq!(
+            lb.current().map(|item| item.msg_id.as_str()),
+            Some("1700.1:file:1")
+        );
+        assert_eq!(
+            lb.current().and_then(|item| item.local_path.as_ref()),
+            Some(&PathBuf::from("two.png"))
+        );
+
+        assert!(lb.step_prev());
+        assert_eq!(lb.index, 0);
+        assert_eq!(lb.position_label(), "1 / 2");
+        assert_eq!(
+            lb.current().map(|item| item.msg_id.as_str()),
+            Some("1700.1")
+        );
+        assert!(!lb.step_prev());
+        assert!(lb.step_next());
+        assert_eq!(lb.index, 1);
     }
 }

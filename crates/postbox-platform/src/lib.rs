@@ -47,6 +47,7 @@ pub use clipboard::{
     ALLOWED_EXTERNAL_IMAGE_EXTENSIONS, ClipboardBackend, ClipboardPayload, MAX_CLIPBOARD_BYTES,
     MAX_CLIPBOARD_PIXELS, ZONE_IDENTIFIER_CONTENT, ZoneMarker, external_image_extension_allowed,
     is_reparse_point_or_symlink, mark_downloaded_file_zone, open_external_image,
+    write_image_to_windows_clipboard,
 };
 pub use control_pipe::{ServerHandle, Transport, round_trip, serve};
 

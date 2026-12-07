@@ -1,4 +1,6 @@
-use crate::desktop_m3::{GpuTextureLru, avatar_tex_key, workspace_icon_tex_key};
+use crate::desktop_m3::{
+    GpuTextureLru, LightboxContextMenu, avatar_tex_key, workspace_icon_tex_key,
+};
 use crate::desktop_message_menu::{MessageContextMenu, format_message_menu_timestamp};
 use crate::geometry::{
     CHAT_COLUMN_MAX_WIDTH_PX, SIDEBAR_WIDTH_PX, TYPE_CHAT_NAME_PX, TYPE_LABEL_PX, TYPE_PREVIEW_PX,
@@ -41,6 +43,7 @@ use postbox_media::paste::PasteStageResult;
 use postbox_media::unfurl::omit_unfurled_url_from_body;
 use postbox_platform::{ClipboardBackend, MemoryPressure, NativePlatform};
 use std::borrow::Cow;
+use std::path::Path;
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -770,6 +773,8 @@ pub struct PostboxShell {
     pub(crate) chat_menu: Option<ChatContextMenu>,
     /// Right-click menu for a message bubble, when one is open.
     pub(crate) message_menu: Option<MessageContextMenu>,
+    /// Right-click menu for the open lightbox image, when one is open.
+    pub(crate) lightbox_menu: Option<LightboxContextMenu>,
     /// Beeper-style `+` composer menu, when one is open.
     pub(crate) composer_menu_open: bool,
     /// Chat the `+` composer menu opened on, so switching chats closes it.
@@ -1175,6 +1180,7 @@ impl PostboxShell {
             sidebar_rows_cache,
             chat_menu: None,
             message_menu: None,
+            lightbox_menu: None,
             composer_menu_open: false,
             composer_menu_chat: None,
             timeline_state,
@@ -1464,6 +1470,12 @@ impl PostboxShell {
         {
             self.message_menu = None;
         }
+        if self.vm.lightbox().is_some() {
+            self.chat_menu = None;
+            self.message_menu = None;
+        } else {
+            self.lightbox_menu = None;
+        }
         // Switching chats closes the Beeper `+` composer menu: it belongs to one composer.
         if self.composer_menu_open {
             let current = self.vm.selected_chat().map(|c| c.key.id.clone());
@@ -1631,6 +1643,9 @@ impl PostboxShell {
         if let Some(text) = self.vm.take_pending_clipboard_text() {
             cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
         }
+        if let Some(path) = self.vm.take_pending_clipboard_image() {
+            self.write_image_path_to_clipboard(&path, cx);
+        }
 
         if self.vm.quit_requested() {
             self.gpu_textures.clear_all(window, cx);
@@ -1647,6 +1662,27 @@ impl PostboxShell {
         }
 
         cx.notify();
+    }
+
+    fn write_image_path_to_clipboard(&mut self, path: &Path, cx: &mut Context<Self>) {
+        match postbox_media::lightbox::encode_image_for_clipboard(path) {
+            Ok(payload) => {
+                let image =
+                    gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, payload.png_bytes);
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(&image));
+                #[cfg(all(target_os = "windows", not(test)))]
+                if let Err(err) = postbox_platform::write_image_to_windows_clipboard(
+                    image.bytes(),
+                    &payload.dib_bytes,
+                ) {
+                    eprintln!("postbox: windows clipboard image write failed: {err}");
+                }
+            }
+            Err(_) => {
+                self.vm.set_status_notice("Could not copy image");
+                self.vm.set_lightbox_notice("Could not copy image");
+            }
+        }
     }
 
     fn open_palette_mode(
@@ -1817,6 +1853,30 @@ impl PostboxShell {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
         let now = self.now_ms();
+
+        if self.vm.lightbox().is_some() {
+            if (mods.control || mods.platform)
+                && !mods.alt
+                && !mods.shift
+                && key.eq_ignore_ascii_case("c")
+            {
+                self.lightbox_menu = None;
+                self.copy_lightbox_image_ui(window, cx);
+                return;
+            }
+            if !mods.control && !mods.alt && !mods.platform && !mods.shift {
+                if key.eq_ignore_ascii_case("s") {
+                    self.lightbox_menu = None;
+                    self.download_lightbox_image_ui(cx);
+                    return;
+                }
+                if key.eq_ignore_ascii_case("o") {
+                    self.lightbox_menu = None;
+                    self.open_lightbox_externally_ui(cx);
+                    return;
+                }
+            }
+        }
 
         // Milestone 6: while the inline player is open, `Space` plays/pauses, `M` mutes, `F`
         // toggles fullscreen and `+`/`-`/`0` resize, mirroring every desktop video player.
@@ -2658,6 +2718,13 @@ impl PostboxShell {
                                 cx.stop_propagation();
                                 let position = event.position;
                                 shell_menu.update(cx, |this, cx| {
+                                    if this.vm.lightbox().is_some() {
+                                        return;
+                                    }
+                                    let allow_copy_image = this
+                                        .vm
+                                        .copyable_image_path_for_message(&menu_chat, &menu_msg_id)
+                                        .is_some();
                                     let allow_copy_slack_link = this
                                         .vm
                                         .slack_link_for_message(&menu_chat, &menu_msg_id)
@@ -2666,6 +2733,7 @@ impl PostboxShell {
                                         chat: menu_chat.clone(),
                                         msg_id: menu_msg_id.clone(),
                                         allow_reply: menu_allow_reply,
+                                        allow_copy_image,
                                         allow_copy_slack_link,
                                         allow_delete: deletable,
                                         timestamp_label: format_message_menu_timestamp(
@@ -5152,6 +5220,10 @@ impl Render for PostboxShell {
                     this.close_message_menu(cx);
                     return;
                 }
+                if this.lightbox_menu.is_some() {
+                    this.close_lightbox_menu(cx);
+                    return;
+                }
                 this.dispatch_vm_action(PbAction::ClearSearchOrBack, window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleUnread, window, cx| {
@@ -5325,6 +5397,10 @@ impl Render for PostboxShell {
                 this.dispatch_vm_action(PbAction::OpenImageLightbox, window, cx);
             }))
             .on_action(cx.listener(|this, _: &CloseLightbox, window, cx| {
+                if this.lightbox_menu.is_some() {
+                    this.close_lightbox_menu(cx);
+                    return;
+                }
                 this.dispatch_vm_action(PbAction::CloseLightbox, window, cx);
             }))
             .on_action(cx.listener(|this, _: &PrevLightboxImage, window, cx| {
@@ -5404,6 +5480,11 @@ impl Render for PostboxShell {
                 this.dispatch_vm_action(PbAction::CopyMessageText, window, cx);
             }))
             .on_action(cx.listener(|this, _: &SmartCopy, window, cx| {
+                if this.vm.lightbox().is_some() {
+                    this.lightbox_menu = None;
+                    this.copy_lightbox_image_ui(window, cx);
+                    return;
+                }
                 this.dispatch_vm_action(PbAction::SmartCopy, window, cx);
             }))
             .on_action(cx.listener(|this, _: &PaletteNext, window, cx| {
@@ -5473,10 +5554,18 @@ impl Render for PostboxShell {
         }
 
         // Drawn last so the menu always wins the pointer over the rows it opened from.
-        if self.chat_menu.is_some() && !self.vm.palette_open() && !self.vm.shortcuts_open() {
+        if self.chat_menu.is_some()
+            && !self.vm.palette_open()
+            && !self.vm.shortcuts_open()
+            && self.vm.lightbox().is_none()
+        {
             root = root.child(self.render_chat_context_menu(&p, window, cx));
         }
-        if self.message_menu.is_some() && !self.vm.palette_open() && !self.vm.shortcuts_open() {
+        if self.message_menu.is_some()
+            && !self.vm.palette_open()
+            && !self.vm.shortcuts_open()
+            && self.vm.lightbox().is_none()
+        {
             root = root.child(self.render_message_context_menu(&p, window, cx));
         }
 
@@ -12820,6 +12909,182 @@ mod desktop_tests {
             );
             assert_eq!(shell.read(cx).vm.status_notice(), Some("Slack link copied"));
         });
+    }
+
+    fn assert_clipboard_has_png(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let item = cx
+                .read_from_clipboard()
+                .expect("clipboard should contain an image");
+            let has_png = item.entries().iter().any(|entry| {
+                matches!(
+                    entry,
+                    gpui_kit::ClipboardEntry::Image(img)
+                        if img.format() == gpui_kit::ImageFormat::Png
+                            && img.bytes().starts_with(b"\x89PNG\r\n\x1a\n")
+                )
+            });
+            assert!(has_png, "expected PNG ClipboardEntry::Image, got {item:?}");
+        });
+    }
+
+    /// PORU-70: right-clicking the lightbox never leaks to chat messages behind it, opens the
+    /// lightbox menu instead, and copying via menu, toolbar, Ctrl+C or the chat message menu
+    /// writes a valid PNG image to the clipboard.
+    #[gpui_kit::test]
+    fn lightbox_and_message_menu_copy_image_without_right_click_leak(cx: &mut TestAppContext) {
+        let mut ctx = seeded_launch_ctx();
+        let alice_key = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
+        let photo_msg = lightbox_photo_message(&alice_key, "beach", "2025-01-15T13:00:00Z");
+        ctx.store.upsert_message(&photo_msg).unwrap();
+        let data_dir = unique_desktop_test_dir("poru70_copy_image");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let pixels = vec![120u8; 64 * 48 * 4];
+        let png = postbox_media::paste::encode_png(64, 48, &pixels).unwrap();
+        let photo_path = data_dir.join("beach.png");
+        std::fs::write(&photo_path, &png).unwrap();
+
+        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                this.vm.apply_sync_event(SyncEvent::MediaDownloaded {
+                    chat: alice_key.clone(),
+                    msg_id: "beach".into(),
+                    path: photo_path.clone(),
+                    mime_type: "image/png".into(),
+                    sha256: "poru70-beach".into(),
+                });
+                this.sync_after_vm_change(window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // 1. Text message right-click does not offer `Copy image`.
+        right_click_message(cx, handle, &shell, "m1");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("message-context-menu").is_some());
+            assert!(window.try_find("msg-menu-copy-image").is_none());
+            shell.update(cx, |this, cx| this.close_message_menu(cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // 2. Downloaded image message offers `Copy image` and writes a PNG to the clipboard.
+        right_click_message(cx, handle, &shell, "beach");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(menu_label(window, "msg-menu-copy-image"), "Copy image");
+        })
+        .unwrap();
+        click_message_menu_item(cx, handle, "msg-menu-copy-image");
+        assert_clipboard_has_png(cx);
+        cx.update(|cx| {
+            assert_eq!(shell.read(cx).vm.status_notice(), Some("Image copied"));
+        });
+
+        // 3. Opening the lightbox clears any open message menu and renders the Copy button.
+        right_click_message(cx, handle, &shell, "m1");
+        let decoded = postbox_media::decode::decode_image_bytes(&png, 1792, 1792, false).unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                let now = this.now_ms();
+                assert!(this.vm.open_lightbox_for_message("beach", now));
+                let key = crate::desktop_m3::lightbox_tex_key("beach", &photo_path);
+                assert!(
+                    this.gpu_textures
+                        .ensure_decoded_inserted(&key, &decoded, window, cx)
+                        .is_some()
+                );
+                this.sync_after_vm_change(window, cx);
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("lightbox-overlay").is_some());
+            assert!(window.try_find("message-context-menu").is_none());
+            assert_eq!(window.find("lightbox-copy").label(), Some("Copy"));
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // 4. Right-clicking inside the lightbox opens `lightbox-context-menu`, never the chat
+        // message menu behind it, and the first `Esc` closes only the menu.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.right_click("lightbox-image", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("message-context-menu").is_none());
+            assert!(window.try_find("lightbox-context-menu").is_some());
+            assert_eq!(menu_label(window, "lightbox-menu-copy"), "Copy image");
+            assert_eq!(menu_label(window, "lightbox-menu-download"), "Download");
+            assert_eq!(
+                menu_label(window, "lightbox-menu-open-external"),
+                "Open externally"
+            );
+            assert!(window.try_find("lightbox-menu-copy-slack-link").is_none());
+            window.press("escape", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("lightbox-context-menu").is_none());
+            assert!(window.try_find("lightbox-overlay").is_some());
+        })
+        .unwrap();
+
+        // 5. Clicking `lightbox-menu-copy` writes the PNG image to clipboard.
+        cx.update(|cx| {
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("sentinel".into()));
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.right_click("lightbox-stage", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("lightbox-menu-copy", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_clipboard_has_png(cx);
+        cx.update(|cx| {
+            let lb = shell.read(cx).vm.lightbox().expect("lightbox open");
+            assert_eq!(lb.notice.as_deref(), Some("Image copied"));
+            assert!(shell.read(cx).lightbox_menu.is_none());
+        });
+
+        // 6. Clicking `lightbox-copy` in the toolbar writes the PNG image to clipboard.
+        cx.update(|cx| {
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("sentinel".into()));
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("lightbox-copy", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_clipboard_has_png(cx);
+
+        // 7. Pressing `Ctrl+C` while the lightbox is open writes the PNG image to clipboard.
+        cx.update(|cx| {
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("sentinel".into()));
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("ctrl-c", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_clipboard_has_png(cx);
+
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 
     #[gpui_kit::test]

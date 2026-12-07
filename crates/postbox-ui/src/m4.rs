@@ -59,6 +59,7 @@ pub struct M4State {
     pub deepgram_key_available: bool,
     pub llm_format_key_available: bool,
     pub pending_clipboard_text: Option<String>,
+    pub pending_clipboard_image: Option<PathBuf>,
     pub marked_anchor_idx: Option<usize>,
     pub voice_file_seq: u64,
 }
@@ -110,6 +111,10 @@ impl PostboxViewModel {
 
     pub fn take_pending_clipboard_text(&mut self) -> Option<String> {
         self.m4.pending_clipboard_text.take()
+    }
+
+    pub fn take_pending_clipboard_image(&mut self) -> Option<PathBuf> {
+        self.m4.pending_clipboard_image.take()
     }
 
     pub fn voice_playback(&self) -> Option<&VoicePlaybackState> {
@@ -1291,6 +1296,29 @@ impl PostboxViewModel {
         };
         self.m4.pending_clipboard_text = Some(text.to_owned());
         self.status_notice = Some(notice.to_owned());
+        true
+    }
+
+    /// The cached file path of a copyable viewer image message, or `None` when the message is
+    /// deleted, not a viewer image, or not downloaded yet.
+    pub fn copyable_image_path_for_message(&self, chat: &ChatKey, msg_id: &str) -> Option<PathBuf> {
+        let msg = self.loaded_message(chat, msg_id).filter(|m| !m.deleted)?;
+        if !postbox_media::lightbox::is_viewer_image(msg) {
+            return None;
+        }
+        self.media_path_for(chat, msg_id)
+            .filter(|path| path.is_file())
+            .cloned()
+    }
+
+    /// Copies one downloaded viewer image message to the clipboard without selecting it.
+    pub fn copy_message_image(&mut self, chat: &ChatKey, msg_id: &str) -> bool {
+        let Some(path) = self.copyable_image_path_for_message(chat, msg_id) else {
+            self.status_notice = Some("Image not downloaded yet".to_owned());
+            return false;
+        };
+        self.m4.pending_clipboard_image = Some(path);
+        self.status_notice = Some("Image copied".to_owned());
         true
     }
 

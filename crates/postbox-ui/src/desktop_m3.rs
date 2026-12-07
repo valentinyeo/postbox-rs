@@ -17,7 +17,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, ClickEvent, Context, Div, Entity, FocusHandle, InteractiveElement as _,
     IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement as _,
-    Pixels, Point, RenderImage, ScrollDelta, ScrollEvent, SharedString, Stateful,
+    Pixels, Point, RenderImage, ScrollDelta, ScrollEvent, SharedString, Size, Stateful,
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div, hsla, img, point,
     px, relative, rgb,
 };
@@ -1975,6 +1975,44 @@ impl PostboxShell {
         cx.notify();
     }
 
+    /// Opens the lightbox right-click menu at `position`, closing any chat or message menu.
+    pub(crate) fn open_lightbox_menu(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.vm.lightbox().is_none() {
+            return;
+        }
+        self.chat_menu = None;
+        self.message_menu = None;
+        self.lightbox_menu = Some(LightboxContextMenu { position });
+        cx.notify();
+    }
+
+    pub(crate) fn close_lightbox_menu(&mut self, cx: &mut Context<Self>) {
+        if self.lightbox_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Copies the open photo to the clipboard and hides the confirmation chip a few seconds later.
+    pub(crate) fn copy_lightbox_image_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.vm.copy_lightbox_image();
+        Self::clear_media_notices_later(cx);
+        self.sync_after_vm_change(window, cx);
+    }
+
+    fn copy_lightbox_slack_link_ui(
+        &mut self,
+        chat: &ChatKey,
+        base_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.vm.copy_slack_link(chat, base_id) {
+            self.vm.set_lightbox_notice("Slack link copied");
+            Self::clear_media_notices_later(cx);
+        }
+        self.sync_after_vm_change(window, cx);
+    }
+
     /// Saves the open photo to Downloads and hides the confirmation chip a few seconds later.
     pub(crate) fn download_lightbox_image_ui(&mut self, cx: &mut Context<Self>) {
         let _ = self.vm.download_current_lightbox_image();
@@ -2014,6 +2052,7 @@ impl PostboxShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.lightbox_menu = None;
         match control {
             LightboxControl::Prev => {
                 self.end_lightbox_drag();
@@ -2039,6 +2078,7 @@ impl PostboxShell {
             LightboxControl::ZoomIn => {
                 self.apply_lightbox_zoom(PbAction::ZoomInLightbox, window, cx);
             }
+            LightboxControl::CopyImage => self.copy_lightbox_image_ui(window, cx),
             LightboxControl::Download => self.download_lightbox_image_ui(cx),
             LightboxControl::OpenExternal => self.open_lightbox_externally_ui(cx),
         }
@@ -2190,6 +2230,12 @@ impl PostboxShell {
             .text_color(rgb(lightbox_control_fg(lb.can_zoom_in(), p)))
             .hover(move |style| style.bg(hover_bg))
             .child(lightbox_icon(IconName::ZoomIn));
+        let copy = lightbox_control(LightboxControl::CopyImage, cx)
+            .px_3()
+            .gap_1p5()
+            .hover(move |style| style.bg(hover_bg))
+            .child(lightbox_icon(IconName::Copy))
+            .child("Copy");
         let download = lightbox_control(LightboxControl::Download, cx)
             .px_3()
             .gap_1p5()
@@ -2229,6 +2275,7 @@ impl PostboxShell {
             .child(zoom_reset)
             .child(zoom_in)
             .child(divider())
+            .child(copy)
             .child(download)
             .child(open_external);
         if let Some(notice) = lb.notice.clone() {
@@ -2242,6 +2289,158 @@ impl PostboxShell {
             );
         }
         bar.into_any_element()
+    }
+
+    fn render_lightbox_context_menu(
+        &self,
+        lb: &LightboxState,
+        p: &ShadcnPalette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let menu = self.lightbox_menu.as_ref()?;
+        let cur = lb.current();
+        let has_local = cur.and_then(|item| item.local_path.as_ref()).is_some();
+        let slack_target = cur.and_then(|item| {
+            let base_id = item
+                .msg_id
+                .split_once(":file:")
+                .map(|(b, _)| b)
+                .unwrap_or(&item.msg_id);
+            self.vm
+                .slack_link_for_message(&item.chat, base_id)
+                .map(|_| (item.chat.clone(), base_id.to_owned()))
+        });
+        let height = lightbox_menu_estimated_height(slack_target.is_some());
+        let position = clamp_lightbox_menu_position(menu.position, height, window.viewport_size());
+        let action_fg = if has_local {
+            p.foreground
+        } else {
+            p.muted_foreground
+        };
+
+        let mut rows = vec![
+            lightbox_menu_item(
+                p,
+                LightboxMenuItem {
+                    id: "lightbox-menu-copy",
+                    label: "Copy image",
+                    shortcut: Some("Ctrl+C"),
+                    label_color: action_fg,
+                    enabled: has_local,
+                },
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.lightbox_menu = None;
+                    this.copy_lightbox_image_ui(window, cx);
+                }),
+            ),
+            lightbox_menu_item(
+                p,
+                LightboxMenuItem {
+                    id: "lightbox-menu-download",
+                    label: "Download",
+                    shortcut: Some("S"),
+                    label_color: action_fg,
+                    enabled: has_local,
+                },
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.lightbox_menu = None;
+                    this.download_lightbox_image_ui(cx);
+                }),
+            ),
+            lightbox_menu_item(
+                p,
+                LightboxMenuItem {
+                    id: "lightbox-menu-open-external",
+                    label: "Open externally",
+                    shortcut: Some("O"),
+                    label_color: action_fg,
+                    enabled: has_local,
+                },
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.lightbox_menu = None;
+                    this.open_lightbox_externally_ui(cx);
+                }),
+            ),
+        ];
+
+        if let Some((chat, base_id)) = slack_target {
+            rows.push(
+                div()
+                    .h(px(1.0))
+                    .my_1()
+                    .mx_1()
+                    .bg(rgb(p.border))
+                    .into_any_element(),
+            );
+            rows.push(lightbox_menu_item(
+                p,
+                LightboxMenuItem {
+                    id: "lightbox-menu-copy-slack-link",
+                    label: "Copy Slack link",
+                    shortcut: None,
+                    label_color: p.foreground,
+                    enabled: true,
+                },
+                cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.lightbox_menu = None;
+                    this.copy_lightbox_slack_link_ui(&chat, &base_id, window, cx);
+                }),
+            ));
+        }
+
+        let card = div()
+            .id("lightbox-context-menu")
+            .test_support()
+            .occlude()
+            .absolute()
+            .left(position.x)
+            .top(position.y)
+            .w(px(LIGHTBOX_MENU_WIDTH_PX))
+            .p(px(LIGHTBOX_MENU_PADDING_PX))
+            .rounded(px(RADIUS_ROW_PX))
+            .bg(rgb(p.popover))
+            .border_1()
+            .border_color(rgb(p.border))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .children(rows);
+
+        Some(
+            div()
+                .id("lightbox-context-menu-backdrop")
+                .test_support()
+                .occlude()
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.lightbox_dragged = true;
+                        this.close_lightbox_menu(cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.open_lightbox_menu(event.position, cx);
+                    }),
+                )
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(card)
+                .into_any_element(),
+        )
     }
 
     pub(crate) fn render_lightbox_overlay(
@@ -2269,11 +2468,13 @@ impl PostboxShell {
         let next = edge_button(LightboxControl::Next, has_next, IconName::ChevronRight);
         let close = edge_button(LightboxControl::Close, true, IconName::X).h(px(40.0));
         let controls = self.render_lightbox_controls(lb, p, cx);
+        let context_menu = self.render_lightbox_context_menu(lb, p, window, cx);
 
         Some(
             div()
                 .id("lightbox-overlay")
                 .test_support()
+                .occlude()
                 .track_focus(focus)
                 .key_context("PostboxLightbox")
                 .absolute()
@@ -2281,8 +2482,21 @@ impl PostboxShell {
                 .bg(hsla(0.0, 0.0, 0.0, 0.85))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _, _, _| {
+                    cx.listener(|this, _, _, cx| {
+                        if this.lightbox_menu.take().is_some() {
+                            this.lightbox_dragged = true;
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
                         this.lightbox_dragged = false;
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.open_lightbox_menu(event.position, cx);
                     }),
                 )
                 .on_mouse_move(cx.listener(Self::on_lightbox_mouse_move))
@@ -2349,6 +2563,7 @@ impl PostboxShell {
                         .justify_center()
                         .child(controls),
                 )
+                .when_some(context_menu, |el, menu| el.child(menu))
                 .into_any_element(),
         )
     }
@@ -2753,6 +2968,96 @@ const LIGHTBOX_DRAG_SLOP_PX: f32 = 3.0;
 const LIGHTBOX_NOTICE_MS: u64 = 3000;
 const LIGHTBOX_BUTTON_PX: f32 = 36.0;
 const LIGHTBOX_ICON_PX: f32 = 18.0;
+const LIGHTBOX_MENU_WIDTH_PX: f32 = 220.0;
+const LIGHTBOX_MENU_PADDING_PX: f32 = 6.0;
+const LIGHTBOX_MENU_ITEM_HEIGHT_PX: f32 = 30.0;
+const LIGHTBOX_MENU_DIVIDER_PX: f32 = 9.0;
+const LIGHTBOX_MENU_GAP_PX: f32 = 2.0;
+const LIGHTBOX_MENU_VIEWPORT_MARGIN_PX: f32 = 8.0;
+
+/// An open right-click menu on the lightbox stage or photo.
+#[derive(Debug, Clone)]
+pub(crate) struct LightboxContextMenu {
+    pub(crate) position: Point<Pixels>,
+}
+
+fn lightbox_menu_estimated_height(has_slack_link: bool) -> f32 {
+    let items = 3 + usize::from(has_slack_link);
+    let dividers = usize::from(has_slack_link);
+    let children = items + dividers;
+    2.0 * (LIGHTBOX_MENU_PADDING_PX + 1.0)
+        + items as f32 * LIGHTBOX_MENU_ITEM_HEIGHT_PX
+        + dividers as f32 * LIGHTBOX_MENU_DIVIDER_PX
+        + (children - 1) as f32 * LIGHTBOX_MENU_GAP_PX
+}
+
+fn clamp_lightbox_menu_position(
+    anchor: Point<Pixels>,
+    menu_height: f32,
+    viewport: Size<Pixels>,
+) -> Point<Pixels> {
+    let margin = LIGHTBOX_MENU_VIEWPORT_MARGIN_PX;
+    let max_x = f32::from(viewport.width) - LIGHTBOX_MENU_WIDTH_PX - margin;
+    let max_y = f32::from(viewport.height) - menu_height - margin;
+    Point::new(
+        px(f32::from(anchor.x).clamp(margin, max_x.max(margin))),
+        px(f32::from(anchor.y).clamp(margin, max_y.max(margin))),
+    )
+}
+
+struct LightboxMenuItem {
+    id: &'static str,
+    label: &'static str,
+    shortcut: Option<&'static str>,
+    label_color: u32,
+    enabled: bool,
+}
+
+fn lightbox_menu_item(
+    p: &ShadcnPalette,
+    item: LightboxMenuItem,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
+) -> AnyElement {
+    let LightboxMenuItem {
+        id,
+        label,
+        shortcut,
+        label_color,
+        enabled,
+    } = item;
+    div()
+        .id(SharedString::from(id))
+        .test_support()
+        .aria_label(SharedString::from(label))
+        .px_2p5()
+        .h(px(LIGHTBOX_MENU_ITEM_HEIGHT_PX))
+        .rounded(px(RADIUS_ROW_PX - 4.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .when(enabled, |el| {
+            el.cursor_pointer()
+                .hover(|style| style.bg(rgb(p.accent)))
+                .on_click(on_click)
+        })
+        .child(
+            div()
+                .text_size(px(TYPE_LABEL_PX + 1.0))
+                .text_color(rgb(label_color))
+                .child(SharedString::from(label)),
+        )
+        .when_some(shortcut, |el, hint| {
+            el.child(
+                div()
+                    .font_family(crate::FONT_MONO)
+                    .text_size(px(TYPE_LABEL_PX))
+                    .text_color(rgb(p.muted_foreground))
+                    .child(hint),
+            )
+        })
+        .into_any_element()
+}
 
 /// A button in the lightbox chrome.
 #[derive(Clone, Copy)]
@@ -2763,6 +3068,7 @@ enum LightboxControl {
     ZoomOut,
     ResetZoom,
     ZoomIn,
+    CopyImage,
     Download,
     OpenExternal,
 }
@@ -2776,6 +3082,7 @@ impl LightboxControl {
             Self::ZoomOut => "lightbox-zoom-out",
             Self::ResetZoom => "lightbox-zoom-reset",
             Self::ZoomIn => "lightbox-zoom-in",
+            Self::CopyImage => "lightbox-copy",
             Self::Download => "lightbox-download",
             Self::OpenExternal => "lightbox-open-external",
         }
@@ -2789,6 +3096,7 @@ impl LightboxControl {
             Self::ZoomOut => "Zoom out",
             Self::ResetZoom => "Reset zoom",
             Self::ZoomIn => "Zoom in",
+            Self::CopyImage => "Copy",
             Self::Download => "Download photo",
             Self::OpenExternal => "Open externally",
         }

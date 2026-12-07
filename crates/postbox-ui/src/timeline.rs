@@ -452,6 +452,16 @@ fn find_link(text: &str, from: usize) -> Option<FoundLink> {
     None
 }
 
+/// Unescapes the three HTML entities Slack encodes in message bodies (`&amp;`, `&lt;`, `&gt;`).
+pub fn unescape_slack_entities(text: &str) -> String {
+    if !text.contains('&') {
+        return text.to_owned();
+    }
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
 /// A Slack `<target|label>` / `<target>` link closing at the next `>`, if it is safe.
 fn find_slack_link(text: &str, start: usize, candidate_start: usize) -> Option<FoundLink> {
     let inner_len = text[candidate_start..].find('>')?;
@@ -460,14 +470,16 @@ fn find_slack_link(text: &str, start: usize, candidate_start: usize) -> Option<F
         Some((raw, label)) => (raw, Some(label.trim()).filter(|l| !l.is_empty())),
         None => (inner, None),
     };
-    if !looks_like_link(raw) {
+    let raw_unescaped = unescape_slack_entities(raw);
+    if !looks_like_link(&raw_unescaped) {
         return None;
     }
-    let target = canonical_target(trim_trailing_punctuation(raw))?;
+    let target = canonical_target(trim_trailing_punctuation(&raw_unescaped))?;
+    let display = label.map(unescape_slack_entities).unwrap_or(raw_unescaped);
     Some(FoundLink {
         start,
         end: candidate_start + inner_len + 1,
-        display: label.unwrap_or(raw).to_owned(),
+        display,
         target,
     })
 }
@@ -546,6 +558,138 @@ pub fn extract_links_and_media(message: &Message) -> Vec<String> {
         out.push(filename.to_owned());
     }
     out
+}
+
+fn url_host_without_www(url: &str) -> Option<&str> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let host = rest.split(['/', '?', '#']).next()?;
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    (!host.is_empty()).then_some(host)
+}
+
+fn is_slack_url_preview_label(url: &str, label: &str) -> bool {
+    let label = label.trim();
+    if label.is_empty() || label.eq_ignore_ascii_case(url) {
+        return true;
+    }
+    if let Some(addr) = url.strip_prefix("mailto:")
+        && label.eq_ignore_ascii_case(addr)
+    {
+        return true;
+    }
+    let Some(host) = url_host_without_www(url) else {
+        return false;
+    };
+    let label_lower = label.to_ascii_lowercase();
+    let label_stripped = label_lower
+        .strip_prefix("https://")
+        .or_else(|| label_lower.strip_prefix("http://"))
+        .unwrap_or(&label_lower);
+    let label_stripped = label_stripped
+        .strip_prefix("www.")
+        .unwrap_or(label_stripped);
+    let host_lower = host.to_ascii_lowercase();
+    if let Some(after_host) = label_stripped.strip_prefix(&host_lower) {
+        return after_host.is_empty()
+            || after_host.starts_with(['/', '?', '#', '\u{2026}'])
+            || after_host.starts_with("...");
+    }
+    false
+}
+
+/// Cleans one line of Slack text for clipboard copy, returning the cleaned line, every link
+/// target found on it, and the URL if the whole trimmed line was a single Slack `<url|...>` link.
+fn clean_slack_line_for_copy(line: &str) -> (String, Vec<String>, Option<String>) {
+    let mut out = String::with_capacity(line.len());
+    let mut urls = Vec::new();
+    let mut cursor = 0usize;
+    let mut link_count = 0usize;
+    let mut has_non_ws_text = false;
+    let mut sole_slack_link_target: Option<String> = None;
+
+    while let Some(found) = find_link(line, cursor) {
+        if found.start > cursor {
+            let prefix = &line[cursor..found.start];
+            if !prefix.trim().is_empty() {
+                has_non_ws_text = true;
+            }
+            out.push_str(&unescape_slack_entities(prefix));
+        }
+        let is_slack_token = line.as_bytes().get(found.start) == Some(&b'<');
+        let clean_url = unescape_slack_entities(&found.target);
+        if is_slack_token {
+            if is_slack_url_preview_label(&clean_url, &found.display) {
+                out.push_str(&clean_url);
+            } else {
+                out.push_str(&found.display);
+                out.push_str(" (");
+                out.push_str(&clean_url);
+                out.push(')');
+            }
+        } else {
+            out.push_str(&clean_url);
+        }
+        urls.push(clean_url.clone());
+        link_count += 1;
+        if is_slack_token && link_count == 1 {
+            sole_slack_link_target = Some(clean_url);
+        } else {
+            sole_slack_link_target = None;
+        }
+        cursor = found.end;
+    }
+    if cursor < line.len() {
+        let tail = &line[cursor..];
+        if !tail.trim().is_empty() {
+            has_non_ws_text = true;
+        }
+        out.push_str(&unescape_slack_entities(tail));
+    }
+    let sole = if !has_non_ws_text && link_count == 1 {
+        sole_slack_link_target
+    } else {
+        None
+    };
+    (out, urls, sole)
+}
+
+/// Turns raw Slack mrkdwn into clean clipboard text: unescapes HTML entities, rewrites
+/// `<url|label>` tokens to the bare URL or `label (url)`, and drops redundant link-only
+/// unfurl lines that repeat an earlier URL.
+pub fn clean_slack_text_for_copy(text: &str) -> String {
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut emitted_urls: BTreeSet<String> = BTreeSet::new();
+    let mut omitted_any = false;
+
+    for raw_line in text.split('\n') {
+        let raw_line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if raw_line.trim().is_empty() {
+            if !omitted_any || !out_lines.last().is_some_and(String::is_empty) {
+                out_lines.push(String::new());
+            }
+            continue;
+        }
+        let (cleaned, urls, sole_slack_url) = clean_slack_line_for_copy(raw_line);
+        if let Some(url) = sole_slack_url
+            && emitted_urls.contains(&url)
+        {
+            while out_lines.last().is_some_and(String::is_empty) {
+                out_lines.pop();
+            }
+            omitted_any = true;
+            continue;
+        }
+        emitted_urls.extend(urls);
+        out_lines.push(cleaned);
+    }
+    if omitted_any {
+        while out_lines.last().is_some_and(String::is_empty) {
+            out_lines.pop();
+        }
+    }
+    out_lines.join("\n")
 }
 
 #[cfg(test)]
@@ -881,6 +1025,55 @@ mod tests {
         assert_eq!(
             failed_send_label("boom", false),
             "Failed: boom \u{2014} click or press Enter to retry"
+        );
+    }
+
+    #[test]
+    fn slack_figma_links_unescape_entities_and_deduplicate_unfurl_on_copy() {
+        let raw = concat!(
+            "<https://www.figma.com/design/mx7pQHZcdFbkbd6vNAorIK/",
+            "shop_PricingTest_12_26?node-id=0-1&amp;p=f&amp;t=U8wHbAyOvIbz3Skw-0|",
+            "figma.com/design/\u{2026}/shop_PricingTest_12_26",
+            "?t=\u{2026}&amp;node-id=0-1&amp;\u{2026}>",
+            "\n\n",
+            "<https://www.figma.com/design/mx7pQHZcdFbkbd6vNAorIK/",
+            "shop_PricingTest_12_26?node-id=0-1&amp;p=f&amp;t=U8wHbAyOvIbz3Skw-0|",
+            "*shop\u{FF3F}PricingTest\u{FF3F}12\u{FF3F}26*>"
+        );
+        let expected_url = concat!(
+            "https://www.figma.com/design/mx7pQHZcdFbkbd6vNAorIK/",
+            "shop_PricingTest_12_26?node-id=0-1&p=f&t=U8wHbAyOvIbz3Skw-0"
+        );
+        let expected_display =
+            "figma.com/design/\u{2026}/shop_PricingTest_12_26?t=\u{2026}&node-id=0-1&\u{2026}";
+
+        let segments = split_text_and_links(raw);
+        let first_link = segments.iter().find_map(|seg| match seg {
+            TextSegment::Link { display, target } => Some((display.as_str(), target.as_str())),
+            TextSegment::Text(_) => None,
+        });
+        assert_eq!(first_link, Some((expected_display, expected_url)));
+        assert_eq!(extract_links(raw), vec![expected_url]);
+        assert_eq!(clean_slack_text_for_copy(raw), expected_url);
+    }
+
+    #[test]
+    fn clean_slack_text_for_copy_keeps_human_labels_and_unescapes_prose() {
+        assert_eq!(
+            clean_slack_text_for_copy("<https://example.com/a?x=1&amp;y=2|Checkout copy>"),
+            "Checkout copy (https://example.com/a?x=1&y=2)"
+        );
+        assert_eq!(
+            clean_slack_text_for_copy("<https://example.com/a?x=1&amp;y=2>"),
+            "https://example.com/a?x=1&y=2"
+        );
+        assert_eq!(
+            clean_slack_text_for_copy("A &amp; B &lt;3 &gt; C"),
+            "A & B <3 > C"
+        );
+        assert_eq!(
+            unescape_slack_entities("&amp;lt;stay&amp;gt;"),
+            "&lt;stay&gt;"
         );
     }
 }

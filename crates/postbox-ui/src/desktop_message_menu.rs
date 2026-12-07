@@ -5,13 +5,14 @@ use crate::desktop::{PostboxShell, RADIUS_ROW_PX};
 use crate::geometry::TYPE_LABEL_PX;
 use crate::theme::ShadcnPalette;
 use crate::timeline::{format_time_hm, message_day};
-use crate::viewmodel::PostboxViewModel;
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::base::TextSelection;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    Pixels, Point, SharedString, Size, StatefulInteractiveElement as _, Styled as _, Window, div,
-    px, rgb,
+    AnyElement, ClipboardItem, Context, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, Pixels, Point, SharedString, Size, StatefulInteractiveElement as _,
+    Styled as _, Window, div, px, rgb,
 };
 use postbox_core::ChatKey;
 use postbox_media::age::parse_civil_date;
@@ -36,6 +37,8 @@ pub(crate) struct MessageContextMenu {
     pub(crate) msg_id: String,
     /// Reply sits in the main timeline only, matching the hover bar; a thread row has none.
     pub(crate) allow_reply: bool,
+    /// Any message carrying an extractable URL offers a direct `Copy link` action.
+    pub(crate) allow_copy_link: bool,
     /// Only confirmed Slack messages offer an official Slack permalink.
     pub(crate) allow_copy_slack_link: bool,
     /// Only your own confirmed message can be deleted for everyone.
@@ -51,6 +54,7 @@ impl MessageContextMenu {
     pub(crate) fn estimated_height(&self) -> f32 {
         let items = 2
             + usize::from(self.allow_reply)
+            + usize::from(self.allow_copy_link)
             + usize::from(self.allow_copy_slack_link)
             + usize::from(self.allow_delete);
         let footer = usize::from(self.timestamp_label.is_some());
@@ -96,14 +100,14 @@ pub(crate) fn format_message_menu_timestamp(ts: &str, from_me: bool) -> Option<S
     Some(format!("{date}, {clock}"))
 }
 
-/// One row of the message menu and the view-model call it makes on the menu's message.
+/// One row of the message menu and the shell call it makes on the menu's message.
 struct MessageMenuItem {
     id: &'static str,
     label: &'static str,
     shortcut: Option<&'static str>,
     label_color: u32,
     enabled: bool,
-    action: fn(&mut PostboxViewModel, &ChatKey, &str),
+    action: fn(&mut PostboxShell, &ChatKey, &str, &mut Window, &mut Context<PostboxShell>),
 }
 
 /// A 1px hairline between two groups of the menu.
@@ -164,7 +168,7 @@ impl PostboxShell {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         this.message_menu = None;
-                        action(&mut this.vm, &chat, &msg_id);
+                        action(this, &chat, &msg_id, window, cx);
                         this.sync_after_vm_change(window, cx);
                     }))
             })
@@ -200,10 +204,12 @@ impl PostboxShell {
             menu.estimated_height(),
             window.viewport_size(),
         );
-        let can_copy = self
-            .vm
-            .copyable_text_for_message(&menu.chat, &menu.msg_id)
-            .is_some();
+        let has_selection = !TextSelection::selected_text(window, cx).is_empty();
+        let can_copy = has_selection
+            || self
+                .vm
+                .copyable_text_for_message(&menu.chat, &menu.msg_id)
+                .is_some();
 
         let mut rows = Vec::new();
         if menu.allow_reply {
@@ -216,8 +222,8 @@ impl PostboxShell {
                     shortcut: Some("Ctrl+Shift+R"),
                     label_color: p.foreground,
                     enabled: true,
-                    action: |vm, _, msg_id| {
-                        vm.start_reply_to_message(msg_id);
+                    action: |this, _, msg_id, _, _| {
+                        this.vm.start_reply_to_message(msg_id);
                     },
                 },
                 cx,
@@ -232,8 +238,8 @@ impl PostboxShell {
                 shortcut: Some("Ctrl+R"),
                 label_color: p.foreground,
                 enabled: true,
-                action: |vm, chat, msg_id| {
-                    vm.open_reaction_picker_for_message(chat, msg_id);
+                action: |this, chat, msg_id, _, _| {
+                    this.vm.open_reaction_picker_for_message(chat, msg_id);
                 },
             },
             cx,
@@ -252,12 +258,35 @@ impl PostboxShell {
                     p.muted_foreground
                 },
                 enabled: can_copy,
-                action: |vm, chat, msg_id| {
-                    vm.copy_message_text(chat, msg_id);
+                action: |this, chat, msg_id, window, cx| {
+                    let selected = TextSelection::selected_text(window, cx);
+                    if !selected.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(selected));
+                        this.vm.set_status_notice("Selection copied");
+                    } else {
+                        this.vm.copy_message_text(chat, msg_id);
+                    }
                 },
             },
             cx,
         ));
+        if menu.allow_copy_link {
+            rows.push(self.render_message_menu_item(
+                p,
+                menu,
+                MessageMenuItem {
+                    id: "msg-menu-copy-url",
+                    label: "Copy link",
+                    shortcut: None,
+                    label_color: p.foreground,
+                    enabled: true,
+                    action: |this, chat, msg_id, _, _| {
+                        this.vm.copy_message_url(chat, msg_id);
+                    },
+                },
+                cx,
+            ));
+        }
         if menu.allow_copy_slack_link {
             rows.push(self.render_message_menu_item(
                 p,
@@ -268,8 +297,8 @@ impl PostboxShell {
                     shortcut: None,
                     label_color: p.foreground,
                     enabled: true,
-                    action: |vm, chat, msg_id| {
-                        vm.copy_slack_link(chat, msg_id);
+                    action: |this, chat, msg_id, _, _| {
+                        this.vm.copy_slack_link(chat, msg_id);
                     },
                 },
                 cx,
@@ -286,8 +315,8 @@ impl PostboxShell {
                     shortcut: None,
                     label_color: p.destructive,
                     enabled: true,
-                    action: |vm, chat, msg_id| {
-                        vm.delete_message_for_everyone(chat, msg_id);
+                    action: |this, chat, msg_id, _, _| {
+                        this.vm.delete_message_for_everyone(chat, msg_id);
                     },
                 },
                 cx,
@@ -328,6 +357,7 @@ impl PostboxShell {
             .flex()
             .flex_col()
             .gap_0p5()
+            .keep_text_selection("message-context-menu-keep-selection")
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .children(rows);
@@ -363,6 +393,7 @@ mod tests {
             chat: ChatKey::new(postbox_core::Provider::Whatsapp, "main", "a@s.whatsapp.net"),
             msg_id: "m1".into(),
             allow_reply,
+            allow_copy_link: false,
             allow_copy_slack_link: false,
             allow_delete,
             timestamp_label: stamped.then(|| "Sent Jan 15, 2025, 12:00".to_owned()),
@@ -418,6 +449,13 @@ mod tests {
         assert!(menu(false, true, false).estimated_height() > bare);
         assert!(menu(false, false, true).estimated_height() > bare);
         assert!(full > menu(true, true, false).estimated_height());
+
+        let mut with_copy_link = menu(false, false, false);
+        with_copy_link.allow_copy_link = true;
+        assert_eq!(
+            with_copy_link.estimated_height() - bare,
+            MESSAGE_MENU_ITEM_HEIGHT_PX + MESSAGE_MENU_GAP_PX
+        );
 
         let mut with_slack_link = menu(false, false, false);
         with_slack_link.allow_copy_slack_link = true;

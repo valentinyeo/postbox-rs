@@ -1808,6 +1808,25 @@ impl PostboxShell {
         }
     }
 
+    fn is_text_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.composer.read(cx).focus_handle(cx).is_focused(window)
+            || self.thread_composer.read(cx).focus_handle(cx).is_focused(window)
+            || self.emoji_search_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.giphy_search_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.palette_state.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    fn copy_window_text_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let selected = gpui_kit::base::TextSelection::selected_text(window, cx);
+        if selected.is_empty() {
+            return false;
+        }
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(selected));
+        self.vm.set_status_notice("Selection copied");
+        cx.notify();
+        true
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -1817,6 +1836,20 @@ impl PostboxShell {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
         let now = self.now_ms();
+
+        let copy_chord = (mods.control || mods.platform)
+            && !mods.alt
+            && !mods.shift
+            && key.eq_ignore_ascii_case("c");
+        if copy_chord && !self.is_text_input_focused(window, cx) {
+            if self.copy_window_text_selection(window, cx) {
+                cx.stop_propagation();
+                return;
+            }
+            self.dispatch_vm_action(PbAction::SmartCopy, window, cx);
+            cx.stop_propagation();
+            return;
+        }
 
         // Milestone 6: while the inline player is open, `Space` plays/pauses, `M` mutes, `F`
         // toggles fullscreen and `+`/`-`/`0` resize, mirroring every desktop video player.
@@ -2658,6 +2691,10 @@ impl PostboxShell {
                                 cx.stop_propagation();
                                 let position = event.position;
                                 shell_menu.update(cx, |this, cx| {
+                                    let allow_copy_link = this
+                                        .vm
+                                        .first_link_for_message(&menu_chat, &menu_msg_id)
+                                        .is_some();
                                     let allow_copy_slack_link = this
                                         .vm
                                         .slack_link_for_message(&menu_chat, &menu_msg_id)
@@ -2666,6 +2703,7 @@ impl PostboxShell {
                                         chat: menu_chat.clone(),
                                         msg_id: menu_msg_id.clone(),
                                         allow_reply: menu_allow_reply,
+                                        allow_copy_link,
                                         allow_copy_slack_link,
                                         allow_delete: deletable,
                                         timestamp_label: format_message_menu_timestamp(
@@ -5404,7 +5442,14 @@ impl Render for PostboxShell {
                 this.dispatch_vm_action(PbAction::CopyMessageText, window, cx);
             }))
             .on_action(cx.listener(|this, _: &SmartCopy, window, cx| {
-                this.dispatch_vm_action(PbAction::SmartCopy, window, cx);
+                if !this.copy_window_text_selection(window, cx) {
+                    this.dispatch_vm_action(PbAction::SmartCopy, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &gpui_kit::base::input::Copy, window, cx| {
+                if !this.copy_window_text_selection(window, cx) {
+                    cx.propagate();
+                }
             }))
             .on_action(cx.listener(|this, _: &PaletteNext, window, cx| {
                 this.dispatch_vm_action(PbAction::PaletteNext, window, cx);
@@ -12706,6 +12751,183 @@ mod desktop_tests {
                 "https://acme.slack.com/archives/C-bob/p1700000100000100"
             );
             assert_eq!(shell.read(cx).vm.status_notice(), Some("Slack link copied"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn slack_figma_message_renders_clean_link_and_copies_clean_url(cx: &mut TestAppContext) {
+        let mut ctx = seeded_launch_ctx();
+        let slack_chat = ChatKey::new(Provider::Slack, "T1", "slack:T1:C-bob");
+        let raw_figma = concat!(
+            "<https://www.figma.com/design/mx7pQHZcdFbkbd6vNAorIK/",
+            "shop_PricingTest_12_26?node-id=0-1&amp;p=f&amp;t=U8wHbAyOvIbz3Skw-0|",
+            "figma.com/design/\u{2026}/shop_PricingTest_12_26",
+            "?t=\u{2026}&amp;node-id=0-1&amp;\u{2026}>",
+            "\n\n",
+            "<https://www.figma.com/design/mx7pQHZcdFbkbd6vNAorIK/",
+            "shop_PricingTest_12_26?node-id=0-1&amp;p=f&amp;t=U8wHbAyOvIbz3Skw-0|",
+            "*shop\u{FF3F}PricingTest\u{FF3F}12\u{FF3F}26*>"
+        );
+        let expected_url = concat!(
+            "https://www.figma.com/design/mx7pQHZcdFbkbd6vNAorIK/",
+            "shop_PricingTest_12_26?node-id=0-1&p=f&t=U8wHbAyOvIbz3Skw-0"
+        );
+        let msg_id = "1700000200.000100";
+        ctx.store
+            .upsert_message(&Message {
+                chat: slack_chat,
+                msg_id: msg_id.into(),
+                sender_id: "U3".into(),
+                sender_name: "Franziska".into(),
+                from_me: false,
+                ts: "2025-01-15T11:12:00Z".into(),
+                body: raw_figma.into(),
+                reply_to_id: None,
+                reply_broadcast: false,
+                media_kind: None,
+                mime_type: None,
+                filename: None,
+                file_size: None,
+                reactions: vec![],
+                read_status: ReadStatus::None,
+                deleted: false,
+            })
+            .unwrap();
+
+        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+
+        // Messages without URLs must not offer `Copy link`.
+        right_click_message(cx, handle, &shell, "m1");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("msg-menu-copy-url").is_none());
+            shell.update(cx, |this, cx| this.close_message_menu(cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                assert!(this.vm.select_chat_index(1));
+                this.sync_after_vm_change(window, cx);
+            });
+            window.render_frame(cx);
+            let ix = row_ix(shell.read(cx).vm.timeline_items(), msg_id);
+            let link_id = format!("msg-md-{ix}-0-0-0");
+            assert_eq!(window.find(link_id.clone()).label(), Some(expected_url));
+            window.click(link_id, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url().as_deref(), Some(expected_url));
+
+        right_click_message(cx, handle, &shell, msg_id);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(menu_label(window, "msg-menu-copy-url"), "Copy link");
+        })
+        .unwrap();
+        click_message_menu_item(cx, handle, "msg-menu-copy-url");
+        cx.update(|cx| {
+            let clip = cx
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .unwrap_or_default();
+            assert_eq!(clip, expected_url);
+            assert_eq!(shell.read(cx).vm.status_notice(), Some("Link copied"));
+        });
+
+        right_click_message(cx, handle, &shell, msg_id);
+        click_message_menu_item(cx, handle, "msg-menu-copy");
+        cx.update(|cx| {
+            let clip = cx
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .unwrap_or_default();
+            assert_eq!(clip, expected_url);
+            assert_eq!(shell.read(cx).vm.status_notice(), Some("Message copied"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn dragging_across_message_text_selects_substring_and_ctrl_c_copies_it(
+        cx: &mut TestAppContext,
+    ) {
+        let mut ctx = seeded_launch_ctx();
+        let alice = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
+        let full_body = "Alpha Bravo Charlie Delta Echo";
+        ctx.store
+            .upsert_message(&Message {
+                chat: alice,
+                msg_id: "sel-1".into(),
+                sender_id: "alice".into(),
+                sender_name: "Alice".into(),
+                from_me: false,
+                ts: "2025-01-15T12:05:00Z".into(),
+                body: full_body.into(),
+                reply_to_id: None,
+                reply_broadcast: false,
+                media_kind: None,
+                mime_type: None,
+                filename: None,
+                file_size: None,
+                reactions: vec![],
+                read_status: ReadStatus::Read,
+                deleted: false,
+            })
+            .unwrap();
+
+        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+        let selected = cx
+            .update_window(handle.into(), |_, window, cx| {
+                shell.update(cx, |this, cx| {
+                    this.vm.set_focus(FocusTarget::MessageList);
+                    this.sync_after_vm_change(window, cx);
+                });
+                window.render_frame(cx);
+                let ix = row_ix(shell.read(cx).vm.timeline_items(), "sel-1");
+                let body = window.find(format!("msg-body-{ix}")).bounds();
+                let start = Point::new(body.origin.x + px(2.0), body.center().y);
+                let end = Point::new(
+                    body.origin.x + px(f32::from(body.size.width) * 0.35),
+                    body.center().y,
+                );
+                window.pointer_down(start, MouseButton::Left, cx);
+                window.pointer_move(end, Some(MouseButton::Left), cx);
+                window.pointer_up(end, MouseButton::Left, cx);
+                window.render_frame(cx);
+                let text = gpui_kit::base::TextSelection::selected_text(window, cx);
+                assert!(!text.is_empty(), "drag must select text from SelectableText");
+                assert_ne!(text, full_body, "drag must select a substring, not all");
+                assert!(
+                    full_body.contains(&text),
+                    "selected {text:?} should come from {full_body:?}"
+                );
+                window.press("ctrl-c", cx);
+                text
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let clip = cx
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .unwrap_or_default();
+            assert_eq!(clip, selected);
+            assert_eq!(shell.read(cx).vm.status_notice(), Some("Selection copied"));
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(""));
+        });
+
+        right_click_message(cx, handle, &shell, "sel-1");
+        click_message_menu_item(cx, handle, "msg-menu-copy");
+        cx.update(|cx| {
+            let clip = cx
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .unwrap_or_default();
+            assert_eq!(clip, selected);
+            assert_eq!(shell.read(cx).vm.status_notice(), Some("Selection copied"));
         });
     }
 

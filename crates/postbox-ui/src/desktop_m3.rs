@@ -8,9 +8,12 @@ use crate::desktop_m6::ExternalMedia;
 use crate::geometry::{TYPE_LABEL_PX, TYPE_TIME_PX};
 use crate::m3::ComposerTarget;
 use crate::theme::ShadcnPalette;
-use crate::timeline::{TextSegment, is_safe_link_target, split_text_and_links};
+use crate::timeline::{
+    TextSegment, is_safe_link_target, split_text_and_links, unescape_slack_entities,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::ObservedElement;
+use gpui_kit::base::SelectableText;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -747,7 +750,7 @@ impl PostboxShell {
         if msg.chat.provider == Provider::Slack {
             return self.render_slack_body(msg, &body_text, ix, style);
         }
-        self.render_plain_body_runs(msg, &body_text, style)
+        self.render_plain_body_runs(msg, &body_text, ix, style)
     }
 
     /// The background a message body sits on, so link color can be checked against it.
@@ -778,6 +781,7 @@ impl PostboxShell {
         &self,
         msg: &Message,
         body_text: &str,
+        ix: usize,
         style: BodyStyle,
     ) -> AnyElement {
         let BodyStyle {
@@ -793,12 +797,13 @@ impl PostboxShell {
             .iter()
             .any(|segment| matches!(segment, TextSegment::Link { .. }))
         {
+            let sel_id = SharedString::from(format!("{id_prefix}-plain-sel-{ix}-{}", msg.msg_id));
             return div()
                 .w_full()
                 .min_w_0()
                 .text_size(px(body_px))
                 .text_color(rgb(bubble_fg))
-                .child(body_text.to_owned())
+                .child(SelectableText::new(sel_id, body_text.to_owned()))
                 .into_any_element();
         }
         // Link ids keep the segment index of the whole body, so `Ctrl+O` and tests address the
@@ -815,6 +820,7 @@ impl PostboxShell {
                             continue;
                         }
                         let id = format!("{id_prefix}-text-{}-{segment_ix}-{piece_ix}", msg.msg_id);
+                        let sel_id = SharedString::from(format!("{id}-sel-{ix}"));
                         if let Some(line) = lines.last_mut() {
                             line.push(
                                 div()
@@ -822,7 +828,7 @@ impl PostboxShell {
                                     .test_support()
                                     .min_w_0()
                                     .max_w_full()
-                                    .child(piece.to_owned())
+                                    .child(SelectableText::new(sel_id, piece.to_owned()))
                                     .into_any_element(),
                             );
                         }
@@ -916,15 +922,20 @@ impl PostboxShell {
         style: BodyStyle,
     ) -> AnyElement {
         let BodyStyle {
-            body_px, bubble_fg, ..
+            body_px,
+            bubble_fg,
+            id_prefix,
+            ..
         } = style;
         let p = ShadcnPalette::for_choice(self.vm.theme());
         let blocks = postbox_media::mrkdwn::parse_mrkdwn(body_text);
         if blocks.is_empty() {
+            let clean = unescape_slack_entities(body_text);
+            let sel_id = SharedString::from(format!("{id_prefix}-slk-sel-{ix}-{}", msg.msg_id));
             return div()
                 .text_size(px(body_px))
                 .text_color(rgb(bubble_fg))
-                .child(body_text.to_owned())
+                .child(SelectableText::new(sel_id, clean))
                 .into_any_element();
         }
         let mut rows: Vec<AnyElement> = Vec::new();
@@ -1017,26 +1028,32 @@ impl PostboxShell {
                 postbox_media::mrkdwn::MrkdwnSpan::Text(text) => parts
                     .extend(self.render_slack_text_run(msg, ix, text, style, emoji_ix, &base_id)),
                 postbox_media::mrkdwn::MrkdwnSpan::Bold(text) => {
+                    let clean = unescape_slack_entities(text);
+                    let sel_id = SharedString::from(format!("{base_id}-bold-sel"));
                     parts.push(
                         div()
                             .min_w_0()
                             .max_w_full()
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .child(text.clone())
+                            .child(SelectableText::new(sel_id, clean))
                             .into_any_element(),
                     );
                 }
                 postbox_media::mrkdwn::MrkdwnSpan::Italic(text) => {
+                    let clean = unescape_slack_entities(text);
+                    let sel_id = SharedString::from(format!("{base_id}-italic-sel"));
                     parts.push(
                         div()
                             .min_w_0()
                             .max_w_full()
                             .italic()
-                            .child(text.clone())
+                            .child(SelectableText::new(sel_id, clean))
                             .into_any_element(),
                     );
                 }
                 postbox_media::mrkdwn::MrkdwnSpan::Mention(handle) => {
+                    let clean = unescape_slack_entities(handle);
+                    let sel_id = SharedString::from(format!("{base_id}-sel"));
                     parts.push(
                         div()
                             .id(SharedString::from(base_id))
@@ -1048,15 +1065,17 @@ impl PostboxShell {
                             .bg(rgb(SLACK_MENTION_BG))
                             .text_color(rgb(link_color))
                             .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .child(handle.clone())
+                            .child(SelectableText::new(sel_id, clean))
                             .into_any_element(),
                     );
                 }
                 postbox_media::mrkdwn::MrkdwnSpan::Link { url, label } => {
+                    let clean_url = unescape_slack_entities(url);
+                    let clean_label = unescape_slack_entities(label);
                     parts.push(self.render_link_span(
                         SharedString::from(base_id),
-                        label,
-                        url,
+                        &clean_label,
+                        &clean_url,
                         link_color,
                     ));
                 }
@@ -1091,14 +1110,21 @@ impl PostboxShell {
         for (link_ix, segment) in split_text_and_links(text).into_iter().enumerate() {
             match segment {
                 TextSegment::Text(chunk) => {
-                    parts.extend(self.render_slack_emoji_text_run(msg, ix, &chunk, style, emoji_ix))
+                    let chunk_id = format!("{base_id}-t{link_ix}");
+                    parts.extend(self.render_slack_emoji_text_run(
+                        msg, ix, &chunk, style, emoji_ix, &chunk_id,
+                    ));
                 }
-                TextSegment::Link { display, target } => parts.push(self.render_link_span(
-                    SharedString::from(format!("{base_id}-lnk{link_ix}")),
-                    &display,
-                    &target,
-                    link_color,
-                )),
+                TextSegment::Link { display, target } => {
+                    let clean_display = unescape_slack_entities(&display);
+                    let clean_target = unescape_slack_entities(&target);
+                    parts.push(self.render_link_span(
+                        SharedString::from(format!("{base_id}-lnk{link_ix}")),
+                        &clean_display,
+                        &clean_target,
+                        link_color,
+                    ));
+                }
             }
         }
         parts
@@ -1116,6 +1142,7 @@ impl PostboxShell {
         text: &str,
         style: BodyStyle,
         emoji_ix: &mut usize,
+        chunk_id: &str,
     ) -> Vec<AnyElement> {
         let BodyStyle {
             body_px,
@@ -1128,6 +1155,7 @@ impl PostboxShell {
         let mut parts: Vec<AnyElement> = Vec::new();
         let mut cursor = 0usize;
         let mut scan = 0usize;
+        let mut text_ix = 0usize;
         while let Some(tok) = postbox_media::avatar::next_slack_emoji_token(text, scan) {
             scan = tok.end;
             let Some(path) = self.vm.slack_emoji_path_for(team, tok.name) else {
@@ -1143,11 +1171,14 @@ impl PostboxShell {
                 continue;
             };
             if tok.start > cursor {
+                let clean = unescape_slack_entities(&text[cursor..tok.start]);
+                let sel_id = SharedString::from(format!("{chunk_id}-sel{text_ix}"));
+                text_ix += 1;
                 parts.push(
                     div()
                         .min_w_0()
                         .max_w_full()
-                        .child(text[cursor..tok.start].to_owned())
+                        .child(SelectableText::new(sel_id, clean))
                         .into_any_element(),
                 );
             }
@@ -1172,12 +1203,14 @@ impl PostboxShell {
             cursor = tok.end;
         }
         if cursor < text.len() {
+            let clean = unescape_slack_entities(&text[cursor..]);
+            let sel_id = SharedString::from(format!("{chunk_id}-sel{text_ix}"));
             parts.push(
                 div()
                     .min_w_0()
                     .max_w_full()
-                    .child(text[cursor..].to_owned())
                     .text_color(rgb(bubble_fg))
+                    .child(SelectableText::new(sel_id, clean))
                     .into_any_element(),
             );
         }

@@ -1294,6 +1294,65 @@ impl PostboxViewModel {
         true
     }
 
+    /// Official Slack message or thread permalink for one loaded Slack message, or `None` when
+    /// the message is non-Slack, deleted, unloaded, or lacks a confirmed Slack timestamp.
+    pub fn slack_link_for_message(&self, chat: &ChatKey, msg_id: &str) -> Option<String> {
+        if chat.provider != Provider::Slack {
+            return None;
+        }
+        let msg = self
+            .loaded_message(chat, msg_id)
+            .filter(|msg| !msg.deleted)?;
+        let thread_root_id = msg.reply_to_id.as_deref().or_else(|| {
+            self.thread_panel
+                .as_ref()
+                .filter(|panel| {
+                    panel.chat == *chat
+                        && panel.root_msg_id != msg_id
+                        && panel.messages.iter().any(|m| m.msg_id == msg_id)
+                })
+                .map(|panel| panel.root_msg_id.as_str())
+        });
+        let workspace_url = self
+            .store
+            .get_account_workspace_url(Provider::Slack, &chat.account)
+            .ok()
+            .flatten();
+        postbox_core::deep_link::build_slack_permalink(
+            chat,
+            msg_id,
+            thread_root_id,
+            workspace_url.as_deref(),
+        )
+    }
+
+    pub fn copy_slack_link(&mut self, chat: &ChatKey, msg_id: &str) -> bool {
+        let Some(url) = self.slack_link_for_message(chat, msg_id) else {
+            self.status_notice = Some("No Slack link available for this message".to_owned());
+            return false;
+        };
+        self.m4.pending_clipboard_text = Some(url);
+        self.status_notice = Some("Slack link copied".to_owned());
+        true
+    }
+
+    pub fn copy_selected_slack_link(&mut self) -> bool {
+        if let Some(msg) = self.selected_message().cloned()
+            && msg.chat.provider == Provider::Slack
+        {
+            return self.copy_slack_link(&msg.chat, &msg.msg_id);
+        }
+        if let Some(panel) = &self.thread_panel
+            && panel.chat.provider == Provider::Slack
+        {
+            let chat = panel.chat.clone();
+            let root = panel.root_msg_id.clone();
+            return self.copy_slack_link(&chat, &root);
+        }
+        self.status_notice = Some("Select a Slack message first".to_owned());
+        false
+    }
+
     /// The text `Copy` would put on the clipboard for one message, or `None` when it has none.
     pub fn copyable_text_for_message(&self, chat: &ChatKey, msg_id: &str) -> Option<String> {
         self.copy_payload(chat, msg_id)

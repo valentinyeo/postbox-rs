@@ -659,6 +659,40 @@ impl Store {
         Ok(())
     }
 
+    pub fn get_account_workspace_url(
+        &self,
+        provider: Provider,
+        account: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let key = format!("account_workspace_url:{}:{account}", provider.as_str());
+        let val: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(val.filter(|s| !s.is_empty()))
+    }
+
+    pub fn set_account_workspace_url(
+        &self,
+        provider: Provider,
+        account: &str,
+        url: &str,
+    ) -> Result<(), StoreError> {
+        let key = format!("account_workspace_url:{}:{account}", provider.as_str());
+        self.conn.execute(
+            r#"
+            INSERT INTO settings (key, value) VALUES (?1, ?2)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            "#,
+            params![key, url],
+        )?;
+        Ok(())
+    }
+
     // ── Hibernations (PORU-59) ───────────────────────────────────────────
 
     /// Saves the hibernation for `rule.target`, replacing an earlier one for the same target.

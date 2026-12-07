@@ -157,6 +157,7 @@ pub struct HubChat {
     pub view_account: String,
     pub source_account: String,
     pub team_name: String,
+    pub team_url: String,
     pub name: String,
     pub last_message_ts: String,
     pub last_message_preview: String,

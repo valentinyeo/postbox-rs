@@ -3481,4 +3481,44 @@ mod tests {
             1
         );
     }
+
+    #[test]
+    fn account_workspace_url_round_trips_and_overwrites() {
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(
+            store
+                .get_account_workspace_url(Provider::Slack, "T1")
+                .unwrap(),
+            None
+        );
+        store
+            .set_account_workspace_url(Provider::Slack, "T1", "https://acme.slack.com")
+            .unwrap();
+        assert_eq!(
+            store
+                .get_account_workspace_url(Provider::Slack, "T1")
+                .unwrap()
+                .as_deref(),
+            Some("https://acme.slack.com")
+        );
+        store
+            .set_account_workspace_url(Provider::Slack, "T1", "https://new-acme.slack.com")
+            .unwrap();
+        assert_eq!(
+            store
+                .get_account_workspace_url(Provider::Slack, "T1")
+                .unwrap()
+                .as_deref(),
+            Some("https://new-acme.slack.com")
+        );
+        store
+            .set_account_workspace_url(Provider::Slack, "T1", "")
+            .unwrap();
+        assert_eq!(
+            store
+                .get_account_workspace_url(Provider::Slack, "T1")
+                .unwrap(),
+            None
+        );
+    }
 }

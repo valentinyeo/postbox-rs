@@ -3436,6 +3436,9 @@ impl PostboxViewModel {
                     self.status_notice = Some("No message selected".into());
                 }
             }
+            PaletteCommand::CopySlackLink => {
+                self.copy_selected_slack_link();
+            }
             PaletteCommand::OpenVideoExternal => {
                 self.request_external_video();
             }
@@ -4500,6 +4503,131 @@ mod tests {
         vm.execute_palette_command(&PaletteCommand::CopyMessageLink, None);
         assert!(vm.take_pending_clipboard_text().is_none());
         assert_eq!(vm.status_notice(), Some("No message selected"));
+    }
+
+    #[test]
+    fn palette_copy_slack_link_copies_selected_message_reply_thread_root_and_fallback() {
+        let mut store = seeded_store();
+        let slack_chat = ChatKey::new(Provider::Slack, "T1", "slack:T1:C02ENG");
+        store
+            .upsert_chat(
+                &Chat {
+                    key: slack_chat.clone(),
+                    title: "Eng Slack".into(),
+                    is_group: true,
+                    archived_local: false,
+                    archived_remote: false,
+                    pinned: false,
+                    unread_count: 0,
+                    last_msg_ts: "2025-01-15T13:00:00Z".into(),
+                    last_msg_preview: "Slack root".into(),
+                    avatar_hash: None,
+                },
+                200,
+            )
+            .unwrap();
+        let root_id = "1700000100.000100";
+        let reply_id = "1700000101.000200";
+        store
+            .upsert_message(&Message {
+                chat: slack_chat.clone(),
+                msg_id: root_id.into(),
+                sender_id: "U1".into(),
+                sender_name: "Bob".into(),
+                from_me: false,
+                ts: "2025-01-15T13:00:00Z".into(),
+                body: "Slack root".into(),
+                reply_to_id: None,
+                reply_broadcast: false,
+                media_kind: None,
+                mime_type: None,
+                filename: None,
+                file_size: None,
+                reactions: vec![],
+                read_status: ReadStatus::None,
+                deleted: false,
+            })
+            .unwrap();
+        store
+            .upsert_message(&Message {
+                chat: slack_chat.clone(),
+                msg_id: reply_id.into(),
+                sender_id: "U2".into(),
+                sender_name: "Carol".into(),
+                from_me: false,
+                ts: "2025-01-15T13:01:00Z".into(),
+                body: "Slack reply".into(),
+                reply_to_id: Some(root_id.into()),
+                reply_broadcast: true,
+                media_kind: None,
+                mime_type: None,
+                filename: None,
+                file_size: None,
+                reactions: vec![],
+                read_status: ReadStatus::None,
+                deleted: false,
+            })
+            .unwrap();
+
+        let mut vm = PostboxViewModel::new(store, Keymap::postbox_defaults(), "0.1.0");
+        let slack_ix = vm.chats.iter().position(|c| c.key == slack_chat).unwrap();
+        assert!(vm.select_chat_index(slack_ix));
+
+        // Without a cached workspace URL, fallback goes to `https://app.slack.com`.
+        let root_ix = vm
+            .messages
+            .iter()
+            .position(|m| m.msg_id == root_id)
+            .unwrap();
+        assert!(vm.select_message_index(root_ix));
+        vm.execute_palette_command(&PaletteCommand::CopySlackLink, None);
+        assert_eq!(
+            vm.take_pending_clipboard_text().as_deref(),
+            Some("https://app.slack.com/archives/C02ENG/p1700000100000100")
+        );
+        assert_eq!(vm.status_notice(), Some("Slack link copied"));
+
+        // With a cached workspace URL, root message uses the workspace host.
+        vm.store
+            .set_account_workspace_url(Provider::Slack, "T1", "https://acme.slack.com/")
+            .unwrap();
+        vm.execute_palette_command(&PaletteCommand::CopySlackLink, None);
+        assert_eq!(
+            vm.take_pending_clipboard_text().as_deref(),
+            Some("https://acme.slack.com/archives/C02ENG/p1700000100000100")
+        );
+
+        // Selected reply includes `thread_ts` and `cid`.
+        let reply_ix = vm
+            .messages
+            .iter()
+            .position(|m| m.msg_id == reply_id)
+            .unwrap();
+        assert!(vm.select_message_index(reply_ix));
+        let expected_reply = concat!(
+            "https://acme.slack.com/archives/C02ENG/p1700000101000200",
+            "?thread_ts=1700000100.000100&cid=C02ENG"
+        );
+        vm.execute_palette_command(&PaletteCommand::CopySlackLink, None);
+        assert_eq!(
+            vm.take_pending_clipboard_text().as_deref(),
+            Some(expected_reply)
+        );
+
+        // With no selected message, an open Slack thread panel copies the thread root URL.
+        assert!(vm.open_thread(root_id));
+        vm.selected_message_idx = None;
+        vm.execute_palette_command(&PaletteCommand::CopySlackLink, None);
+        assert_eq!(
+            vm.take_pending_clipboard_text().as_deref(),
+            Some("https://acme.slack.com/archives/C02ENG/p1700000100000100")
+        );
+
+        // With neither a selected Slack message nor an open Slack thread, reports cleanly.
+        vm.close_thread_panel();
+        vm.execute_palette_command(&PaletteCommand::CopySlackLink, None);
+        assert!(vm.take_pending_clipboard_text().is_none());
+        assert_eq!(vm.status_notice(), Some("Select a Slack message first"));
     }
 
     #[test]

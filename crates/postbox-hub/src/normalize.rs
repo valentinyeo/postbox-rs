@@ -148,6 +148,10 @@ pub fn normalize_chats(raw: &str, fallback_account: &str) -> Result<Vec<HubChat>
         let view_acc = view_account(obj, provider, jid, fallback_account);
         let src_acc = source_account(obj, fallback_account);
         let team_name = str_field(obj, &["team_name", "TeamName", "workspace_name"]);
+        let team_url = str_field(
+            obj,
+            &["team_url", "teamUrl", "workspace_url", "workspaceUrl"],
+        );
         let name = str_field(obj, &["name", "Name", "title"]);
         let last_message_ts = str_field(
             obj,
@@ -183,6 +187,7 @@ pub fn normalize_chats(raw: &str, fallback_account: &str) -> Result<Vec<HubChat>
             view_account: view_acc,
             source_account: src_acc,
             team_name,
+            team_url,
             name,
             last_message_ts,
             last_message_preview,
@@ -667,6 +672,21 @@ mod tests {
                 assert_eq!(messages[0].thread_ts, None);
                 assert_eq!(messages[0].reply_to_id.as_deref(), Some("1700.1"));
             }
+        }
+    }
+
+    #[test]
+    fn slack_chat_normalization_parses_team_url_aliases() {
+        for key in ["team_url", "teamUrl", "workspace_url", "workspaceUrl"] {
+            let mut raw = json!([{
+                "jid": "slack:T1:C1",
+                "provider": "slack",
+                "name": "general",
+                "team_name": "Acme"
+            }]);
+            raw[0][key] = json!("https://acme.slack.com/");
+            let chats = normalize_chats(&raw.to_string(), "T1").unwrap();
+            assert_eq!(chats[0].team_url, "https://acme.slack.com/", "{key}");
         }
     }
 }

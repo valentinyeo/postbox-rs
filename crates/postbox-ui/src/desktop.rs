@@ -2656,18 +2656,24 @@ impl PostboxShell {
                             MouseButton::Right,
                             move |event: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
-                                let menu = MessageContextMenu {
-                                    chat: menu_chat.clone(),
-                                    msg_id: menu_msg_id.clone(),
-                                    allow_reply: menu_allow_reply,
-                                    allow_delete: deletable,
-                                    timestamp_label: format_message_menu_timestamp(
-                                        &menu_ts,
-                                        menu_from_me,
-                                    ),
-                                    position: event.position,
-                                };
+                                let position = event.position;
                                 shell_menu.update(cx, |this, cx| {
+                                    let allow_copy_slack_link = this
+                                        .vm
+                                        .slack_link_for_message(&menu_chat, &menu_msg_id)
+                                        .is_some();
+                                    let menu = MessageContextMenu {
+                                        chat: menu_chat.clone(),
+                                        msg_id: menu_msg_id.clone(),
+                                        allow_reply: menu_allow_reply,
+                                        allow_copy_slack_link,
+                                        allow_delete: deletable,
+                                        timestamp_label: format_message_menu_timestamp(
+                                            &menu_ts,
+                                            menu_from_me,
+                                        ),
+                                        position,
+                                    };
                                     this.open_message_menu(menu);
                                     this.sync_after_vm_change(window, cx);
                                 });
@@ -3726,6 +3732,42 @@ impl PostboxShell {
         let reply_count = panel.messages.len().saturating_sub(1);
         let broadcast_checked = panel.broadcast;
         let shell_for_thread = cx.entity();
+        let thread_chat = panel.chat.clone();
+        let thread_root_id = panel.root_msg_id.clone();
+        let can_copy_thread_link = self
+            .vm
+            .slack_link_for_message(&thread_chat, &thread_root_id)
+            .is_some();
+
+        let mut header_actions = div().flex().items_center().gap_1();
+        if can_copy_thread_link {
+            header_actions = header_actions.child(self.render_header_icon_button(
+                p,
+                HeaderButtonSpec {
+                    id: SharedString::from("thread-copy-link-btn"),
+                    label: "Copy Slack thread link".to_owned(),
+                    icon: gpui_kit::component::IconName::Copy,
+                },
+                cx,
+                move |this, window, cx| {
+                    this.vm.copy_slack_link(&thread_chat, &thread_root_id);
+                    this.sync_after_vm_change(window, cx);
+                },
+            ));
+        }
+        header_actions = header_actions.child(self.render_header_icon_button(
+            p,
+            HeaderButtonSpec {
+                id: SharedString::from("thread-close-btn"),
+                label: "Close thread".to_owned(),
+                icon: gpui_kit::component::IconName::Close,
+            },
+            cx,
+            |this, window, cx| {
+                this.vm.close_thread_panel();
+                this.sync_after_vm_change(window, cx);
+            },
+        ));
 
         let header = div()
             .id("thread-header")
@@ -3757,19 +3799,7 @@ impl PostboxShell {
                             .child(replies_line(reply_count)),
                     ),
             )
-            .child(self.render_header_icon_button(
-                p,
-                HeaderButtonSpec {
-                    id: SharedString::from("thread-close-btn"),
-                    label: "Close thread".to_owned(),
-                    icon: gpui_kit::component::IconName::Close,
-                },
-                cx,
-                |this, window, cx| {
-                    this.vm.close_thread_panel();
-                    this.sync_after_vm_change(window, cx);
-                },
-            ));
+            .child(header_actions);
 
         let body = MessageScroller::new(
             "thread-message-timeline",
@@ -12524,6 +12554,158 @@ mod desktop_tests {
                 vec![(alice.clone(), "mine".to_owned())]
             );
             assert!(shell.read(cx).message_menu.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn message_menu_and_thread_header_copy_slack_links_for_slack_messages_only(
+        cx: &mut TestAppContext,
+    ) {
+        let mut ctx = seeded_launch_ctx();
+        let slack_chat = ChatKey::new(Provider::Slack, "T1", "slack:T1:C-bob");
+        ctx.store
+            .set_account_workspace_url(Provider::Slack, "T1", "https://acme.slack.com")
+            .unwrap();
+        let root_id = "1700000100.000100";
+        let reply_id = "1700000101.000200";
+        ctx.store
+            .upsert_message(&Message {
+                chat: slack_chat.clone(),
+                msg_id: root_id.into(),
+                sender_id: "U1".into(),
+                sender_name: "Bob".into(),
+                from_me: false,
+                ts: "2025-01-15T11:10:00Z".into(),
+                body: "Slack thread root".into(),
+                reply_to_id: None,
+                reply_broadcast: false,
+                media_kind: None,
+                mime_type: None,
+                filename: None,
+                file_size: None,
+                reactions: vec![],
+                read_status: ReadStatus::None,
+                deleted: false,
+            })
+            .unwrap();
+        ctx.store
+            .upsert_message(&Message {
+                chat: slack_chat,
+                msg_id: reply_id.into(),
+                sender_id: "U2".into(),
+                sender_name: "Carol".into(),
+                from_me: false,
+                ts: "2025-01-15T11:11:00Z".into(),
+                body: "Slack thread reply".into(),
+                reply_to_id: Some(root_id.into()),
+                reply_broadcast: false,
+                media_kind: None,
+                mime_type: None,
+                filename: None,
+                file_size: None,
+                reactions: vec![],
+                read_status: ReadStatus::None,
+                deleted: false,
+            })
+            .unwrap();
+
+        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+
+        // Non-Slack messages must never offer `Copy Slack link`.
+        right_click_message(cx, handle, &shell, "m1");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("message-context-menu").is_some());
+            assert!(window.try_find("msg-menu-copy-slack-link").is_none());
+            shell.update(cx, |this, cx| this.close_message_menu(cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // Switch to the Slack chat and right-click the confirmed root message.
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                assert!(this.vm.select_chat_index(1));
+                this.sync_after_vm_change(window, cx);
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        right_click_message(cx, handle, &shell, root_id);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                menu_label(window, "msg-menu-copy-slack-link"),
+                "Copy Slack link"
+            );
+        })
+        .unwrap();
+        click_message_menu_item(cx, handle, "msg-menu-copy-slack-link");
+        cx.update(|cx| {
+            let clip = cx
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .unwrap_or_default();
+            assert_eq!(
+                clip,
+                "https://acme.slack.com/archives/C-bob/p1700000100000100"
+            );
+            let this = shell.read(cx);
+            assert!(this.message_menu.is_none());
+            assert_eq!(this.vm.status_notice(), Some("Slack link copied"));
+        });
+
+        // Open the thread panel, right-click the reply, and click the header button.
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                assert!(this.vm.open_thread(root_id));
+                this.sync_after_vm_change(window, cx);
+            });
+            window.render_frame(cx);
+            let copy_btn = window.find("thread-copy-link-btn");
+            assert_eq!(copy_btn.label(), Some("Copy Slack thread link"));
+            let reply_ix = row_ix(
+                &shell.read(cx).vm.thread_panel().unwrap().timeline_items,
+                reply_id,
+            );
+            window.right_click(SharedString::from(format!("thread-bubble-{reply_ix}")), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        click_message_menu_item(cx, handle, "msg-menu-copy-slack-link");
+        let expected_reply_url = concat!(
+            "https://acme.slack.com/archives/C-bob/p1700000101000200",
+            "?thread_ts=1700000100.000100&cid=C-bob"
+        );
+        cx.update(|cx| {
+            let clip = cx
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .unwrap_or_default();
+            assert_eq!(clip, expected_reply_url);
+            assert_eq!(shell.read(cx).vm.status_notice(), Some("Slack link copied"));
+        });
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("thread-copy-link-btn", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let clip = cx
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .unwrap_or_default();
+            assert_eq!(
+                clip,
+                "https://acme.slack.com/archives/C-bob/p1700000100000100"
+            );
+            assert_eq!(shell.read(cx).vm.status_notice(), Some("Slack link copied"));
         });
     }
 

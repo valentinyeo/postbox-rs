@@ -36,6 +36,8 @@ pub(crate) struct MessageContextMenu {
     pub(crate) msg_id: String,
     /// Reply sits in the main timeline only, matching the hover bar; a thread row has none.
     pub(crate) allow_reply: bool,
+    /// Only confirmed Slack messages offer an official Slack permalink.
+    pub(crate) allow_copy_slack_link: bool,
     /// Only your own confirmed message can be deleted for everyone.
     pub(crate) allow_delete: bool,
     /// `Sent Jan 15, 2025, 12:00` under the last group, when the timestamp parses.
@@ -47,7 +49,10 @@ pub(crate) struct MessageContextMenu {
 impl MessageContextMenu {
     /// Card height for this menu's rows, dividers and footer, used to keep it inside the window.
     pub(crate) fn estimated_height(&self) -> f32 {
-        let items = 2 + usize::from(self.allow_reply) + usize::from(self.allow_delete);
+        let items = 2
+            + usize::from(self.allow_reply)
+            + usize::from(self.allow_copy_slack_link)
+            + usize::from(self.allow_delete);
         let footer = usize::from(self.timestamp_label.is_some());
         let dividers = 1 + usize::from(self.allow_delete) + footer;
         let children = items + dividers + footer;
@@ -253,6 +258,23 @@ impl PostboxShell {
             },
             cx,
         ));
+        if menu.allow_copy_slack_link {
+            rows.push(self.render_message_menu_item(
+                p,
+                menu,
+                MessageMenuItem {
+                    id: "msg-menu-copy-slack-link",
+                    label: "Copy Slack link",
+                    shortcut: None,
+                    label_color: p.foreground,
+                    enabled: true,
+                    action: |vm, chat, msg_id| {
+                        vm.copy_slack_link(chat, msg_id);
+                    },
+                },
+                cx,
+            ));
+        }
         if menu.allow_delete {
             rows.push(menu_divider(p));
             rows.push(self.render_message_menu_item(
@@ -341,6 +363,7 @@ mod tests {
             chat: ChatKey::new(postbox_core::Provider::Whatsapp, "main", "a@s.whatsapp.net"),
             msg_id: "m1".into(),
             allow_reply,
+            allow_copy_slack_link: false,
             allow_delete,
             timestamp_label: stamped.then(|| "Sent Jan 15, 2025, 12:00".to_owned()),
             position: Point::new(px(0.0), px(0.0)),
@@ -395,6 +418,13 @@ mod tests {
         assert!(menu(false, true, false).estimated_height() > bare);
         assert!(menu(false, false, true).estimated_height() > bare);
         assert!(full > menu(true, true, false).estimated_height());
+
+        let mut with_slack_link = menu(false, false, false);
+        with_slack_link.allow_copy_slack_link = true;
+        assert_eq!(
+            with_slack_link.estimated_height() - bare,
+            MESSAGE_MENU_ITEM_HEIGHT_PX + MESSAGE_MENU_GAP_PX
+        );
     }
 
     #[test]

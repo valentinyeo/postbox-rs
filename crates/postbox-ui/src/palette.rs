@@ -59,6 +59,7 @@ pub enum PaletteCommand {
     ReactToSelected,
     CopyMessageText,
     CopyMessageLink,
+    CopySlackLink,
     CopyTranscript,
     CopyAllTranscripts,
     PlayPauseVoice,
@@ -173,6 +174,12 @@ fn command_search_aliases(kind: &PaletteEntryKind) -> &'static [&'static str] {
         PaletteEntryKind::Command(PaletteCommand::WakeHibernated { .. }) => {
             &["Unhibernate", "Unsnooze", "Wake"]
         }
+        PaletteEntryKind::Command(PaletteCommand::CopySlackLink) => &[
+            "Copy Slack thread link",
+            "Copy Slack URL",
+            "Copy thread URL",
+            "Slack permalink",
+        ],
         _ => &[],
     }
 }
@@ -740,6 +747,16 @@ pub fn build_palette_items(ctx: &PaletteCatalogContext<'_>) -> Vec<PaletteEntry>
         None,
         PaletteCommand::CopyMessageLink,
     ));
+    if ctx
+        .selected_chat
+        .is_some_and(|c| c.key.provider == Provider::Slack)
+    {
+        items.push(cmd_entry(
+            "Copy Slack link",
+            None,
+            PaletteCommand::CopySlackLink,
+        ));
+    }
     items.push(cmd_entry(
         "Copy transcript",
         None,
@@ -1667,5 +1684,45 @@ mod tests {
         let leaving = hibernate_commands(None, &[], &[], true);
         assert_eq!(leaving[0].label, "Show inbox chats (leave hibernated)");
         assert!(hibernate_commands(None, &[], &[], false).is_empty());
+    }
+
+    #[test]
+    fn copy_slack_link_command_is_gated_on_slack_and_matches_aliases() {
+        let hub_status = HubConnectionStatus::Connected {
+            url: "https://hub.example".into(),
+            last_event_id: Some(1),
+        };
+        let wanted = PaletteEntryKind::Command(PaletteCommand::CopySlackLink);
+        let whatsapp_chat = test_chat("alice@s.whatsapp.net", "Alice", false);
+        let mut ctx = catalog_ctx(&hub_status);
+        assert!(!build_palette_items(&ctx).iter().any(|e| e.kind == wanted));
+        ctx.selected_chat = Some(&whatsapp_chat);
+        assert!(!build_palette_items(&ctx).iter().any(|e| e.kind == wanted));
+
+        let mut slack_chat = test_chat("slack:T1:C02", "general", false);
+        slack_chat.key = ChatKey::new(Provider::Slack, "T1", "slack:T1:C02");
+        ctx.selected_chat = Some(&slack_chat);
+        let commands = build_palette_items(&ctx);
+        let entry = commands.iter().find(|e| e.kind == wanted).unwrap();
+        assert_eq!(entry.label, "Copy Slack link");
+
+        for query in [
+            "copy slack thread link",
+            "copy slack url",
+            "copy thread url",
+            "slack permalink",
+        ] {
+            let results = filter_palette(PaletteFilterInput {
+                mode: PaletteMode::Normal,
+                query,
+                commands: &commands,
+                visible_chats: &[],
+                archived_chats: &[],
+                fts_hits: &[],
+                accounts: &[],
+                links: &[],
+            });
+            assert!(results.iter().any(|e| e.kind == wanted), "{query}");
+        }
     }
 }

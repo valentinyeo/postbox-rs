@@ -5,6 +5,7 @@ use crate::audio_service::{
 };
 use postbox_audio::{DeepgramRestClient, TranscriptFormatter};
 use postbox_core::archive::{IncomingProbeMessage, PendingArchiveIntent, unix_seconds};
+use postbox_core::deep_link::normalize_slack_workspace_url;
 use postbox_core::outbox::{
     OutboxKind, OutboxPhase, OutboxRecord, classify_http_outcome, verify_attachment_bytes,
 };
@@ -2486,6 +2487,20 @@ impl SyncEngine {
                 .unwrap_or_default();
             let existing_label = existing_accounts.get(&acc_key).map(|a| a.label.as_str());
             let workspace_name = if hc.provider == Provider::Slack {
+                if let Some(url) = normalize_slack_workspace_url(&hc.team_url) {
+                    let cached_url = self
+                        .store
+                        .get_account_workspace_url(Provider::Slack, &hc.view_account)
+                        .ok()
+                        .flatten();
+                    if cached_url.as_deref() != Some(url.as_str()) {
+                        let _ = self.store.set_account_workspace_url(
+                            Provider::Slack,
+                            &hc.view_account,
+                            &url,
+                        );
+                    }
+                }
                 let resolved = resolve_slack_workspace_name("", &hc.team_name, &cached_ws, None)
                     .unwrap_or_default();
                 if !resolved.is_empty() && resolved != cached_ws {

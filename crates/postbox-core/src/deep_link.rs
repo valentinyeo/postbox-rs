@@ -140,6 +140,64 @@ fn decode_segment(seg: &str) -> Result<String, DeepLinkError> {
     String::from_utf8(out).map_err(|_| DeepLinkError::InvalidEncoding)
 }
 
+pub fn normalize_slack_workspace_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let host = trimmed.strip_prefix("https://")?;
+    if host.is_empty()
+        || host.contains(['/', '?', '#', '@', '\\'])
+        || host.chars().any(char::is_whitespace)
+        || host.bytes().any(|b| b <= 0x20 || b == 0x7F)
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn slack_ts_digits(ts: &str) -> Option<String> {
+    let (sec, frac) = ts.split_once('.')?;
+    if sec.is_empty()
+        || frac.len() != 6
+        || !sec.bytes().all(|b| b.is_ascii_digit())
+        || !frac.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(format!("{sec}{frac}"))
+}
+
+pub fn build_slack_permalink(
+    chat: &ChatKey,
+    msg_id: &str,
+    thread_root_id: Option<&str>,
+    workspace_url: Option<&str>,
+) -> Option<String> {
+    if chat.provider != Provider::Slack {
+        return None;
+    }
+    let rest = chat.id.strip_prefix("slack:")?;
+    let (team_id, channel_id) = rest.split_once(':')?;
+    let valid_segment = |seg: &str| {
+        !seg.is_empty()
+            && !seg.contains(['/', '?', '#', ':'])
+            && !seg.chars().any(char::is_whitespace)
+            && !seg.bytes().any(|b| b <= 0x20 || b == 0x7F)
+    };
+    if !valid_segment(team_id) || !valid_segment(channel_id) {
+        return None;
+    }
+    let digits = slack_ts_digits(msg_id)?;
+    let normalized = workspace_url.and_then(normalize_slack_workspace_url);
+    let base = normalized.as_deref().unwrap_or("https://app.slack.com");
+    let base_link = format!("{base}/archives/{channel_id}/p{digits}");
+    if let Some(root) = thread_root_id
+        && root != msg_id
+        && slack_ts_digits(root).is_some()
+    {
+        return Some(format!("{base_link}?thread_ts={root}&cid={channel_id}"));
+    }
+    Some(base_link)
+}
+
 fn hex_val(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -199,5 +257,122 @@ mod tests {
             parse("postbox://whatsapp/acct"),
             Err(DeepLinkError::MissingChat)
         );
+    }
+
+    #[test]
+    fn normalizes_valid_slack_workspace_urls_and_rejects_invalid_ones() {
+        assert_eq!(
+            normalize_slack_workspace_url("  https://acme.slack.com///  ").as_deref(),
+            Some("https://acme.slack.com")
+        );
+        assert_eq!(
+            normalize_slack_workspace_url("https://acme.enterprise.slack.com").as_deref(),
+            Some("https://acme.enterprise.slack.com")
+        );
+        for bad in [
+            "",
+            "http://acme.slack.com",
+            "https://",
+            "https:///",
+            "https://acme.slack.com/path",
+            "https://acme.slack.com?x=1",
+            "https://acme.slack.com#frag",
+            "https://user@acme.slack.com",
+            "https://acme.slack.com\\bad",
+            "https://acme slack.com",
+            "https://acme.slack.com\x07",
+        ] {
+            assert_eq!(normalize_slack_workspace_url(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn builds_slack_permalinks_for_root_messages_and_thread_replies() {
+        let chat = ChatKey::new(Provider::Slack, "T01ABC", "slack:T01ABC:C02XYZ");
+        assert_eq!(
+            build_slack_permalink(
+                &chat,
+                "1700000000.123456",
+                None,
+                Some("https://acme.slack.com/"),
+            )
+            .as_deref(),
+            Some("https://acme.slack.com/archives/C02XYZ/p1700000000123456")
+        );
+        assert_eq!(
+            build_slack_permalink(
+                &chat,
+                "1700000000.123456",
+                Some("1700000000.123456"),
+                Some("https://acme.slack.com"),
+            )
+            .as_deref(),
+            Some("https://acme.slack.com/archives/C02XYZ/p1700000000123456")
+        );
+        let expected_reply = concat!(
+            "https://acme.slack.com/archives/C02XYZ/p1700000005654321",
+            "?thread_ts=1700000000.123456&cid=C02XYZ"
+        );
+        assert_eq!(
+            build_slack_permalink(
+                &chat,
+                "1700000005.654321",
+                Some("1700000000.123456"),
+                Some("https://acme.slack.com/"),
+            )
+            .as_deref(),
+            Some(expected_reply)
+        );
+        assert_eq!(
+            build_slack_permalink(&chat, "1700000000.123456", None, None).as_deref(),
+            Some("https://app.slack.com/archives/C02XYZ/p1700000000123456")
+        );
+        assert_eq!(
+            build_slack_permalink(&chat, "1700000000.123456", None, Some("http://insecure"))
+                .as_deref(),
+            Some("https://app.slack.com/archives/C02XYZ/p1700000000123456")
+        );
+    }
+
+    #[test]
+    fn rejects_non_slack_local_or_malformed_ids_for_slack_permalinks() {
+        let slack = ChatKey::new(Provider::Slack, "T01", "slack:T01:C02");
+        let whatsapp = ChatKey::new(Provider::Whatsapp, "main", "slack:T01:C02");
+        assert_eq!(
+            build_slack_permalink(&whatsapp, "1700000000.123456", None, None),
+            None
+        );
+        for bad_msg in [
+            "",
+            "local:1",
+            "reaction:1700000000.123456",
+            "1700000000",
+            "1700000000.12345",
+            "1700000000.1234567",
+            ".123456",
+            "170000000a.123456",
+        ] {
+            assert_eq!(
+                build_slack_permalink(&slack, bad_msg, None, None),
+                None,
+                "{bad_msg:?}"
+            );
+        }
+        for bad_chat_id in [
+            "C02",
+            "slack::C02",
+            "slack:T01:",
+            "slack:T01:C02/evil",
+            "slack:T01:C02?x=1",
+            "slack:T01:C02#frag",
+            "slack:T01:C02 extra",
+        ] {
+            let bad_chat = ChatKey::new(Provider::Slack, "T01", bad_chat_id);
+            assert_eq!(
+                build_slack_permalink(&bad_chat, "1700000000.123456", None, None),
+                None,
+                "{bad_chat_id:?}"
+            );
+        }
     }
 }

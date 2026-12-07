@@ -549,7 +549,10 @@ pub fn encode_image_for_clipboard(path: &Path) -> Result<ClipboardImagePayload, 
 
     let mut png_bytes = Vec::new();
     image::DynamicImage::ImageRgba8(rgba.clone())
-        .write_to(&mut io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .write_to(
+            &mut io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
         .map_err(|err| format!("encode png: {err}"))?;
 
     let mut dib_bytes = Vec::with_capacity(dib_total as usize);

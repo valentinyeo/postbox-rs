@@ -1,4 +1,6 @@
-use crate::desktop_m3::{GpuTextureLru, LightboxContextMenu, avatar_tex_key, workspace_icon_tex_key};
+use crate::desktop_m3::{
+    GpuTextureLru, LightboxContextMenu, avatar_tex_key, workspace_icon_tex_key,
+};
 use crate::desktop_message_menu::{MessageContextMenu, format_message_menu_timestamp};
 use crate::geometry::{
     CHAT_COLUMN_MAX_WIDTH_PX, SIDEBAR_WIDTH_PX, TYPE_CHAT_NAME_PX, TYPE_LABEL_PX, TYPE_PREVIEW_PX,

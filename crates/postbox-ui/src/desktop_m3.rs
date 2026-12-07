@@ -1111,9 +1111,11 @@ impl PostboxShell {
             match segment {
                 TextSegment::Text(chunk) => {
                     let chunk_id = format!("{base_id}-t{link_ix}");
-                    parts.extend(self.render_slack_emoji_text_run(
-                        msg, ix, &chunk, style, emoji_ix, &chunk_id,
-                    ));
+                    parts.extend(
+                        self.render_slack_emoji_text_run(
+                            msg, ix, &chunk, style, emoji_ix, &chunk_id,
+                        ),
+                    );
                 }
                 TextSegment::Link { display, target } => {
                     let clean_display = unescape_slack_entities(&display);

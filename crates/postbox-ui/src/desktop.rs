@@ -1810,10 +1810,26 @@ impl PostboxShell {
 
     fn is_text_input_focused(&self, window: &Window, cx: &App) -> bool {
         self.composer.read(cx).focus_handle(cx).is_focused(window)
-            || self.thread_composer.read(cx).focus_handle(cx).is_focused(window)
-            || self.emoji_search_input.read(cx).focus_handle(cx).is_focused(window)
-            || self.giphy_search_input.read(cx).focus_handle(cx).is_focused(window)
-            || self.palette_state.read(cx).focus_handle(cx).is_focused(window)
+            || self
+                .thread_composer
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .emoji_search_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .giphy_search_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .palette_state
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
     }
 
     fn copy_window_text_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -5446,11 +5462,13 @@ impl Render for PostboxShell {
                     this.dispatch_vm_action(PbAction::SmartCopy, window, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &gpui_kit::base::input::Copy, window, cx| {
-                if !this.copy_window_text_selection(window, cx) {
-                    cx.propagate();
-                }
-            }))
+            .on_action(
+                cx.listener(|this, _: &gpui_kit::base::input::Copy, window, cx| {
+                    if !this.copy_window_text_selection(window, cx) {
+                        cx.propagate();
+                    }
+                }),
+            )
             .on_action(cx.listener(|this, _: &PaletteNext, window, cx| {
                 this.dispatch_vm_action(PbAction::PaletteNext, window, cx);
             }))
@@ -12897,7 +12915,10 @@ mod desktop_tests {
                 window.pointer_up(end, MouseButton::Left, cx);
                 window.render_frame(cx);
                 let text = gpui_kit::base::TextSelection::selected_text(window, cx);
-                assert!(!text.is_empty(), "drag must select text from SelectableText");
+                assert!(
+                    !text.is_empty(),
+                    "drag must select text from SelectableText"
+                );
                 assert_ne!(text, full_body, "drag must select a substring, not all");
                 assert!(
                     full_body.contains(&text),

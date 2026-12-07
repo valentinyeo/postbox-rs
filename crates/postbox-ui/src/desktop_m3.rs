@@ -21,7 +21,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div, hsla, img, point,
     px, relative, rgb,
 };
-use postbox_core::{ChatKey, Message, Provider};
+use postbox_core::{ChatKey, MediaKind, Message, Provider};
 use postbox_keymap::Action as PbAction;
 use postbox_media::decode::{
     BitmapLru, DecodedImage, decode_circle_avatar_file, decode_file_sync,
@@ -65,6 +65,22 @@ struct BodyStyle<'a> {
 /// Faint blue behind a mention pill. Link text uses the theme's accessible blue, checked
 /// against the surface it sits on.
 pub(crate) const SLACK_MENTION_BG: u32 = 0x1E293B;
+
+/// Maximum thumbnail width for each image card inside a multi-attachment row in the main timeline
+/// so two screenshots sit cleanly side by side like Slack.
+const MULTI_MEDIA_THUMB_MAX_W_PX: f32 = 240.0;
+
+struct InlineMediaCardSpec<'a> {
+    chat: &'a ChatKey,
+    media_id: &'a str,
+    kind: MediaKind,
+    filename: Option<&'a str>,
+    file_size: Option<u64>,
+    id_prefix: &'a str,
+    image_id: String,
+    attach_id: String,
+    in_group: bool,
+}
 
 /// Texture key prefixes. M5.5 purges by prefix on chat switch and on minimize/idle, so these
 /// must stay in sync with the `*_tex_key` builders below.
@@ -475,11 +491,23 @@ impl PostboxShell {
         {
             return true;
         }
-        for msg in self.vm.messages() {
+        let thread_msgs: &[Message] = self
+            .vm
+            .thread_panel()
+            .map_or(&[], |panel| panel.messages.as_slice());
+        for msg in self.vm.messages().iter().chain(thread_msgs.iter()) {
             if let Some(path) = self.vm.media_path_for(&msg.chat, &msg.msg_id) {
                 let key = inline_media_tex_key(&msg.chat.id, &msg.msg_id, path);
                 if self.gpu_textures.peek(&key).is_some_and(|e| e.is_animated) {
                     return true;
+                }
+            }
+            for extra in self.vm.extra_media_for(&msg.chat, &msg.msg_id) {
+                if let Some(path) = self.vm.media_path_for(&msg.chat, &extra.media_id) {
+                    let key = inline_media_tex_key(&msg.chat.id, &extra.media_id, path);
+                    if self.gpu_textures.peek(&key).is_some_and(|e| e.is_animated) {
+                        return true;
+                    }
                 }
             }
         }
@@ -554,16 +582,29 @@ impl PostboxShell {
         // 1. Inline message images/GIFs/stickers. While the lightbox covers the chat they are
         //    hidden, so they leave the texture budget to the full-size photo.
         let inline_visible = self.vm.lightbox().is_none();
-        let msgs: Vec<(String, String, PathBuf)> = self
-            .vm
-            .messages()
-            .iter()
-            .filter(|m| inline_visible && postbox_media::lightbox::is_viewer_image(m))
-            .filter_map(|m| {
-                let p = self.vm.media_path_for(&m.chat, &m.msg_id)?;
-                Some((m.chat.id.clone(), m.msg_id.clone(), p.clone()))
-            })
-            .collect();
+        let mut msgs: Vec<(String, String, PathBuf)> = Vec::new();
+        if inline_visible {
+            let thread_msgs: &[Message] = self
+                .vm
+                .thread_panel()
+                .map_or(&[], |panel| panel.messages.as_slice());
+            for m in self.vm.messages().iter().chain(thread_msgs.iter()) {
+                if postbox_media::lightbox::is_viewer_image(m)
+                    && let Some(p) = self.vm.media_path_for(&m.chat, &m.msg_id)
+                {
+                    msgs.push((m.chat.id.clone(), m.msg_id.clone(), p.clone()));
+                }
+                if !m.deleted {
+                    for extra in self.vm.extra_media_for(&m.chat, &m.msg_id) {
+                        if extra.media_kind.is_viewer_image()
+                            && let Some(p) = self.vm.media_path_for(&m.chat, &extra.media_id)
+                        {
+                            msgs.push((m.chat.id.clone(), extra.media_id.clone(), p.clone()));
+                        }
+                    }
+                }
+            }
+        }
         for (chat_id, msg_id, path) in msgs {
             let key = inline_media_tex_key(&chat_id, &msg_id, &path);
             self.gpu_textures.enqueue(DecodeJob {
@@ -1184,6 +1225,121 @@ impl PostboxShell {
         parts
     }
 
+    fn render_inline_media_card(
+        &self,
+        spec: InlineMediaCardSpec<'_>,
+        p: &ShadcnPalette,
+        shell: &Entity<Self>,
+    ) -> AnyElement {
+        if let Some(path) = self.vm.media_path_for(spec.chat, spec.media_id) {
+            let key = inline_media_tex_key(&spec.chat.id, spec.media_id, path);
+            if let Some(entry) = self.gpu_textures.peek(&key)
+                && let Some(frame) = entry.frame_at(self.gif_tick)
+            {
+                let shell_click = shell.clone();
+                let open_id = spec.media_id.to_owned();
+                // A thread column is narrower than a preview can be, so the picture shrinks to
+                // the room the row actually has instead of overhanging the panel edge.
+                let mut max_w = crate::desktop::media_width_cap(spec.id_prefix, entry.width as f32);
+                if spec.in_group && spec.id_prefix != "thread" {
+                    max_w = max_w.min(MULTI_MEDIA_THUMB_MAX_W_PX);
+                }
+                let media_w = (entry.width as f32).min(max_w);
+                let media_h = if entry.width > 0 {
+                    (entry.height as f32 * media_w / entry.width as f32).round()
+                } else {
+                    entry.height as f32
+                };
+                return div()
+                    .id(SharedString::from(spec.image_id))
+                    .test_support()
+                    .w(px(media_w))
+                    .max_w_full()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .rounded(px(RADIUS_BUBBLE_PX))
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        shell_click.update(cx, |this, cx| {
+                            let now = this.now_ms();
+                            this.vm.open_lightbox_for_message(&open_id, now);
+                            this.sync_after_vm_change(window, cx);
+                        });
+                    })
+                    .child(
+                        img(frame)
+                            .w(px(media_w))
+                            .h(px(media_h))
+                            .object_fit(ObjectFit::Contain)
+                            .rounded(px(RADIUS_BUBBLE_PX)),
+                    )
+                    .into_any_element();
+            }
+        }
+
+        // Attachment / loading / oversized / retry / gone pill
+        let label = self.vm.attachment_display_label_for_item(
+            spec.chat,
+            spec.media_id,
+            spec.kind,
+            spec.filename,
+            spec.file_size,
+        );
+        let shell_dl = shell.clone();
+        let is_image_like = spec.kind.is_viewer_image();
+        let click_id = spec.media_id.to_owned();
+        div()
+            .id(SharedString::from(spec.attach_id))
+            .test_support()
+            .px_2p5()
+            .py_1p5()
+            .rounded(px(RADIUS_BUBBLE_PX))
+            .bg(rgb(p.secondary))
+            .border_1()
+            .border_color(rgb(p.border))
+            .when(spec.id_prefix == "thread", |el| {
+                el.max_w(px(crate::desktop::THREAD_MEDIA_MAX_WIDTH_PX))
+                    .min_w_0()
+            })
+            .text_size(px(TYPE_LABEL_PX))
+            .text_color(rgb(p.foreground))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                shell_dl.update(cx, |this, cx| {
+                    let now = this.now_ms();
+                    if is_image_like
+                        && this
+                            .vm
+                            .selected_chat()
+                            .and_then(|c| this.vm.media_path_for(&c.key, &click_id))
+                            .is_some()
+                    {
+                        this.vm.open_lightbox_for_message(&click_id, now);
+                    } else {
+                        this.vm.request_explicit_media_download(&click_id);
+                    }
+                    this.sync_after_vm_change(window, cx);
+                });
+            })
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .child(label),
+            )
+            .into_any_element()
+    }
+
     pub(crate) fn render_inline_media_element(
         &self,
         msg: &Message,
@@ -1192,123 +1348,93 @@ impl PostboxShell {
         id_prefix: &str,
         shell: &Entity<Self>,
     ) -> Option<AnyElement> {
-        let kind = msg.media_kind?;
-        if kind.is_voice_or_audio() {
-            return Some(self.render_voice_note_pill(msg, p, ix, id_prefix, shell));
-        }
-        // Milestone 6: videos render their cached thumbnail + play badge + duration chip.
-        if self.vm.is_video_message_id(&msg.msg_id)
-            && let Some(el) = self.render_video_bubble(msg, p, ix, id_prefix, shell)
-        {
-            return Some(el);
-        }
-        let label = self.vm.attachment_display_label(msg);
-        let msg_id = msg.msg_id.clone();
-
-        if let Some(path) = self.vm.media_path_for(&msg.chat, &msg.msg_id) {
-            let key = inline_media_tex_key(&msg.chat.id, &msg.msg_id, path);
-            if let Some(entry) = self.gpu_textures.peek(&key)
-                && let Some(frame) = entry.frame_at(self.gif_tick)
+        let extras = if msg.deleted {
+            &[][..]
+        } else {
+            self.vm.extra_media_for(&msg.chat, &msg.msg_id)
+        };
+        if extras.is_empty() {
+            let kind = msg.media_kind?;
+            if kind.is_voice_or_audio() {
+                return Some(self.render_voice_note_pill(msg, p, ix, id_prefix, shell));
+            }
+            // Milestone 6: videos render their cached thumbnail + play badge + duration chip.
+            if self.vm.is_video_message_id(&msg.msg_id)
+                && let Some(el) = self.render_video_bubble(msg, p, ix, id_prefix, shell)
             {
-                let shell_click = shell.clone();
-                let open_id = msg_id.clone();
-                // A thread column is narrower than a preview can be, so the picture shrinks to
-                // the room the row actually has instead of overhanging the panel edge.
-                let max_w = crate::desktop::media_width_cap(id_prefix, entry.width as f32);
-                let media_w = (entry.width as f32).min(max_w);
-                let media_h = if entry.width > 0 {
-                    (entry.height as f32 * media_w / entry.width as f32).round()
-                } else {
-                    entry.height as f32
-                };
-                return Some(
-                    div()
-                        .id(SharedString::from(format!("{id_prefix}-media-{ix}")))
-                        .test_support()
-                        .w(px(media_w))
-                        .max_w_full()
-                        .flex_shrink_0()
-                        .cursor_pointer()
-                        .rounded(px(RADIUS_BUBBLE_PX))
-                        .overflow_hidden()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .on_click(move |_, window, cx| {
-                            cx.stop_propagation();
-                            shell_click.update(cx, |this, cx| {
-                                let now = this.now_ms();
-                                this.vm.open_lightbox_for_message(&open_id, now);
-                                this.sync_after_vm_change(window, cx);
-                            });
-                        })
-                        .child(
-                            img(frame)
-                                .w(px(media_w))
-                                .h(px(media_h))
-                                .object_fit(ObjectFit::Contain)
-                                .rounded(px(RADIUS_BUBBLE_PX)),
-                        )
-                        .into_any_element(),
-                );
+                return Some(el);
+            }
+            return Some(self.render_inline_media_card(
+                InlineMediaCardSpec {
+                    chat: &msg.chat,
+                    media_id: &msg.msg_id,
+                    kind,
+                    filename: msg.filename.as_deref(),
+                    file_size: msg.file_size,
+                    id_prefix,
+                    image_id: format!("{id_prefix}-media-{ix}"),
+                    attach_id: format!("{id_prefix}-attach-{ix}"),
+                    in_group: false,
+                },
+                p,
+                shell,
+            ));
+        }
+
+        let mut cards = Vec::with_capacity(extras.len() + 1);
+        if let Some(kind) = msg.media_kind {
+            if kind.is_voice_or_audio() {
+                cards.push(self.render_voice_note_pill(msg, p, ix, id_prefix, shell));
+            } else if self.vm.is_video_message_id(&msg.msg_id)
+                && let Some(el) = self.render_video_bubble(msg, p, ix, id_prefix, shell)
+            {
+                cards.push(el);
+            } else {
+                cards.push(self.render_inline_media_card(
+                    InlineMediaCardSpec {
+                        chat: &msg.chat,
+                        media_id: &msg.msg_id,
+                        kind,
+                        filename: msg.filename.as_deref(),
+                        file_size: msg.file_size,
+                        id_prefix,
+                        image_id: format!("{id_prefix}-media-{ix}"),
+                        attach_id: format!("{id_prefix}-attach-{ix}"),
+                        in_group: true,
+                    },
+                    p,
+                    shell,
+                ));
             }
         }
-
-        // Attachment / loading / oversized / retry / gone pill
-        let shell_dl = shell.clone();
-        let is_image_like = matches!(
-            kind,
-            postbox_core::MediaKind::Image
-                | postbox_core::MediaKind::Gif
-                | postbox_core::MediaKind::Sticker
-        );
-        let click_id = msg_id;
+        for extra in extras {
+            cards.push(self.render_inline_media_card(
+                InlineMediaCardSpec {
+                    chat: &msg.chat,
+                    media_id: &extra.media_id,
+                    kind: extra.media_kind,
+                    filename: extra.filename.as_deref(),
+                    file_size: extra.file_size,
+                    id_prefix,
+                    image_id: format!("{id_prefix}-media-{ix}-file-{}", extra.file_index),
+                    attach_id: format!("{id_prefix}-attach-{ix}-file-{}", extra.file_index),
+                    in_group: true,
+                },
+                p,
+                shell,
+            ));
+        }
         Some(
             div()
-                .id(SharedString::from(format!("{id_prefix}-attach-{ix}")))
+                .id(SharedString::from(format!("{id_prefix}-media-group-{ix}")))
                 .test_support()
-                .px_2p5()
-                .py_1p5()
-                .rounded(px(RADIUS_BUBBLE_PX))
-                .bg(rgb(p.secondary))
-                .border_1()
-                .border_color(rgb(p.border))
-                .when(id_prefix == "thread", |el| {
-                    el.max_w(px(crate::desktop::THREAD_MEDIA_MAX_WIDTH_PX))
-                        .min_w_0()
-                })
-                .text_size(px(TYPE_LABEL_PX))
-                .text_color(rgb(p.foreground))
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    shell_dl.update(cx, |this, cx| {
-                        let now = this.now_ms();
-                        if is_image_like
-                            && this
-                                .vm
-                                .selected_chat()
-                                .and_then(|c| this.vm.media_path_for(&c.key, &click_id))
-                                .is_some()
-                        {
-                            this.vm.open_lightbox_for_message(&click_id, now);
-                        } else {
-                            this.vm.request_explicit_media_download(&click_id);
-                        }
-                        this.sync_after_vm_change(window, cx);
-                    });
-                })
-                .child(
-                    div()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .child(label),
-                )
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_start()
+                .gap_2()
+                .max_w_full()
+                .children(cards)
                 .into_any_element(),
         )
     }

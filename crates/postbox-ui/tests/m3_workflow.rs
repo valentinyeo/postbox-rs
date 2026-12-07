@@ -1,4 +1,7 @@
-use postbox_core::{Account, Chat, ChatKey, MediaKind, Message, Provider, Reaction, ReadStatus};
+use postbox_core::{
+    Account, Chat, ChatKey, ExtraMediaItem, MediaKind, Message, Provider, Reaction, ReadStatus,
+    extra_media_id,
+};
 use postbox_keymap::{Action, Keymap};
 use postbox_media::drain::MediaItemStatus;
 use postbox_media::giphy::{GiphyItem, GiphyPage, GiphyRendition, GiphyStatus};
@@ -2385,4 +2388,109 @@ fn slack_thread_reply_mentions_use_the_workspace_roster_and_finish_before_panel_
     assert!(vm.thread_panel().is_some());
     vm.handle_action(Action::CloseThreadPanel, 0);
     assert!(vm.thread_panel().is_none());
+}
+
+#[test]
+fn multi_media_message_queues_auto_and_explicit_downloads_and_opens_lightbox_on_extra_image() {
+    let mut store = Store::open_in_memory().unwrap();
+    let chat = mk_chat(
+        Provider::Slack,
+        "T1",
+        "slack:T1:C-multi",
+        "Multi",
+        "2026-11-26T12:00:00Z",
+    );
+    store.upsert_chat(&chat, 1000).unwrap();
+    store
+        .upsert_message(&mk_media_msg(
+            &chat.key,
+            "1700.5",
+            false,
+            "2026-11-26T12:00:00Z",
+            "Two shots",
+            Some((MediaKind::Image, "image/png", 2048)),
+        ))
+        .unwrap();
+    let extra_img_id = extra_media_id("1700.5", 1);
+    let extra_big_id = extra_media_id("1700.5", 2);
+    store
+        .upsert_message_extra_media(
+            &chat.key,
+            "1700.5",
+            &[
+                ExtraMediaItem {
+                    media_id: extra_img_id.clone(),
+                    file_index: 1,
+                    media_kind: MediaKind::Image,
+                    mime_type: Some("image/png".into()),
+                    filename: Some("second.png".into()),
+                    file_size: Some(4096),
+                },
+                ExtraMediaItem {
+                    media_id: extra_big_id.clone(),
+                    file_index: 2,
+                    media_kind: MediaKind::Document,
+                    mime_type: Some("application/pdf".into()),
+                    filename: Some("huge.pdf".into()),
+                    file_size: Some(104_857_601),
+                },
+            ],
+        )
+        .unwrap();
+
+    let mut vm = PostboxViewModel::new(store, Keymap::postbox_defaults(), "0.1.0");
+    let cmds = vm.take_emitted_sync_commands();
+    let dl_items = cmds
+        .iter()
+        .find_map(|c| match c {
+            SyncCommand::DownloadChatMedia { items, .. } => Some(items),
+            _ => None,
+        })
+        .expect("multi-media chat open must emit DownloadChatMedia");
+    let ids: Vec<&str> = dl_items.iter().map(|i| i.msg_id.as_str()).collect();
+    assert_eq!(ids, vec!["1700.5", extra_img_id.as_str()]);
+    assert_eq!(
+        vm.media_status_for(&chat.key, &extra_big_id),
+        MediaItemStatus::Oversized
+    );
+
+    // Explicit click-to-download works for extra media items.
+    assert!(vm.request_explicit_media_download(&extra_img_id));
+    let explicit_cmds = vm.take_emitted_sync_commands();
+    assert!(explicit_cmds.iter().any(|c| matches!(
+        c,
+        SyncCommand::DownloadMediaExplicit { target, .. } if target.msg_id == extra_img_id
+    )));
+
+    // Complete downloads for both images and open the lightbox on the second image.
+    vm.apply_sync_event(SyncEvent::MediaDownloaded {
+        chat: chat.key.clone(),
+        msg_id: "1700.5".into(),
+        path: std::path::PathBuf::from("first.png"),
+        mime_type: "image/png".into(),
+        sha256: "sha-1".into(),
+    });
+    vm.apply_sync_event(SyncEvent::MediaDownloaded {
+        chat: chat.key.clone(),
+        msg_id: extra_img_id.clone(),
+        path: std::path::PathBuf::from("second.png"),
+        mime_type: "image/png".into(),
+        sha256: "sha-2".into(),
+    });
+
+    assert!(vm.open_lightbox_for_message(&extra_img_id, 1000));
+    let lb = vm.lightbox().expect("lightbox open on extra image");
+    assert_eq!(lb.items.len(), 2);
+    assert_eq!(lb.index, 1);
+    assert_eq!(
+        lb.current().map(|item| item.msg_id.as_str()),
+        Some(extra_img_id.as_str())
+    );
+    assert!(vm.lightbox_prev());
+    let lb = vm.lightbox().expect("lightbox still open");
+    assert_eq!(lb.index, 0);
+    assert_eq!(
+        lb.current().map(|item| item.msg_id.as_str()),
+        Some("1700.5")
+    );
 }

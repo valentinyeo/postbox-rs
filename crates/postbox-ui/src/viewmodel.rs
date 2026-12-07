@@ -2384,6 +2384,7 @@ impl PostboxViewModel {
             panel.messages = thread_msgs;
             panel.timeline_items = items;
         }
+        self.sync_media_for_thread_panel();
     }
 
     pub fn close_thread_panel(&mut self) {

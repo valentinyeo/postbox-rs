@@ -37,7 +37,7 @@ pub use sync::{
 pub use types::{
     ArchiveBatchItemResult, ArchiveOutcome, AvatarFetchState, Endpoint, HubChat, HubMessage,
     HubRequest, HubSyncSignal, MediaFetchDetailed, MediaFetchState, SendFileRequest, SendReply,
-    SseEvent,
+    SseEvent, parse_hub_media_kind,
 };
 
 #[cfg(test)]

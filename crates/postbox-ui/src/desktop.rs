@@ -8154,6 +8154,119 @@ mod desktop_tests {
     }
 
     #[gpui_kit::test]
+    fn slack_multi_image_message_renders_group_and_opens_second_image_in_lightbox(
+        cx: &mut TestAppContext,
+    ) {
+        let mut ctx = seeded_launch_ctx();
+        let bob_key = ChatKey::new(Provider::Slack, "T1", "slack:T1:C-bob");
+        let msg = lightbox_photo_message(&bob_key, "1700.99", "2025-01-15T12:30:00Z");
+        ctx.store.upsert_message(&msg).unwrap();
+        let extra_id = postbox_core::extra_media_id("1700.99", 1);
+        ctx.store
+            .upsert_message_extra_media(
+                &bob_key,
+                "1700.99",
+                &[postbox_core::ExtraMediaItem {
+                    media_id: extra_id.clone(),
+                    file_index: 1,
+                    media_kind: postbox_core::MediaKind::Image,
+                    mime_type: Some("image/png".into()),
+                    filename: Some("second.png".into()),
+                    file_size: Some(4096),
+                }],
+            )
+            .unwrap();
+
+        let data_dir = unique_desktop_test_dir("multi_media");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let pixels = vec![120u8; 320 * 200 * 4];
+        let png = postbox_media::paste::encode_png(320, 200, &pixels).unwrap();
+        let path_one = data_dir.join("shot-1.png");
+        let path_two = data_dir.join("shot-2.png");
+        std::fs::write(&path_one, &png).unwrap();
+        std::fs::write(&path_two, &png).unwrap();
+
+        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+        let mut row_ix = None;
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                assert!(this.vm.select_chat_key(&bob_key));
+                this.sync_after_vm_change(window, cx);
+                row_ix = this.vm.timeline_items().iter().position(|item| {
+                    matches!(
+                        item,
+                        TimelineItem::MessageRow { message, .. } if message.msg_id == "1700.99"
+                    )
+                });
+            });
+            window.render_frame(cx);
+            let ix = row_ix.expect("multi-media message row rendered");
+            for id in [
+                format!("msg-media-group-{ix}"),
+                format!("msg-attach-{ix}"),
+                format!("msg-attach-{ix}-file-1"),
+            ] {
+                assert!(window.try_find(id).is_some());
+            }
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let ix = row_ix.expect("multi-media row index");
+        let decoded = postbox_media::decode::decode_image_bytes(&png, 640, 640, false).unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                for (media_id, path, sha) in [
+                    ("1700.99", &path_one, "sha-one"),
+                    (extra_id.as_str(), &path_two, "sha-two"),
+                ] {
+                    this.vm.apply_sync_event(SyncEvent::MediaDownloaded {
+                        chat: bob_key.clone(),
+                        msg_id: media_id.to_owned(),
+                        path: path.clone(),
+                        mime_type: "image/png".into(),
+                        sha256: sha.to_owned(),
+                    });
+                    let key = crate::desktop_m3::inline_media_tex_key(&bob_key.id, media_id, path);
+                    assert!(
+                        this.gpu_textures
+                            .ensure_decoded_inserted(&key, &decoded, window, cx)
+                            .is_some()
+                    );
+                }
+                this.sync_after_vm_change(window, cx);
+            });
+            window.render_frame(cx);
+            for id in [
+                format!("msg-media-group-{ix}"),
+                format!("msg-media-{ix}"),
+                format!("msg-media-{ix}-file-1"),
+            ] {
+                assert!(window.try_find(id).is_some());
+            }
+            window.click(format!("msg-media-{ix}-file-1"), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let lb = shell
+                .read(cx)
+                .vm
+                .lightbox()
+                .expect("clicking second image opens lightbox");
+            assert_eq!(lb.items.len(), 2);
+            assert_eq!(lb.index, 1);
+            assert_eq!(
+                lb.current().map(|item| item.msg_id.as_str()),
+                Some(extra_id.as_str())
+            );
+        });
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[gpui_kit::test]
     fn m3_overlays_reactions_lightbox_mentions_staged_strip_and_giphy_render_cleanly(
         cx: &mut TestAppContext,
     ) {

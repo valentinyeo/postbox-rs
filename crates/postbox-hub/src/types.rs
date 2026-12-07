@@ -1,5 +1,7 @@
 use crate::error::HubError;
-use postbox_core::{Chat, ChatKey, MediaKind, Message, Provider, Reaction, ReadStatus};
+use postbox_core::{
+    Chat, ChatKey, ExtraMediaItem, MediaKind, Message, Provider, Reaction, ReadStatus,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -222,6 +224,7 @@ pub struct HubMessage {
     pub mime_type: Option<String>,
     pub filename: Option<String>,
     pub file_size: Option<u64>,
+    pub extra_files: Vec<ExtraMediaItem>,
     pub reaction_to_id: String,
     pub reaction_emoji: String,
     pub reactions: Vec<Reaction>,
@@ -231,25 +234,26 @@ pub struct HubMessage {
     pub raw: Value,
 }
 
+pub fn parse_hub_media_kind(media_type: &str, mime_type: Option<&str>) -> Option<MediaKind> {
+    if media_type.is_empty() {
+        return None;
+    }
+    if mime_type.is_some_and(|m| m.eq_ignore_ascii_case("image/gif")) {
+        return Some(MediaKind::Gif);
+    }
+    if let Some(kind) = MediaKind::parse(media_type) {
+        return Some(kind);
+    }
+    match media_type.trim().to_ascii_lowercase().as_str() {
+        "ptt" => Some(MediaKind::Voice),
+        "file" | "doc" => Some(MediaKind::Document),
+        _ => None,
+    }
+}
+
 impl HubMessage {
     pub fn to_core_message(&self, chat_key: &ChatKey, is_group: bool) -> Message {
-        let media_kind = if self.media_type.is_empty() {
-            None
-        } else if self
-            .mime_type
-            .as_deref()
-            .is_some_and(|m| m.eq_ignore_ascii_case("image/gif"))
-        {
-            Some(MediaKind::Gif)
-        } else {
-            MediaKind::parse(&self.media_type).or_else(|| {
-                match self.media_type.to_ascii_lowercase().as_str() {
-                    "ptt" => Some(MediaKind::Voice),
-                    "file" | "doc" => Some(MediaKind::Document),
-                    _ => None,
-                }
-            })
-        };
+        let media_kind = parse_hub_media_kind(&self.media_type, self.mime_type.as_deref());
 
         let cap = postbox_core::read::ReceiptCapability::for_chat(chat_key.provider, is_group);
         let tick = postbox_core::read::compute_tick(

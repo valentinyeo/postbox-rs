@@ -16,7 +16,7 @@ use crate::viewmodel::{
     now_epoch_secs_public,
 };
 use postbox_core::outbox::OutboxRecord;
-use postbox_core::{ChatKey, MediaKind, Message, Provider, ReadStatus};
+use postbox_core::{ChatKey, ExtraMediaItem, MediaKind, Message, Provider, ReadStatus};
 use postbox_media::avatar::{SlackEmojiIndex, chat_avatar_enabled, workspace_avatar_key};
 use postbox_media::drain::{
     AttachmentState, MediaItemStatus, attachment_label, is_downloadable_message, is_oversized,
@@ -82,6 +82,7 @@ pub struct M3State {
     pub giphy_key_available: bool,
     pub media_paths: HashMap<(ChatKey, String), PathBuf>,
     pub media_statuses: HashMap<(ChatKey, String), MediaItemStatus>,
+    pub extra_media: HashMap<(ChatKey, String), Vec<ExtraMediaItem>>,
     pub avatar_paths: HashMap<ChatKey, Option<PathBuf>>,
     pub avatar_requested: HashSet<ChatKey>,
     pub workspace_icon_paths: HashMap<String, Option<PathBuf>>,
@@ -116,6 +117,7 @@ impl Default for M3State {
             giphy_key_available: false,
             media_paths: HashMap::new(),
             media_statuses: HashMap::new(),
+            extra_media: HashMap::new(),
             avatar_paths: HashMap::new(),
             avatar_requested: HashSet::new(),
             workspace_icon_paths: HashMap::new(),
@@ -195,6 +197,14 @@ impl PostboxViewModel {
         self.m3.media_paths.get(&(chat.clone(), msg_id.to_owned()))
     }
 
+    pub fn extra_media_for(&self, chat: &ChatKey, msg_id: &str) -> &[ExtraMediaItem] {
+        self.m3
+            .extra_media
+            .get(&(chat.clone(), msg_id.to_owned()))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
     pub fn media_status_for(&self, chat: &ChatKey, msg_id: &str) -> MediaItemStatus {
         let key = (chat.clone(), msg_id.to_owned());
         if let Some(p) = self.m3.media_paths.get(&key) {
@@ -207,23 +217,28 @@ impl PostboxViewModel {
             .unwrap_or(MediaItemStatus::Idle)
     }
 
-    pub fn attachment_display_label(&self, msg: &Message) -> String {
-        let name =
-            msg.filename
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(match msg.media_kind {
-                    Some(MediaKind::Voice) => "Voice message",
-                    Some(MediaKind::Audio) => "Audio",
-                    Some(MediaKind::Image) => "Image",
-                    Some(MediaKind::Gif) => "GIF",
-                    Some(MediaKind::Sticker) => "Sticker",
-                    Some(MediaKind::Video) => "Video",
-                    _ => "Attachment",
-                });
-        let status = self.media_status_for(&msg.chat, &msg.msg_id);
+    pub fn attachment_display_label_for_item(
+        &self,
+        chat: &ChatKey,
+        media_id: &str,
+        media_kind: MediaKind,
+        filename: Option<&str>,
+        file_size: Option<u64>,
+    ) -> String {
+        let name = filename
+            .filter(|s| !s.is_empty())
+            .unwrap_or(match media_kind {
+                MediaKind::Voice => "Voice message",
+                MediaKind::Audio => "Audio",
+                MediaKind::Image => "Image",
+                MediaKind::Gif => "GIF",
+                MediaKind::Sticker => "Sticker",
+                MediaKind::Video => "Video",
+                MediaKind::Document => "Attachment",
+            });
+        let status = self.media_status_for(chat, media_id);
         let state = if matches!(status, MediaItemStatus::Idle) {
-            if msg.file_size.is_some_and(is_oversized) {
+            if file_size.is_some_and(is_oversized) {
                 AttachmentState::Oversized
             } else {
                 AttachmentState::Downloading
@@ -231,7 +246,175 @@ impl PostboxViewModel {
         } else {
             status.to_attachment_state()
         };
-        attachment_label(name, msg.file_size.unwrap_or(0), state)
+        attachment_label(name, file_size.unwrap_or(0), state)
+    }
+
+    pub fn attachment_display_label(&self, msg: &Message) -> String {
+        self.attachment_display_label_for_item(
+            &msg.chat,
+            &msg.msg_id,
+            msg.media_kind.unwrap_or(MediaKind::Document),
+            msg.filename.as_deref(),
+            msg.file_size,
+        )
+    }
+
+    pub(crate) fn reload_extra_media_for_chat(&mut self, chat_key: &ChatKey) {
+        self.m3.extra_media.retain(|(k, _), _| k != chat_key);
+        if let Ok(map) = self.store.list_extra_media_for_chat(chat_key) {
+            for (msg_id, items) in map {
+                if !items.is_empty() {
+                    let key = (chat_key.clone(), msg_id);
+                    self.m3.extra_media.insert(key, items);
+                }
+            }
+        }
+    }
+
+    fn resolve_or_queue_media_item(
+        &mut self,
+        chat_key: &ChatKey,
+        target: MediaDownloadTarget,
+        gone_ids: &HashSet<String>,
+        hub_media_dir: &Path,
+        download_targets: &mut Vec<MediaDownloadTarget>,
+    ) {
+        if target.msg_id.is_empty() {
+            return;
+        }
+        let pair = (chat_key.clone(), target.msg_id.clone());
+        if gone_ids.contains(&target.msg_id) {
+            self.m3.media_statuses.insert(pair, MediaItemStatus::Gone);
+        } else if let Some(entry) = self
+            .store
+            .get_media_cache(&media_cache_key(chat_key, &target.msg_id))
+            .ok()
+            .flatten()
+        {
+            let full = hub_media_dir.join(&entry.rel_path);
+            if full.is_file() {
+                let cache_key = media_cache_key(chat_key, &target.msg_id);
+                let _ = self
+                    .store
+                    .touch_media_cache(&cache_key, now_epoch_secs_public());
+                postbox_media::age::touch_file_mtime(&full);
+                self.m3.media_paths.insert(pair.clone(), full.clone());
+                if !entry.sha256.is_empty() {
+                    self.m4.media_sha256.insert(pair.clone(), entry.sha256);
+                }
+                self.m3
+                    .media_statuses
+                    .insert(pair, MediaItemStatus::Ready(full));
+            } else if target.file_size.is_some_and(is_oversized) {
+                self.m3
+                    .media_statuses
+                    .insert(pair, MediaItemStatus::Oversized);
+            } else {
+                self.m3
+                    .media_statuses
+                    .insert(pair, MediaItemStatus::Downloading);
+                download_targets.push(target);
+            }
+        } else if self.m3.media_paths.contains_key(&pair) {
+            // Already in memory
+        } else if target.file_size.is_some_and(is_oversized) {
+            self.m3
+                .media_statuses
+                .insert(pair, MediaItemStatus::Oversized);
+        } else {
+            let existing = self.m3.media_statuses.get(&pair);
+            if !matches!(
+                existing,
+                Some(
+                    MediaItemStatus::Downloading
+                        | MediaItemStatus::Unavailable
+                        | MediaItemStatus::Gone
+                )
+            ) {
+                self.m3
+                    .media_statuses
+                    .insert(pair, MediaItemStatus::Downloading);
+                download_targets.push(target);
+            }
+        }
+    }
+
+    fn collect_media_candidates_for_messages(
+        &self,
+        chat_key: &ChatKey,
+        messages: &[Message],
+        seen_msg_ids: &mut HashSet<String>,
+        out: &mut Vec<MediaDownloadTarget>,
+    ) {
+        for msg in messages.iter().rev() {
+            if !seen_msg_ids.insert(msg.msg_id.clone()) {
+                continue;
+            }
+            if is_downloadable_message(msg) && !msg.msg_id.is_empty() {
+                out.push(MediaDownloadTarget {
+                    msg_id: msg.msg_id.clone(),
+                    filename: msg.filename.clone(),
+                    mime_type: msg.mime_type.clone(),
+                    media_kind: msg.media_kind,
+                    file_size: msg.file_size,
+                });
+            }
+            if !msg.deleted {
+                for extra in self.extra_media_for(chat_key, &msg.msg_id) {
+                    if extra.media_kind.is_downloadable() && !extra.media_id.is_empty() {
+                        out.push(MediaDownloadTarget {
+                            msg_id: extra.media_id.clone(),
+                            filename: extra.filename.clone(),
+                            mime_type: extra.mime_type.clone(),
+                            media_kind: Some(extra.media_kind),
+                            file_size: extra.file_size,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn sync_media_for_thread_panel(&mut self) {
+        let Some((chat_key, thread_msgs)) = self
+            .thread_panel
+            .as_ref()
+            .map(|p| (p.chat.clone(), p.messages.clone()))
+        else {
+            return;
+        };
+        self.reload_extra_media_for_chat(&chat_key);
+        let gone_ids: HashSet<String> = self
+            .store
+            .list_gone_media_for_chat(&chat_key)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let hub_media_dir = self.m3.hub_media_dir();
+        let mut seen_msg_ids = HashSet::new();
+        let mut candidates = Vec::new();
+        self.collect_media_candidates_for_messages(
+            &chat_key,
+            &thread_msgs,
+            &mut seen_msg_ids,
+            &mut candidates,
+        );
+        let mut download_targets = Vec::new();
+        for target in candidates {
+            self.resolve_or_queue_media_item(
+                &chat_key,
+                target,
+                &gone_ids,
+                &hub_media_dir,
+                &mut download_targets,
+            );
+        }
+        if !download_targets.is_empty() {
+            self.emit_sync_command(SyncCommand::DownloadChatMedia {
+                chat: chat_key,
+                items: download_targets,
+            });
+        }
     }
 
     /// Product invariant (#18): immediately triggers auto-download newest-first for all
@@ -292,7 +475,9 @@ impl PostboxViewModel {
             }
         }
 
-        // 2. Load SQLite `gone_media` + resolve existing `media_cache` hits, collect newest-first downloads
+        // 2. Load SQLite `message_media` + `gone_media`, resolve existing `media_cache` hits,
+        //    and collect newest-first downloads for both primary and extra attachments.
+        self.reload_extra_media_for_chat(&chat.key);
         let gone_ids: HashSet<String> = self
             .store
             .list_gone_media_for_chat(&chat.key)
@@ -303,79 +488,38 @@ impl PostboxViewModel {
         let mut download_targets = Vec::new();
         let mut unfurl_targets = Vec::new();
 
+        let thread_msgs: Vec<Message> = self
+            .thread_panel
+            .as_ref()
+            .filter(|panel| panel.chat == chat.key)
+            .map(|panel| panel.messages.clone())
+            .unwrap_or_default();
+        let mut seen_msg_ids = HashSet::new();
+        let mut candidates = Vec::new();
+        self.collect_media_candidates_for_messages(
+            &chat.key,
+            &self.messages,
+            &mut seen_msg_ids,
+            &mut candidates,
+        );
+        self.collect_media_candidates_for_messages(
+            &chat.key,
+            &thread_msgs,
+            &mut seen_msg_ids,
+            &mut candidates,
+        );
+        for target in candidates {
+            self.resolve_or_queue_media_item(
+                &chat.key,
+                target,
+                &gone_ids,
+                &hub_media_dir,
+                &mut download_targets,
+            );
+        }
+
+        // 3. Collect link unfurl targets for messages containing URLs
         for msg in self.messages.iter().rev() {
-            let pair = (chat.key.clone(), msg.msg_id.clone());
-
-            if is_downloadable_message(msg) && !msg.msg_id.is_empty() {
-                if gone_ids.contains(&msg.msg_id) {
-                    self.m3.media_statuses.insert(pair, MediaItemStatus::Gone);
-                } else if let Some(entry) = self
-                    .store
-                    .get_media_cache(&media_cache_key(&chat.key, &msg.msg_id))
-                    .ok()
-                    .flatten()
-                {
-                    let full = hub_media_dir.join(&entry.rel_path);
-                    if full.is_file() {
-                        let cache_key = media_cache_key(&chat.key, &msg.msg_id);
-                        let _ = self
-                            .store
-                            .touch_media_cache(&cache_key, now_epoch_secs_public());
-                        postbox_media::age::touch_file_mtime(&full);
-                        self.m3.media_paths.insert(pair.clone(), full.clone());
-                        if !entry.sha256.is_empty() {
-                            self.m4.media_sha256.insert(pair.clone(), entry.sha256);
-                        }
-                        self.m3
-                            .media_statuses
-                            .insert(pair, MediaItemStatus::Ready(full));
-                    } else if msg.file_size.is_some_and(is_oversized) {
-                        self.m3
-                            .media_statuses
-                            .insert(pair, MediaItemStatus::Oversized);
-                    } else {
-                        self.m3
-                            .media_statuses
-                            .insert(pair, MediaItemStatus::Downloading);
-                        download_targets.push(MediaDownloadTarget {
-                            msg_id: msg.msg_id.clone(),
-                            filename: msg.filename.clone(),
-                            mime_type: msg.mime_type.clone(),
-                            media_kind: msg.media_kind,
-                            file_size: msg.file_size,
-                        });
-                    }
-                } else if self.m3.media_paths.contains_key(&pair) {
-                    // Already in memory
-                } else if msg.file_size.is_some_and(is_oversized) {
-                    self.m3
-                        .media_statuses
-                        .insert(pair, MediaItemStatus::Oversized);
-                } else {
-                    let existing = self.m3.media_statuses.get(&pair);
-                    if !matches!(
-                        existing,
-                        Some(
-                            MediaItemStatus::Downloading
-                                | MediaItemStatus::Unavailable
-                                | MediaItemStatus::Gone
-                        )
-                    ) {
-                        self.m3
-                            .media_statuses
-                            .insert(pair, MediaItemStatus::Downloading);
-                        download_targets.push(MediaDownloadTarget {
-                            msg_id: msg.msg_id.clone(),
-                            filename: msg.filename.clone(),
-                            mime_type: msg.mime_type.clone(),
-                            media_kind: msg.media_kind,
-                            file_size: msg.file_size,
-                        });
-                    }
-                }
-            }
-
-            // 3. Collect link unfurl targets for messages containing URLs
             if !msg.deleted
                 && let Some(cls) = extract_first_unfurl_url(&msg.body, msg.media_kind.is_some())
             {
@@ -401,23 +545,55 @@ impl PostboxViewModel {
 
     /// Queues an explicit user-initiated media download (overrides oversized/unavailable/failed).
     pub fn request_explicit_media_download(&mut self, msg_id: &str) -> bool {
-        let Some(msg) = self.messages.iter().find(|m| m.msg_id == msg_id).cloned() else {
-            return false;
+        let primary = self
+            .messages
+            .iter()
+            .chain(self.thread_panel.iter().flat_map(|p| p.messages.iter()))
+            .find(|m| m.msg_id == msg_id)
+            .cloned();
+        let (chat, target) = if let Some(msg) = primary {
+            (
+                msg.chat,
+                MediaDownloadTarget {
+                    msg_id: msg.msg_id,
+                    filename: msg.filename,
+                    mime_type: msg.mime_type,
+                    media_kind: msg.media_kind,
+                    file_size: msg.file_size,
+                },
+            )
+        } else {
+            let selected_chat = self.selected_chat().map(|c| c.key.clone());
+            let thread_chat = self.thread_panel.as_ref().map(|p| p.chat.clone());
+            let mut found = None;
+            for ((chat, _), items) in &self.m3.extra_media {
+                if selected_chat.as_ref() != Some(chat) && thread_chat.as_ref() != Some(chat) {
+                    continue;
+                }
+                if let Some(item) = items.iter().find(|item| item.media_id == msg_id) {
+                    found = Some((
+                        chat.clone(),
+                        MediaDownloadTarget {
+                            msg_id: item.media_id.clone(),
+                            filename: item.filename.clone(),
+                            mime_type: item.mime_type.clone(),
+                            media_kind: Some(item.media_kind),
+                            file_size: item.file_size,
+                        },
+                    ));
+                    break;
+                }
+            }
+            let Some(hit) = found else {
+                return false;
+            };
+            hit
         };
-        let pair = (msg.chat.clone(), msg.msg_id.clone());
+        let pair = (chat.clone(), target.msg_id.clone());
         self.m3
             .media_statuses
             .insert(pair, MediaItemStatus::Downloading);
-        self.emit_sync_command(SyncCommand::DownloadMediaExplicit {
-            chat: msg.chat,
-            target: MediaDownloadTarget {
-                msg_id: msg.msg_id,
-                filename: msg.filename,
-                mime_type: msg.mime_type,
-                media_kind: msg.media_kind,
-                file_size: msg.file_size,
-            },
-        });
+        self.emit_sync_command(SyncCommand::DownloadMediaExplicit { chat, target });
         true
     }
 
@@ -694,9 +870,35 @@ impl PostboxViewModel {
                 paths.insert(id.clone(), p.clone());
             }
         }
-        let Some(lb) =
-            LightboxState::open_for_message(&chat.key, &self.messages, msg_id, &paths, now_ms)
-        else {
+        let mut extra_map: HashMap<String, Vec<ExtraMediaItem>> = HashMap::new();
+        for ((k, parent_msg_id), items) in &self.m3.extra_media {
+            if *k == chat.key {
+                extra_map.insert(parent_msg_id.clone(), items.clone());
+            }
+        }
+        let mut gallery = self.messages.clone();
+        if let Some(panel) = self
+            .thread_panel
+            .as_ref()
+            .filter(|panel| panel.chat == chat.key)
+        {
+            let mut seen: HashSet<String> = gallery.iter().map(|m| m.msg_id.clone()).collect();
+            let mut added_any = false;
+            for tm in &panel.messages {
+                if seen.insert(tm.msg_id.clone()) {
+                    gallery.push(tm.clone());
+                    added_any = true;
+                }
+            }
+            if added_any {
+                gallery.sort_by(|a, b| {
+                    postbox_core::views::compare_message_order(&a.ts, &a.msg_id, &b.ts, &b.msg_id)
+                });
+            }
+        }
+        let Some(lb) = LightboxState::open_for_message_with_extras(
+            &chat.key, &gallery, &extra_map, msg_id, &paths, now_ms,
+        ) else {
             return false;
         };
         let needs_dl = lb
@@ -716,10 +918,18 @@ impl PostboxViewModel {
         let Some(msg) = self.selected_message().cloned() else {
             return false;
         };
-        if !is_viewer_image(&msg) {
-            return false;
+        if is_viewer_image(&msg) {
+            return self.open_lightbox_for_message(&msg.msg_id, now_ms);
         }
-        self.open_lightbox_for_message(&msg.msg_id, now_ms)
+        if let Some(extra) = self
+            .extra_media_for(&msg.chat, &msg.msg_id)
+            .iter()
+            .find(|e| e.media_kind.is_viewer_image())
+            .cloned()
+        {
+            return self.open_lightbox_for_message(&extra.media_id, now_ms);
+        }
+        false
     }
 
     pub fn lightbox_prev(&mut self) -> bool {

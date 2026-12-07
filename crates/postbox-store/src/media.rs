@@ -1,6 +1,7 @@
 use crate::{Store, StoreError, map_chat_row};
-use postbox_core::{Chat, ChatKey, Reaction};
+use postbox_core::{Chat, ChatKey, ExtraMediaItem, MediaKind, Reaction, extra_media_id};
 use rusqlite::{OptionalExtension, params};
+use std::collections::HashMap;
 
 pub const SETTING_EMOJI_RECENTS: &str = "ui.emoji_recents";
 
@@ -328,5 +329,96 @@ impl Store {
         let rows = stmt.query_map(params![cutoff_ts, limit as i64], map_chat_row)?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::from)
+    }
+
+    pub fn upsert_message_extra_media(
+        &self,
+        chat: &ChatKey,
+        msg_id: &str,
+        items: &[ExtraMediaItem],
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            r#"
+            DELETE FROM message_media
+            WHERE provider = ?1 AND account_id = ?2 AND chat_id = ?3 AND msg_id = ?4
+            "#,
+            params![chat.provider.as_str(), chat.account, chat.id, msg_id],
+        )?;
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut stmt = self.conn.prepare(
+            r#"
+            INSERT INTO message_media (
+                provider, account_id, chat_id, msg_id, file_index,
+                media_type, mime_type, filename, file_size
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            ON CONFLICT(provider, account_id, chat_id, msg_id, file_index) DO UPDATE SET
+                media_type = excluded.media_type,
+                mime_type = excluded.mime_type,
+                filename = excluded.filename,
+                file_size = excluded.file_size
+            "#,
+        )?;
+        for item in items {
+            let file_index = i64::try_from(item.file_index).unwrap_or(i64::MAX);
+            let file_size = item.file_size.map(|sz| sz.min(i64::MAX as u64) as i64);
+            stmt.execute(params![
+                chat.provider.as_str(),
+                chat.account,
+                chat.id,
+                msg_id,
+                file_index,
+                item.media_kind.as_str(),
+                item.mime_type,
+                item.filename,
+                file_size,
+            ])?;
+        }
+        Ok(())
+    }
+
+    pub fn list_extra_media_for_chat(
+        &self,
+        chat: &ChatKey,
+    ) -> Result<HashMap<String, Vec<ExtraMediaItem>>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT msg_id, file_index, media_type, mime_type, filename, file_size
+            FROM message_media
+            WHERE provider = ?1 AND account_id = ?2 AND chat_id = ?3
+            ORDER BY msg_id ASC, file_index ASC
+            "#,
+        )?;
+        let rows = stmt.query_map(
+            params![chat.provider.as_str(), chat.account, chat.id],
+            |row| {
+                let msg_id: String = row.get(0)?;
+                let raw_index: i64 = row.get(1)?;
+                let raw_type: String = row.get(2)?;
+                let mime_type: Option<String> = row.get(3)?;
+                let filename: Option<String> = row.get(4)?;
+                let raw_size: Option<i64> = row.get(5)?;
+                Ok((msg_id, raw_index, raw_type, mime_type, filename, raw_size))
+            },
+        )?;
+        let mut out: HashMap<String, Vec<ExtraMediaItem>> = HashMap::new();
+        for row in rows {
+            let (msg_id, raw_index, raw_type, mime_type, filename, raw_size) = row?;
+            let Ok(file_index) = usize::try_from(raw_index) else {
+                continue;
+            };
+            let media_kind = MediaKind::parse(&raw_type).unwrap_or(MediaKind::Document);
+            let item = ExtraMediaItem {
+                media_id: extra_media_id(&msg_id, file_index),
+                file_index,
+                media_kind,
+                mime_type,
+                filename,
+                file_size: raw_size.and_then(|v| u64::try_from(v).ok()),
+            };
+            out.entry(msg_id).or_default().push(item);
+        }
+        Ok(out)
     }
 }

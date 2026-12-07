@@ -1,8 +1,8 @@
 use crate::error::HubError;
 use crate::request::{MAX_ROWS, valid_id};
-use crate::types::{HubChat, HubMessage};
+use crate::types::{HubChat, HubMessage, parse_hub_media_kind};
 use postbox_core::views::compare_message_order;
-use postbox_core::{Provider, Reaction};
+use postbox_core::{ExtraMediaItem, MediaKind, Provider, Reaction, extra_media_id};
 use serde_json::{Map, Value};
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -271,6 +271,7 @@ pub fn is_real_message(msg: &HubMessage) -> bool {
         && (!msg.effective_text.is_empty()
             || !msg.media_type.is_empty()
             || msg.filename.as_deref().is_some_and(|s| !s.is_empty())
+            || !msg.extra_files.is_empty()
             || !msg.reaction_to_id.is_empty()
             || msg.revoked)
 }
@@ -481,6 +482,8 @@ pub fn normalize_messages(raw: &str, expected_chat: &str) -> Result<Vec<HubMessa
             ],
         );
 
+        let extra_files = parse_extra_files(&obj, &msg_id);
+
         out.push(HubMessage {
             msg_id,
             chat_jid: expected_chat.to_owned(),
@@ -498,6 +501,7 @@ pub fn normalize_messages(raw: &str, expected_chat: &str) -> Result<Vec<HubMessa
             mime_type: opt_nonempty_str(&obj, &["MimeType", "mime_type"]),
             filename: opt_nonempty_str(&obj, &["Filename", "filename"]),
             file_size,
+            extra_files,
             reaction_to_id: str_field(&obj, &["ReactionToID", "reaction_to_id"]),
             reaction_emoji,
             reactions,
@@ -521,6 +525,69 @@ pub fn normalize_messages(raw: &str, expected_chat: &str) -> Result<Vec<HubMessa
     }
 
     Ok(out)
+}
+
+fn parse_extra_files(obj: &Map<String, Value>, msg_id: &str) -> Vec<ExtraMediaItem> {
+    let Some(arr) = obj.get("files").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out: Vec<ExtraMediaItem> = Vec::new();
+    for (pos, entry) in arr.iter().enumerate() {
+        let Some(fobj) = entry.as_object() else {
+            continue;
+        };
+        let file_index = fobj
+            .get("index")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(pos);
+        if file_index == 0 || out.iter().any(|item| item.file_index == file_index) {
+            continue;
+        }
+        let raw_type = str_field(fobj, &["media_type", "MediaType", "type"]);
+        let mime_type = opt_nonempty_str(fobj, &["mime_type", "MimeType", "mimetype"]);
+        let filename = opt_nonempty_str(fobj, &["filename", "Filename", "name"]);
+        let file_size = u64_size_field(
+            fobj,
+            &[
+                "file_size",
+                "FileSize",
+                "file_length",
+                "FileLength",
+                "media_size",
+                "MediaSize",
+                "size",
+                "Size",
+            ],
+        );
+        let media_kind = parse_hub_media_kind(&raw_type, mime_type.as_deref())
+            .or_else(|| infer_media_kind_from_mime(mime_type.as_deref()))
+            .unwrap_or(MediaKind::Document);
+        out.push(ExtraMediaItem {
+            media_id: extra_media_id(msg_id, file_index),
+            file_index,
+            media_kind,
+            mime_type,
+            filename,
+            file_size,
+        });
+    }
+    out
+}
+
+fn infer_media_kind_from_mime(mime_type: Option<&str>) -> Option<MediaKind> {
+    let lower = mime_type?.trim().to_ascii_lowercase();
+    if lower == "image/gif" {
+        Some(MediaKind::Gif)
+    } else if lower.starts_with("image/") {
+        Some(MediaKind::Image)
+    } else if lower.starts_with("video/") {
+        Some(MediaKind::Video)
+    } else if lower.starts_with("audio/") {
+        Some(MediaKind::Audio)
+    } else {
+        None
+    }
 }
 
 fn u64_size_field(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<u64> {
@@ -688,5 +755,87 @@ mod tests {
             let chats = normalize_chats(&raw.to_string(), "T1").unwrap();
             assert_eq!(chats[0].team_url, "https://acme.slack.com/", "{key}");
         }
+    }
+
+    #[test]
+    fn normalize_messages_parses_multi_file_attachments_skipping_index_zero() {
+        let raw = json!([{
+            "MsgID": "1700.10",
+            "ChatJID": "slack:T1:C1",
+            "SenderName": "Alice",
+            "FromMe": false,
+            "Timestamp": "2026-11-26T10:00:00Z",
+            "Text": "Two screenshots and a doc",
+            "MediaType": "image",
+            "MimeType": "image/png",
+            "Filename": "shot1.png",
+            "MediaSize": 1024,
+            "files": [
+                {
+                    "index": 0,
+                    "media_type": "image",
+                    "mime_type": "image/png",
+                    "filename": "shot1.png",
+                    "size": 1024
+                },
+                {
+                    "index": 1,
+                    "media_type": "image",
+                    "mime_type": "image/png",
+                    "filename": "shot2.png",
+                    "size": 2048
+                },
+                {
+                    "index": 2,
+                    "media_type": "image",
+                    "mime_type": "image/gif",
+                    "filename": "demo.gif",
+                    "size": 4096
+                },
+                {
+                    "index": 3,
+                    "type": "file",
+                    "mimetype": "application/pdf",
+                    "name": "report.pdf",
+                    "file_size": 8192
+                }
+            ]
+        }]);
+        let msgs = normalize_messages(&raw.to_string(), "slack:T1:C1").unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].extra_files.len(), 3);
+        assert_eq!(
+            msgs[0].extra_files[0],
+            ExtraMediaItem {
+                media_id: "1700.10:file:1".into(),
+                file_index: 1,
+                media_kind: MediaKind::Image,
+                mime_type: Some("image/png".into()),
+                filename: Some("shot2.png".into()),
+                file_size: Some(2048),
+            }
+        );
+        assert_eq!(
+            msgs[0].extra_files[1],
+            ExtraMediaItem {
+                media_id: "1700.10:file:2".into(),
+                file_index: 2,
+                media_kind: MediaKind::Gif,
+                mime_type: Some("image/gif".into()),
+                filename: Some("demo.gif".into()),
+                file_size: Some(4096),
+            }
+        );
+        assert_eq!(
+            msgs[0].extra_files[2],
+            ExtraMediaItem {
+                media_id: "1700.10:file:3".into(),
+                file_index: 3,
+                media_kind: MediaKind::Document,
+                mime_type: Some("application/pdf".into()),
+                filename: Some("report.pdf".into()),
+                file_size: Some(8192),
+            }
+        );
     }
 }

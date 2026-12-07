@@ -2353,41 +2353,64 @@ impl SyncEngine {
                 return;
             }
 
+            let extra_media = self
+                .store
+                .list_extra_media_for_chat(&chat.key)
+                .unwrap_or_default();
             let mut spawned_one = false;
-            for msg in msgs.iter().rev() {
-                if !is_downloadable_message(msg) || msg.file_size.is_some_and(is_oversized) {
-                    continue;
+            'msg_loop: for msg in msgs.iter().rev() {
+                let mut targets = Vec::new();
+                if is_downloadable_message(msg) && !msg.file_size.is_some_and(is_oversized) {
+                    targets.push(MediaDownloadTarget {
+                        msg_id: msg.msg_id.clone(),
+                        filename: msg.filename.clone(),
+                        mime_type: msg.mime_type.clone(),
+                        media_kind: msg.media_kind,
+                        file_size: msg.file_size,
+                    });
                 }
-                if self
-                    .store
-                    .is_media_gone(&chat.key, &msg.msg_id)
-                    .unwrap_or(false)
+                if !msg.deleted
+                    && let Some(extras) = extra_media.get(&msg.msg_id)
                 {
-                    continue;
+                    for extra in extras {
+                        if extra.media_kind.is_downloadable()
+                            && !extra.file_size.is_some_and(is_oversized)
+                        {
+                            targets.push(MediaDownloadTarget {
+                                msg_id: extra.media_id.clone(),
+                                filename: extra.filename.clone(),
+                                mime_type: extra.mime_type.clone(),
+                                media_kind: Some(extra.media_kind),
+                                file_size: extra.file_size,
+                            });
+                        }
+                    }
                 }
-                let key = media_cache_key(&chat.key, &msg.msg_id);
-                if self
-                    .downloader
-                    .resolve_cached_entry(&self.store, &chat.key, &msg.msg_id)
-                    .is_some()
-                {
-                    continue;
+                for target in targets {
+                    if self
+                        .store
+                        .is_media_gone(&chat.key, &target.msg_id)
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    let key = media_cache_key(&chat.key, &target.msg_id);
+                    if self
+                        .downloader
+                        .resolve_cached_entry(&self.store, &chat.key, &target.msg_id)
+                        .is_some()
+                    {
+                        continue;
+                    }
+                    if self.drain_tracker.should_skip_auto(&key, now_ms) {
+                        continue;
+                    }
+                    self.spawn_media_download(chat.key.clone(), target, key, true, true);
+                    self.bg_burst_files_started += 1;
+                    self.bg_drain_pending = true;
+                    spawned_one = true;
+                    break 'msg_loop;
                 }
-                if self.drain_tracker.should_skip_auto(&key, now_ms) {
-                    continue;
-                }
-                let target = MediaDownloadTarget {
-                    msg_id: msg.msg_id.clone(),
-                    filename: msg.filename.clone(),
-                    mime_type: msg.mime_type.clone(),
-                    media_kind: msg.media_kind,
-                    file_size: msg.file_size,
-                };
-                self.spawn_media_download(chat.key.clone(), target, key, true, true);
-                self.bg_burst_files_started += 1;
-                self.bg_drain_pending = true;
-                spawned_one = true;
-                break;
             }
             if spawned_one {
                 return;
@@ -2663,6 +2686,13 @@ impl SyncEngine {
             fold_hub_messages_and_reactions(hub_msgs, chat, is_group);
         let added = core_msgs.len();
         let _ = self.store.upsert_messages_batch(&core_msgs);
+        for hm in hub_msgs {
+            if !hm.extra_files.is_empty() || hm.raw.get("files").is_some() {
+                let _ = self
+                    .store
+                    .upsert_message_extra_media(chat, &hm.msg_id, &hm.extra_files);
+            }
+        }
         if !reaction_row_ids.is_empty() {
             let _ = self.store.delete_messages_by_ids(chat, &reaction_row_ids);
         }

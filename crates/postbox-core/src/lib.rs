@@ -208,6 +208,24 @@ impl MediaKind {
     pub const fn is_voice_or_audio(self) -> bool {
         matches!(self, Self::Voice | Self::Audio)
     }
+
+    pub const fn is_viewer_image(self) -> bool {
+        matches!(self, Self::Image | Self::Gif | Self::Sticker)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtraMediaItem {
+    pub media_id: String,
+    pub file_index: usize,
+    pub media_kind: MediaKind,
+    pub mime_type: Option<String>,
+    pub filename: Option<String>,
+    pub file_size: Option<u64>,
+}
+
+pub fn extra_media_id(msg_id: &str, file_index: usize) -> String {
+    format!("{msg_id}:file:{file_index}")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -688,5 +706,18 @@ mod tests {
         assert_eq!(tab.label(), "Acme Slack");
         assert_eq!(tab.view_key(), "slack:T01");
         assert_eq!(ViewTab::CombinedInbox.view_key(), "all");
+    }
+
+    #[test]
+    fn extra_media_id_and_viewer_image_predicate() {
+        assert_eq!(extra_media_id("1700.1", 1), "1700.1:file:1");
+        assert_eq!(extra_media_id("m42", 3), "m42:file:3");
+        assert!(MediaKind::Image.is_viewer_image());
+        assert!(MediaKind::Gif.is_viewer_image());
+        assert!(MediaKind::Sticker.is_viewer_image());
+        assert!(!MediaKind::Video.is_viewer_image());
+        assert!(!MediaKind::Audio.is_viewer_image());
+        assert!(!MediaKind::Voice.is_viewer_image());
+        assert!(!MediaKind::Document.is_viewer_image());
     }
 }

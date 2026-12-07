@@ -1,4 +1,4 @@
-use postbox_core::{ChatKey, MediaKind, Message};
+use postbox_core::{ChatKey, ExtraMediaItem, MediaKind, Message};
 use postbox_platform::{external_image_extension_allowed, external_video_extension_allowed};
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -72,6 +72,24 @@ pub fn is_viewer_image(msg: &Message) -> bool {
     }
 }
 
+fn is_extra_viewer_image(extra: &ExtraMediaItem) -> bool {
+    let is_video_mime = extra
+        .mime_type
+        .as_deref()
+        .is_some_and(|m| m.to_ascii_lowercase().starts_with("video/"));
+    match extra.media_kind {
+        MediaKind::Image | MediaKind::Sticker => true,
+        MediaKind::Gif => !is_video_mime,
+        _ => {
+            !is_video_mime
+                && extra
+                    .mime_type
+                    .as_deref()
+                    .is_some_and(|m| m.eq_ignore_ascii_case("image/gif"))
+        }
+    }
+}
+
 /// Strict external preview extension allowlist (`attachments.zig:3-12`).
 pub fn external_preview_allowed(path: &Path) -> bool {
     external_image_extension_allowed(path)
@@ -104,10 +122,12 @@ pub struct LightboxState {
 
 impl LightboxState {
     /// Builds a lightbox gallery from all viewer-eligible images in `messages` (chronological chat
-    /// order), selecting `target_msg_id`.
-    pub fn open_for_message(
+    /// order), including any extra viewer images from `extra_media` immediately after each
+    /// message's primary image, selecting `target_msg_id`.
+    pub fn open_for_message_with_extras(
         chat: &ChatKey,
         messages: &[Message],
+        extra_media: &std::collections::HashMap<String, Vec<ExtraMediaItem>>,
         target_msg_id: &str,
         media_paths: &std::collections::HashMap<String, PathBuf>,
         now_ms: u64,
@@ -115,24 +135,47 @@ impl LightboxState {
         let mut items = Vec::new();
         let mut target_index = None;
         for msg in messages {
-            if !is_viewer_image(msg) {
-                continue;
+            if is_viewer_image(msg) {
+                if msg.msg_id == target_msg_id {
+                    target_index = Some(items.len());
+                }
+                let is_animated_gif = msg.media_kind == Some(MediaKind::Gif)
+                    || msg
+                        .mime_type
+                        .as_deref()
+                        .is_some_and(|m| m.eq_ignore_ascii_case("image/gif"));
+                items.push(GalleryItem {
+                    msg_id: msg.msg_id.clone(),
+                    chat: chat.clone(),
+                    filename: msg.filename.clone(),
+                    local_path: media_paths.get(&msg.msg_id).cloned(),
+                    is_animated_gif,
+                });
             }
-            if msg.msg_id == target_msg_id {
-                target_index = Some(items.len());
+            if !msg.deleted
+                && let Some(extras) = extra_media.get(&msg.msg_id)
+            {
+                for extra in extras {
+                    if !is_extra_viewer_image(extra) {
+                        continue;
+                    }
+                    if extra.media_id == target_msg_id {
+                        target_index = Some(items.len());
+                    }
+                    let is_animated_gif = extra.media_kind == MediaKind::Gif
+                        || extra
+                            .mime_type
+                            .as_deref()
+                            .is_some_and(|m| m.eq_ignore_ascii_case("image/gif"));
+                    items.push(GalleryItem {
+                        msg_id: extra.media_id.clone(),
+                        chat: chat.clone(),
+                        filename: extra.filename.clone(),
+                        local_path: media_paths.get(&extra.media_id).cloned(),
+                        is_animated_gif,
+                    });
+                }
             }
-            let is_animated_gif = msg.media_kind == Some(MediaKind::Gif)
-                || msg
-                    .mime_type
-                    .as_deref()
-                    .is_some_and(|m| m.eq_ignore_ascii_case("image/gif"));
-            items.push(GalleryItem {
-                msg_id: msg.msg_id.clone(),
-                chat: chat.clone(),
-                filename: msg.filename.clone(),
-                local_path: media_paths.get(&msg.msg_id).cloned(),
-                is_animated_gif,
-            });
         }
         let index = target_index?;
         Some(Self {
@@ -146,6 +189,26 @@ impl LightboxState {
             pan_y: 0,
             notice: None,
         })
+    }
+
+    /// Builds a lightbox gallery from all viewer-eligible images in `messages` (chronological chat
+    /// order), selecting `target_msg_id`.
+    pub fn open_for_message(
+        chat: &ChatKey,
+        messages: &[Message],
+        target_msg_id: &str,
+        media_paths: &std::collections::HashMap<String, PathBuf>,
+        now_ms: u64,
+    ) -> Option<Self> {
+        let empty = std::collections::HashMap::new();
+        Self::open_for_message_with_extras(
+            chat,
+            messages,
+            &empty,
+            target_msg_id,
+            media_paths,
+            now_ms,
+        )
     }
 
     pub fn current(&self) -> Option<&GalleryItem> {
@@ -793,5 +856,68 @@ mod tests {
         assert_eq!(save(&bare, Some("talk.webm"), "m1"), "talk.webm");
         assert_eq!(save(&bare, Some("talk.bat"), "m1"), "talk");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lightbox_gallery_includes_extra_images_and_navigates_between_them() {
+        let chat = ChatKey::new(Provider::Slack, "T1", "slack:T1:C1");
+        let msgs = vec![photo(&chat, "1700.1")];
+        let mut extras = HashMap::new();
+        extras.insert(
+            "1700.1".to_owned(),
+            vec![
+                ExtraMediaItem {
+                    media_id: "1700.1:file:1".into(),
+                    file_index: 1,
+                    media_kind: MediaKind::Image,
+                    mime_type: Some("image/png".into()),
+                    filename: Some("second.png".into()),
+                    file_size: Some(2048),
+                },
+                ExtraMediaItem {
+                    media_id: "1700.1:file:2".into(),
+                    file_index: 2,
+                    media_kind: MediaKind::Document,
+                    mime_type: Some("application/pdf".into()),
+                    filename: Some("ignore.pdf".into()),
+                    file_size: Some(4096),
+                },
+            ],
+        );
+        let mut paths = HashMap::new();
+        paths.insert("1700.1".to_owned(), PathBuf::from("one.jpg"));
+        paths.insert("1700.1:file:1".to_owned(), PathBuf::from("two.png"));
+
+        let mut lb = LightboxState::open_for_message_with_extras(
+            &chat,
+            &msgs,
+            &extras,
+            "1700.1:file:1",
+            &paths,
+            1000,
+        )
+        .expect("extra image must open lightbox");
+        assert_eq!(lb.items.len(), 2);
+        assert_eq!(lb.index, 1);
+        assert_eq!(lb.position_label(), "2 / 2");
+        assert_eq!(
+            lb.current().map(|item| item.msg_id.as_str()),
+            Some("1700.1:file:1")
+        );
+        assert_eq!(
+            lb.current().and_then(|item| item.local_path.as_ref()),
+            Some(&PathBuf::from("two.png"))
+        );
+
+        assert!(lb.step_prev());
+        assert_eq!(lb.index, 0);
+        assert_eq!(lb.position_label(), "1 / 2");
+        assert_eq!(
+            lb.current().map(|item| item.msg_id.as_str()),
+            Some("1700.1")
+        );
+        assert!(!lb.step_prev());
+        assert!(lb.step_next());
+        assert_eq!(lb.index, 1);
     }
 }

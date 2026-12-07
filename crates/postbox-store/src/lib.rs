@@ -280,6 +280,19 @@ CREATE TABLE IF NOT EXISTS media_cache (
     last_accessed_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS message_media (
+    provider TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    msg_id TEXT NOT NULL,
+    file_index INTEGER NOT NULL,
+    media_type TEXT NOT NULL,
+    mime_type TEXT,
+    filename TEXT,
+    file_size INTEGER,
+    PRIMARY KEY (provider, account_id, chat_id, msg_id, file_index)
+);
+
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -3520,5 +3533,62 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn message_extra_media_round_trips_overwrites_and_isolates_chats() {
+        use postbox_core::{ExtraMediaItem, extra_media_id};
+
+        let store = Store::open_in_memory().unwrap();
+        let chat_a = ChatKey::new(Provider::Slack, "T1", "slack:T1:C1");
+        let chat_b = ChatKey::new(Provider::Slack, "T1", "slack:T1:C2");
+
+        let items = vec![
+            ExtraMediaItem {
+                media_id: extra_media_id("1700.1", 1),
+                file_index: 1,
+                media_kind: MediaKind::Image,
+                mime_type: Some("image/png".into()),
+                filename: Some("second.png".into()),
+                file_size: Some(2048),
+            },
+            ExtraMediaItem {
+                media_id: extra_media_id("1700.1", 2),
+                file_index: 2,
+                media_kind: MediaKind::Document,
+                mime_type: Some("application/pdf".into()),
+                filename: Some("spec.pdf".into()),
+                file_size: Some(9000),
+            },
+        ];
+        store
+            .upsert_message_extra_media(&chat_a, "1700.1", &items)
+            .unwrap();
+        store
+            .upsert_message_extra_media(&chat_b, "1700.1", &items[..1])
+            .unwrap();
+
+        let listed_a = store.list_extra_media_for_chat(&chat_a).unwrap();
+        assert_eq!(listed_a.get("1700.1"), Some(&items));
+        let listed_b = store.list_extra_media_for_chat(&chat_b).unwrap();
+        let got_b = listed_b.get("1700.1").map(Vec::as_slice);
+        assert_eq!(got_b, Some(&items[..1]));
+
+        // Overwriting replaces old rows for that message without affecting other chats.
+        store
+            .upsert_message_extra_media(&chat_a, "1700.1", &items[1..])
+            .unwrap();
+        let updated_a = store.list_extra_media_for_chat(&chat_a).unwrap();
+        let got_a = updated_a.get("1700.1").map(Vec::as_slice);
+        assert_eq!(got_a, Some(&items[1..]));
+        let kept_b = store.list_extra_media_for_chat(&chat_b).unwrap();
+        assert_eq!(kept_b.get("1700.1").map(Vec::len), Some(1));
+
+        // Empty slice removes all extra rows for that message.
+        store
+            .upsert_message_extra_media(&chat_a, "1700.1", &[])
+            .unwrap();
+        let cleared = store.list_extra_media_for_chat(&chat_a).unwrap();
+        assert!(cleared.is_empty());
     }
 }

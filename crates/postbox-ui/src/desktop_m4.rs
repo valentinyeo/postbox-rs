@@ -11,6 +11,7 @@ use crate::geometry::{LINE_HEIGHT_FACTOR, TYPE_LABEL_PX, TYPE_TRANSCRIPT_PX};
 use crate::theme::{ShadcnPalette, blend_rgb};
 use crate::{FONT_MONO, scaled_px};
 use gpui_kit::assets::IconName;
+use gpui_kit::base::SelectableText;
 use gpui_kit::component::Icon;
 use gpui_kit::{
     AnyElement, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
@@ -121,31 +122,37 @@ fn render_voice_summary(
     let headline_px = scaled_px(SUMMARY_HEADLINE_PX, scale);
     let bullet_px = scaled_px(SUMMARY_BULLET_PX, scale);
     let bullet_line_px = bullet_px * 1.42;
-    let bullets = summary.bullets.into_iter().map(|bullet| {
-        div()
-            .flex()
-            .flex_row()
-            .items_start()
-            .gap_1p5()
-            .child(
-                div()
-                    .mt(px((bullet_line_px - SUMMARY_DOT_PX) / 2.0))
-                    .w(px(SUMMARY_DOT_PX))
-                    .h(px(SUMMARY_DOT_PX))
-                    .rounded_full()
-                    .flex_shrink_0()
-                    .bg(rgb(tones.meta)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(bullet_px))
-                    .line_height(px(bullet_line_px))
-                    .text_color(rgb(tones.summary_bullet))
-                    .child(bullet),
-            )
-    });
+    let bullets = summary
+        .bullets
+        .into_iter()
+        .enumerate()
+        .map(|(bullet_ix, bullet)| {
+            let sel_id = SharedString::from(format!("{id_prefix}-vbullet-sel-{ix}-{bullet_ix}"));
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap_1p5()
+                .child(
+                    div()
+                        .mt(px((bullet_line_px - SUMMARY_DOT_PX) / 2.0))
+                        .w(px(SUMMARY_DOT_PX))
+                        .h(px(SUMMARY_DOT_PX))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(rgb(tones.meta)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(bullet_px))
+                        .line_height(px(bullet_line_px))
+                        .text_color(rgb(tones.summary_bullet))
+                        .child(SelectableText::new(sel_id, bullet)),
+                )
+        });
+    let headline_sel_id = SharedString::from(format!("{id_prefix}-voice-summary-sel-{ix}"));
     div()
         .id(SharedString::from(format!(
             "{id_prefix}-voice-summary-{ix}"
@@ -164,7 +171,7 @@ fn render_voice_summary(
                 .text_size(px(headline_px))
                 .line_height(px(headline_px * 1.38))
                 .text_color(rgb(tones.ink))
-                .child(summary.headline),
+                .child(SelectableText::new(headline_sel_id, summary.headline)),
         )
         .child(div().flex().flex_col().gap_1().children(bullets))
 }
@@ -708,6 +715,8 @@ impl PostboxShell {
                 .gap_1p5()
                 .child(toggle_row);
             if expanded {
+                let sel_id =
+                    SharedString::from(format!("{id_prefix}-tr-full-sel-{ix}-{}", msg.msg_id));
                 full_transcript = full_transcript.child(
                     div()
                         .id(SharedString::from(format!(
@@ -719,7 +728,7 @@ impl PostboxShell {
                         .text_size(px(transcript_px))
                         .line_height(px(transcript_px * LINE_HEIGHT_FACTOR))
                         .text_color(rgb(tones.ink))
-                        .child(full_text.to_owned()),
+                        .child(SelectableText::new(sel_id, full_text.to_owned())),
                 );
             }
             return container
@@ -780,6 +789,8 @@ impl PostboxShell {
                     } else {
                         full_text.to_owned()
                     };
+                    let sel_id =
+                        SharedString::from(format!("{id_prefix}-tr-sel-{ix}-{}", msg.msg_id));
                     let mut transcript = div()
                         .pt_1p5()
                         .border_t_1()
@@ -798,7 +809,7 @@ impl PostboxShell {
                                 .text_size(px(transcript_px))
                                 .line_height(px(transcript_px * LINE_HEIGHT_FACTOR))
                                 .text_color(rgb(tones.ink))
-                                .child(shown_text),
+                                .child(SelectableText::new(sel_id, shown_text)),
                         );
                     if collapsible {
                         let toggle_label = if expanded { "Show less" } else { "Show more" };

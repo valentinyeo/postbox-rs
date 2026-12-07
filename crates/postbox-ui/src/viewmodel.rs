@@ -5686,6 +5686,67 @@ mod tests {
         );
         assert_eq!(vm.selected_message_idx(), None);
     }
+
+    #[test]
+    fn copy_message_text_and_copy_message_url_clean_slack_links() {
+        let mut store = seeded_store();
+        let channel = ChatKey::new(Provider::Slack, "T1", "C-eng");
+        let raw_figma = concat!(
+            "<https://www.figma.com/design/mx7pQHZcdFbkbd6vNAorIK/",
+            "shop_PricingTest_12_26?node-id=0-1&amp;p=f&amp;t=U8wHbAyOvIbz3Skw-0|",
+            "figma.com/design/\u{2026}/shop_PricingTest_12_26",
+            "?t=\u{2026}&amp;node-id=0-1&amp;\u{2026}>",
+            "\n\n",
+            "<https://www.figma.com/design/mx7pQHZcdFbkbd6vNAorIK/",
+            "shop_PricingTest_12_26?node-id=0-1&amp;p=f&amp;t=U8wHbAyOvIbz3Skw-0|",
+            "*shop\u{FF3F}PricingTest\u{FF3F}12\u{FF3F}26*>"
+        );
+        let expected_url = concat!(
+            "https://www.figma.com/design/mx7pQHZcdFbkbd6vNAorIK/",
+            "shop_PricingTest_12_26?node-id=0-1&p=f&t=U8wHbAyOvIbz3Skw-0"
+        );
+        let mut figma_msg = alice_message("1700.9", raw_figma, None);
+        figma_msg.chat = channel.clone();
+        store.upsert_message(&figma_msg).unwrap();
+
+        let mut plain_msg = alice_message("1700.10", "No links here &amp; plain", None);
+        plain_msg.chat = channel.clone();
+        store.upsert_message(&plain_msg).unwrap();
+
+        let mut vm = PostboxViewModel::new(store, Keymap::postbox_defaults(), "0.1.0");
+        let ix = vm.chats.iter().position(|c| c.key == channel).unwrap();
+        vm.select_chat_index(ix);
+
+        assert_eq!(
+            vm.first_link_for_message(&channel, "1700.9").as_deref(),
+            Some(expected_url)
+        );
+        assert!(vm.first_link_for_message(&channel, "1700.10").is_none());
+
+        assert!(vm.copy_message_text(&channel, "1700.9"));
+        assert_eq!(
+            vm.take_pending_clipboard_text().as_deref(),
+            Some(expected_url)
+        );
+        assert_eq!(vm.status_notice(), Some("Message copied"));
+
+        assert!(vm.copy_message_url(&channel, "1700.9"));
+        assert_eq!(
+            vm.take_pending_clipboard_text().as_deref(),
+            Some(expected_url)
+        );
+        assert_eq!(vm.status_notice(), Some("Link copied"));
+
+        assert!(!vm.copy_message_url(&channel, "1700.10"));
+        assert_eq!(vm.status_notice(), Some("Message has no link to copy"));
+        assert!(vm.take_pending_clipboard_text().is_none());
+
+        assert!(vm.copy_message_text(&channel, "1700.10"));
+        assert_eq!(
+            vm.take_pending_clipboard_text().as_deref(),
+            Some("No links here & plain")
+        );
+    }
 }
 
 #[cfg(test)]

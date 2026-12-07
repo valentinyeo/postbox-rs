@@ -1294,8 +1294,28 @@ impl PostboxViewModel {
             self.status_notice = Some("Message has no text to copy".to_owned());
             return false;
         };
-        self.m4.pending_clipboard_text = Some(text.to_owned());
+        self.m4.pending_clipboard_text = Some(text);
         self.status_notice = Some(notice.to_owned());
+        true
+    }
+
+    /// First clean, unescaped URL carried by one loaded message, or `None` when the message is
+    /// deleted, unloaded, or contains no link.
+    pub fn first_link_for_message(&self, chat: &ChatKey, msg_id: &str) -> Option<String> {
+        let msg = self
+            .loaded_message(chat, msg_id)
+            .filter(|msg| !msg.deleted)?;
+        crate::timeline::extract_links(&msg.body).into_iter().next()
+    }
+
+    /// Copies the first clean URL from one loaded message without selecting it.
+    pub fn copy_message_url(&mut self, chat: &ChatKey, msg_id: &str) -> bool {
+        let Some(url) = self.first_link_for_message(chat, msg_id) else {
+            self.status_notice = Some("Message has no link to copy".to_owned());
+            return false;
+        };
+        self.m4.pending_clipboard_text = Some(url);
+        self.status_notice = Some("Link copied".to_owned());
         true
     }
 
@@ -1383,14 +1403,13 @@ impl PostboxViewModel {
 
     /// The text `Copy` would put on the clipboard for one message, or `None` when it has none.
     pub fn copyable_text_for_message(&self, chat: &ChatKey, msg_id: &str) -> Option<String> {
-        self.copy_payload(chat, msg_id)
-            .map(|(text, _)| text.to_owned())
+        self.copy_payload(chat, msg_id).map(|(text, _)| text)
     }
 
     /// The copyable text of a message and the notice that names it. A voice note whose body is
     /// empty or only repeats an audio placeholder copies its ready transcript instead, so `Copy`
     /// takes exactly the words the bubble shows.
-    fn copy_payload(&self, chat: &ChatKey, msg_id: &str) -> Option<(&str, &'static str)> {
+    fn copy_payload(&self, chat: &ChatKey, msg_id: &str) -> Option<(String, &'static str)> {
         let msg = self
             .loaded_message(chat, msg_id)
             .filter(|msg| !msg.deleted)?;
@@ -1403,9 +1422,17 @@ impl PostboxViewModel {
                 .get(&(chat.clone(), msg_id.to_owned()))
                 .and_then(TranscriptStatus::display_text)
                 .filter(|text| !text.trim().is_empty());
-            return transcript.map(|text| (text, "Transcript copied"));
+            return transcript.map(|text| (text.to_owned(), "Transcript copied"));
         }
-        (!body.is_empty()).then_some((msg.body.as_str(), "Message copied"))
+        if body.is_empty() {
+            return None;
+        }
+        let text = if msg.chat.provider == Provider::Slack {
+            crate::timeline::clean_slack_text_for_copy(&msg.body)
+        } else {
+            msg.body.clone()
+        };
+        (!text.trim().is_empty()).then_some((text, "Message copied"))
     }
 
     /// `Copy transcript`: copies the selected voice message's display transcript to clipboard.

@@ -4,9 +4,9 @@ use crate::request::{
     MAX_DOWNLOAD_BYTES, MAX_SLACK_EMOJI_INDEX_BYTES, MAX_SLACK_EMOJI_MEDIA_BYTES, USER_AGENT,
     archive_batch_request, archive_request, chats_request, chats_request_for_provider,
     delete_request, encode_send_file_multipart, events_request, generate_boundary,
-    mark_read_request, media_request, messages_request, react_request, send_text_request,
-    slack_emoji_index_request, slack_emoji_media_request, valid_last_event_id, valid_token,
-    workspace_icon_request,
+    mark_read_request, media_request, messages_request, react_request_with_remove,
+    send_text_request, slack_emoji_index_request, slack_emoji_media_request, valid_last_event_id,
+    valid_token, workspace_icon_request,
 };
 use crate::types::{
     ArchiveBatchItemResult, ArchiveOutcome, AvatarFetchState, Endpoint, HubChat, HubMessage,
@@ -356,7 +356,20 @@ impl HubClient {
         emoji: &str,
         client_id: &str,
     ) -> Result<SendReply, HubError> {
-        let req = react_request(chat, msg_id, emoji, client_id)?;
+        self.react_with_remove(chat, msg_id, emoji, false, client_id).await
+    }
+
+    /// Adds `emoji`, or takes it off when `remove` is set (Slack keeps one reaction per emoji
+    /// per person, so a removal must name the emoji).
+    pub async fn react_with_remove(
+        &self,
+        chat: &str,
+        msg_id: &str,
+        emoji: &str,
+        remove: bool,
+        client_id: &str,
+    ) -> Result<SendReply, HubError> {
+        let req = react_request_with_remove(chat, msg_id, emoji, remove, client_id)?;
         let (status, bytes) = self.execute_rest(&req, MAX_DOWNLOAD_BYTES).await?;
         if !(200..300).contains(&status) {
             return Err(HubError::HttpStatus {

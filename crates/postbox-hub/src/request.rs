@@ -234,21 +234,35 @@ pub fn react_request(
     emoji: &str,
     client_id: &str,
 ) -> Result<HubRequest, HubError> {
+    react_request_with_remove(chat, msg_id, emoji, false, client_id)
+}
+
+/// Builds a reaction request. `remove` names the emoji to take off, which Slack needs because
+/// one person can hold several reactions on a message. The field is omitted when `false`, so
+/// adds and the single-reaction providers keep their exact body.
+pub fn react_request_with_remove(
+    chat: &str,
+    msg_id: &str,
+    emoji: &str,
+    remove: bool,
+    client_id: &str,
+) -> Result<HubRequest, HubError> {
     valid_id(chat)?;
     valid_id(msg_id)?;
     valid_client_id(client_id)?;
+    let mut body = serde_json::json!({
+        "chat": chat,
+        "msg": msg_id,
+        "emoji": emoji,
+        "client_id": client_id,
+    });
+    if remove {
+        body["remove"] = serde_json::Value::Bool(true);
+    }
     Ok(HubRequest {
         method: "POST",
         path: "/v1/wazig/react".to_owned(),
-        body: Some(
-            serde_json::json!({
-                "chat": chat,
-                "msg": msg_id,
-                "emoji": emoji,
-                "client_id": client_id,
-            })
-            .to_string(),
-        ),
+        body: Some(body.to_string()),
         last_event_id: None,
     })
 }
@@ -511,5 +525,24 @@ mod tests {
                 assert_eq!(request.last_event_id, None);
             }
         }
+    }
+
+    #[test]
+    fn react_request_names_the_emoji_to_remove_only_when_removing() {
+        let chat = "slack:T1:C1";
+        let client_id = "0123456789abcdef0123456789abcdef";
+        let body = |req: HubRequest| -> serde_json::Value {
+            serde_json::from_str(&req.body.unwrap()).unwrap()
+        };
+
+        let removal = body(react_request_with_remove(chat, "m1", "👍", true, client_id).unwrap());
+        assert_eq!(removal["emoji"], "👍");
+        assert_eq!(removal["remove"], true);
+
+        let add = react_request_with_remove(chat, "m1", "👍", false, client_id).unwrap();
+        assert_eq!(add, react_request(chat, "m1", "👍", client_id).unwrap());
+        let add = body(add);
+        assert_eq!(add["emoji"], "👍");
+        assert!(add.get("remove").is_none());
     }
 }

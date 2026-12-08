@@ -16,17 +16,17 @@ use crate::viewmodel::{
     now_epoch_secs_public,
 };
 use postbox_core::outbox::OutboxRecord;
-use postbox_core::{ChatKey, ExtraMediaItem, MediaKind, Message, Provider, ReadStatus};
+use postbox_core::{ChatKey, ExtraMediaItem, MediaKind, Message, Provider, Reaction, ReadStatus};
 use postbox_media::avatar::{SlackEmojiIndex, chat_avatar_enabled, workspace_avatar_key};
 use postbox_media::drain::{
     AttachmentState, MediaItemStatus, attachment_label, is_downloadable_message, is_oversized,
     media_cache_key,
 };
 use postbox_media::emoji::{
-    DoubleClickDecision, EmojiCatalog, EmojiPickerMode, EmojiPickerState, PendingReactionQueue,
-    ReactionChipDecision, ReactionSettleOutcome, ShortcodeMatch, ShortcodeTyping,
-    apply_optimistic_reaction, decide_bubble_double_click, decide_reaction_chip_click,
-    detect_shortcode_at_caret, format_reactions_chip, push_recent, replace_shortcode_token,
+    DoubleClickDecision, EmojiCatalog, EmojiCategory, EmojiPickerMode, EmojiPickerState,
+    PendingReaction, PendingReactionQueue, ReactionAttempt, ReactionSettleOutcome, ShortcodeMatch,
+    ShortcodeTyping, decide_bubble_double_click, detect_shortcode_at_caret, push_recent,
+    replace_shortcode_token, same_emoji,
 };
 use postbox_media::giphy::{
     GIPHY_MSG_ATTACH_FAILED, GIPHY_MSG_DOWNLOADING, GIPHY_MSG_NEEDS_KEY, GIPHY_MSG_SAVE_FAILED,
@@ -1151,9 +1151,6 @@ impl PostboxViewModel {
     /// catalog is built for recents, and it runs on first emoji use, never at startup
     /// (M5.5 RAM diet).
     fn resolve_emoji_recents_if_needed(&mut self) {
-        if self.m3.pending_emoji_recents.is_empty() && !self.m3.emoji_recents.is_empty() {
-            return;
-        }
         if self.m3.pending_emoji_recents.is_empty() {
             return;
         }
@@ -1231,6 +1228,14 @@ impl PostboxViewModel {
         }
     }
 
+    /// Switches the picker tab and clears its search.
+    pub fn set_emoji_picker_category(&mut self, category: EmojiCategory) {
+        self.resolve_emoji_recents_if_needed();
+        if let Some(picker) = &mut self.m3.emoji_picker {
+            picker.set_category(category, &self.m3.emoji_recents);
+        }
+    }
+
     pub fn move_emoji_picker(&mut self, delta_rows: isize, delta_cols: isize) {
         if let Some(picker) = &mut self.m3.emoji_picker {
             picker.move_grid(delta_rows, delta_cols);
@@ -1287,53 +1292,108 @@ impl PostboxViewModel {
         let _ = self.store.save_emoji_recents(&formatted);
     }
 
-    /// Optimistically applies a reaction toggle (`emoji == ""` removes) with `preserve_chip`,
-    /// enqueues in `PendingReactionQueue`, and dispatches `SyncCommand::ReactToMessage`.
+    /// Reacts from the picker, a quick reaction or a double-click: adds `emoji`, or removes your
+    /// reaction when `emoji` is empty. On Slack, picking an emoji you already reacted with takes
+    /// it off, as Slack's own picker does. Whether your reactions stack is up to the provider
+    /// (Slack does), so `_preserve_chip` is only kept for existing callers.
     pub fn react_to_message_with_chip(
         &mut self,
         chat: &ChatKey,
         msg_id: &str,
         emoji: &str,
-        preserve_chip: bool,
+        _preserve_chip: bool,
     ) -> bool {
-        if self.selected_chat().map(|c| &c.key) != Some(chat) {
+        let held = chat.provider == Provider::Slack && self.holds_reaction(chat, msg_id, emoji);
+        self.react_to_message_toggle(chat, msg_id, emoji, emoji.is_empty() || held)
+    }
+
+    /// Whether your reactions on `msg_id` already include `emoji`.
+    fn holds_reaction(&self, chat: &ChatKey, msg_id: &str, emoji: &str) -> bool {
+        let Some(msg) = self.find_loaded_message(msg_id) else {
+            return false;
+        };
+        let mine = |r: &Reaction| r.from_me && same_emoji(&r.emoji, emoji);
+        !emoji.is_empty() && &msg.chat == chat && msg.reactions.iter().any(mine)
+    }
+
+    /// Adds your `emoji` reaction, or with `remove` takes it off, on a message in the timeline or
+    /// in the open thread panel. Applies it optimistically, enqueues it in
+    /// `PendingReactionQueue` and dispatches `SyncCommand::ReactToMessage`.
+    ///
+    /// Slack keeps your other reactions and removes by naming the emoji (`remove: true`). The
+    /// other providers hold one reaction per person and remove with an empty emoji.
+    pub fn react_to_message_toggle(
+        &mut self,
+        chat: &ChatKey,
+        msg_id: &str,
+        emoji: &str,
+        remove: bool,
+    ) -> bool {
+        let in_view = self.selected_chat().is_some_and(|c| &c.key == chat)
+            || self.thread_panel.as_ref().is_some_and(|p| &p.chat == chat);
+        if !in_view {
             self.set_status_notice("The chat changed; reaction not sent");
             return false;
         }
-        let Some(pos) = self.messages.iter().position(|m| m.msg_id == msg_id) else {
+        let loaded = self.find_loaded_message(msg_id);
+        let Some(msg) = loaded.filter(|m| &m.chat == chat) else {
             self.set_status_notice("That message is no longer loaded");
             return false;
         };
-        let prev_reactions = self.messages[pos].reactions.clone();
+        let prev_reactions = msg.reactions.clone();
+        let allow_multiple = chat.provider == Provider::Slack;
+        let remove = remove || emoji.is_empty();
+        let wire_emoji = if !remove {
+            emoji.to_owned()
+        } else if !allow_multiple {
+            String::new()
+        } else if !emoji.is_empty() {
+            emoji.to_owned()
+        } else if let Some(mine) = prev_reactions.iter().find(|r| r.from_me) {
+            mine.emoji.clone()
+        } else {
+            self.set_status_notice("No reaction of yours to remove");
+            return false;
+        };
+        let wire_remove = remove && allow_multiple;
         let client_id = new_client_id_public(&mut self.local_send_seq);
-        let baseline_reactions = match self.m3.pending_reactions.enqueue(
-            chat.clone(),
-            msg_id.to_owned(),
-            emoji.to_owned(),
-            client_id.clone(),
-            prev_reactions,
-            preserve_chip,
-        ) {
-            Ok(entry) => entry.previous_reactions.clone(),
+        let op = PendingReaction {
+            remove: wire_remove,
+            allow_multiple,
+            ..PendingReaction::new(
+                chat.clone(),
+                msg_id.to_owned(),
+                wire_emoji.clone(),
+                client_id.clone(),
+                prev_reactions.clone(),
+            )
+        };
+        let next_reactions = match self.m3.pending_reactions.enqueue(op) {
+            // Slack reactions stack on what is shown. A single-reaction provider recomputes from
+            // the chips before its first pending reaction, so superseding never drifts counts.
+            Ok(entry) if allow_multiple => entry.apply_to(&prev_reactions),
+            Ok(entry) => entry.apply_to(&entry.previous_reactions),
             Err(err_msg) => {
                 self.set_status_notice(err_msg);
                 return false;
             }
         };
-        if !emoji.is_empty()
-            && let Some(idx) = EmojiCatalog::global().index_of(emoji)
-        {
+        let adding = !remove;
+        if adding && let Some(idx) = EmojiCatalog::global().index_of(emoji) {
             self.record_emoji_recent(idx);
         }
-        let next_reactions = apply_optimistic_reaction(&baseline_reactions, emoji, preserve_chip);
-        self.messages[pos].reactions = next_reactions.clone();
+        for msg in &mut self.messages {
+            if &msg.chat == chat && msg.msg_id == msg_id {
+                msg.reactions = next_reactions.clone();
+            }
+        }
         let _ = self
             .store
             .update_message_reactions(chat, msg_id, &next_reactions);
         self.rebuild_timeline_public();
         self.refresh_thread_panel_if_chat(chat);
 
-        self.set_status_notice(if emoji.is_empty() {
+        self.set_status_notice(if remove {
             "Removing reaction..."
         } else {
             "Reacting..."
@@ -1341,32 +1401,38 @@ impl PostboxViewModel {
         self.emit_sync_command(SyncCommand::ReactToMessage {
             chat: chat.clone(),
             msg_id: msg_id.to_owned(),
-            emoji: emoji.to_owned(),
+            emoji: wire_emoji,
+            remove: wire_remove,
             client_id,
         });
         true
     }
 
+    /// A message shown in the timeline, else in the open thread panel.
+    fn find_loaded_message(&self, msg_id: &str) -> Option<&Message> {
+        let by_id = |m: &&Message| m.msg_id == msg_id;
+        if let Some(msg) = self.messages.iter().find(by_id) {
+            return Some(msg);
+        }
+        self.thread_panel.as_ref()?.messages.iter().find(by_id)
+    }
+
+    fn stored_reactions(&self, chat: &ChatKey, msg_id: &str) -> Vec<Reaction> {
+        let stored = self.store.get_message_reactions(chat, msg_id);
+        stored.ok().flatten().unwrap_or_default()
+    }
+
+    /// Slack-style chip click, in the timeline or the thread panel: your own reaction comes off,
+    /// someone else's reaction gets yours added.
     pub fn click_reaction_chip(&mut self, msg_id: &str, segment_index: usize) -> bool {
-        let Some(msg) = self.messages.iter().find(|m| m.msg_id == msg_id).cloned() else {
+        let Some(msg) = self.find_loaded_message(msg_id) else {
             return false;
         };
-        let chip_text = format_reactions_chip(&msg.reactions);
-        let my_reaction = msg
-            .reactions
-            .iter()
-            .find(|r| r.from_me)
-            .map(|r| r.emoji.as_str())
-            .unwrap_or("");
-        match decide_reaction_chip_click(&chip_text, segment_index, my_reaction) {
-            Some(ReactionChipDecision::Add(emoji)) => {
-                self.react_to_message_with_chip(&msg.chat, &msg.msg_id, &emoji, true)
-            }
-            Some(ReactionChipDecision::Remove) => {
-                self.react_to_message_with_chip(&msg.chat, &msg.msg_id, "", true)
-            }
-            None => false,
-        }
+        let Some(clicked) = msg.reactions.get(segment_index) else {
+            return false;
+        };
+        let (chat, emoji, remove) = (msg.chat.clone(), clicked.emoji.clone(), clicked.from_me);
+        self.react_to_message_toggle(&chat, msg_id, &emoji, remove)
     }
 
     pub fn double_click_message_bubble(&mut self, msg_id: &str) -> bool {
@@ -1399,18 +1465,28 @@ impl PostboxViewModel {
         http_status: Option<u16>,
         now_ms: u64,
     ) {
-        let pending_preserve_chip = self
-            .m3
-            .pending_reactions
-            .entries()
-            .iter()
-            .find(|e| &e.chat == chat && e.msg_id == msg_id && e.emoji == emoji)
-            .map(|e| e.preserve_chip)
-            .unwrap_or(false);
-        let outcome =
-            self.m3
-                .pending_reactions
-                .settle(chat, msg_id, emoji, ok, http_status, now_ms);
+        let attempt = ReactionAttempt {
+            chat,
+            msg_id,
+            emoji,
+            remove: false,
+        };
+        self.settle_reaction_attempt(attempt, ok, http_status, now_ms);
+    }
+
+    /// Settles the Hub's reply to a reaction (`main.zig:12939-12987`). A reply for anything but
+    /// the latest `(emoji, remove)` of that reaction is stale and ignored.
+    pub fn settle_reaction_attempt(
+        &mut self,
+        attempt: ReactionAttempt<'_>,
+        ok: bool,
+        http_status: Option<u16>,
+        now_ms: u64,
+    ) {
+        let ReactionAttempt { chat, msg_id, .. } = attempt;
+        let queue = &mut self.m3.pending_reactions;
+        let pending = queue.get(attempt).cloned();
+        let outcome = queue.settle_attempt(attempt, ok, http_status, now_ms);
         match outcome {
             ReactionSettleOutcome::IgnoredStale => {}
             ReactionSettleOutcome::Confirmed { notice }
@@ -1424,15 +1500,12 @@ impl PostboxViewModel {
                     let _ = self
                         .store
                         .update_message_reactions(chat, msg_id, &reactions);
-                } else if let Ok(Some(stored)) = self.store.get_message_reactions(chat, msg_id) {
-                    let already_applied = if emoji.is_empty() {
-                        stored.iter().all(|r| !r.from_me)
-                    } else {
-                        stored.iter().any(|r| r.emoji == emoji && r.from_me)
-                            && stored.iter().all(|r| !r.from_me || r.emoji == emoji)
-                    };
-                    if !already_applied {
-                        let next = apply_optimistic_reaction(&stored, emoji, pending_preserve_chip);
+                } else if let Some(op) = &pending {
+                    // Another chat: apply it to the stored chips. Reactions are idempotent, so
+                    // a Hub snapshot that already has it stays as it is.
+                    let stored = self.stored_reactions(chat, msg_id);
+                    let next = op.apply_to(&stored);
+                    if next != stored {
                         let _ = self.store.update_message_reactions(chat, msg_id, &next);
                     }
                 }
@@ -1444,14 +1517,24 @@ impl PostboxViewModel {
                 self.refresh_thread_panel_if_chat(chat);
             }
             ReactionSettleOutcome::RevertedTerminal { previous, notice } => {
-                if let Some(msg) = self
-                    .messages
-                    .iter_mut()
-                    .find(|m| &m.chat == chat && m.msg_id == msg_id)
-                {
-                    msg.reactions = previous.clone();
+                // Slack takes back only this reaction. A single-reaction provider restores the
+                // chips from before its first pending reaction.
+                let restored = match &pending {
+                    Some(op) if op.allow_multiple => {
+                        let current = match self.find_loaded_message(msg_id) {
+                            Some(msg) if &msg.chat == chat => msg.reactions.clone(),
+                            _ => self.stored_reactions(chat, msg_id),
+                        };
+                        op.revert_on(&current)
+                    }
+                    _ => previous,
+                };
+                for msg in &mut self.messages {
+                    if &msg.chat == chat && msg.msg_id == msg_id {
+                        msg.reactions = restored.clone();
+                    }
                 }
-                let _ = self.store.update_message_reactions(chat, msg_id, &previous);
+                let _ = self.store.update_message_reactions(chat, msg_id, &restored);
                 self.rebuild_timeline_public();
                 self.refresh_thread_panel_if_chat(chat);
                 self.set_status_notice(notice);
@@ -1466,6 +1549,7 @@ impl PostboxViewModel {
                 chat: entry.chat,
                 msg_id: entry.msg_id,
                 emoji: entry.emoji,
+                remove: entry.remove,
                 client_id: entry.client_id,
             });
         }
@@ -1495,11 +1579,7 @@ impl PostboxViewModel {
                 .iter_mut()
                 .find(|m| m.msg_id == pending.msg_id)
             {
-                msg.reactions = apply_optimistic_reaction(
-                    &msg.reactions,
-                    &pending.emoji,
-                    pending.preserve_chip,
-                );
+                msg.reactions = pending.apply_to(&msg.reactions);
             }
         }
     }
@@ -1647,6 +1727,9 @@ impl PostboxViewModel {
                 if let Some(emoji) = catalog.resolve_shortcode(&typing.query) {
                     let (replaced, new_caret) = replace_shortcode_token(&text, &typing, emoji);
                     self.set_popup_text(target, replaced, new_caret);
+                    if let Some(idx) = catalog.index_of(emoji) {
+                        self.record_emoji_recent(idx);
+                    }
                 }
                 return;
             }
@@ -1723,6 +1806,9 @@ impl PostboxViewModel {
             let text = self.popup_text(popup.target);
             let (replaced, caret) = replace_shortcode_token(&text, &popup.typing, chosen.emoji);
             self.set_popup_text(popup.target, replaced, caret);
+            if let Some(idx) = EmojiCatalog::global().index_of(chosen.emoji) {
+                self.record_emoji_recent(idx);
+            }
             return true;
         }
         false

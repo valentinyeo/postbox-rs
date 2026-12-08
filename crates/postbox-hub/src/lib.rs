@@ -25,9 +25,9 @@ pub use request::{
     OLDER_PAGE_LIMIT, USER_AGENT, archive_batch_request, archive_request, before_cursor,
     chats_request, delete_request, encode_send_file_multipart, encode_uri_component,
     events_request, generate_boundary, mark_read_request, media_request, messages_request,
-    react_request, send_text_request, slack_emoji_index_request, slack_emoji_media_request,
-    valid_client_id, valid_id, valid_last_event_id, valid_team, valid_text, valid_token,
-    workspace_icon_request,
+    react_request, react_request_with_remove, send_text_request, slack_emoji_index_request,
+    slack_emoji_media_request, valid_client_id, valid_id, valid_last_event_id, valid_team,
+    valid_text, valid_token, workspace_icon_request,
 };
 pub use sse::{MAX_SSE_FRAME_BYTES, SseParser};
 pub use sync::{

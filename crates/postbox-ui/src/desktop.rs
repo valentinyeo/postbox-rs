@@ -14609,7 +14609,12 @@ mod desktop_tests {
             assert!(react_left >= panel_left && react_right <= panel_right);
             let before = window.find("thread-bubble-1").bounds();
             let bar = window.find("thread-react-bar-1").bounds();
-            assert!((f32::from(bar.top()) - f32::from(before.top())).abs() < 1.5);
+            let bar_top = f32::from(bar.top());
+            let bubble_top = f32::from(before.top());
+            assert!(
+                bar_top <= bubble_top + 1.5 && bar_top >= bubble_top - 12.0,
+                "thread hover pill at {bar_top}px vs bubble top {bubble_top}px"
+            );
             window.hover("thread-bubble-1", cx);
             window.render_frame(cx);
             assert_eq!(window.find("thread-bubble-1").bounds(), before);

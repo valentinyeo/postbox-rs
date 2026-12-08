@@ -437,67 +437,20 @@ fn known_category(subgroup: &str) -> Option<EmojiCategory> {
         | "person-resting"
         | "family"
         | "person-symbol" => EmojiCategory::Smileys,
-        "animal-mammal"
-        | "animal-bird"
-        | "animal-amphibian"
-        | "animal-reptile"
-        | "animal-marine"
-        | "animal-bug"
-        | "plant-flower"
-        | "plant-other" => EmojiCategory::Nature,
-        "food-fruit"
-        | "food-vegetable"
-        | "food-prepared"
-        | "food-asian"
-        | "food-marine"
-        | "food-sweet"
-        | "drink"
-        | "dishware" => EmojiCategory::Food,
+        "animal-mammal" | "animal-bird" | "animal-amphibian" | "animal-reptile"
+        | "animal-marine" | "animal-bug" | "plant-flower" | "plant-other" => EmojiCategory::Nature,
+        "food-fruit" | "food-vegetable" | "food-prepared" | "food-asian" | "food-marine"
+        | "food-sweet" | "drink" | "dishware" => EmojiCategory::Food,
         "event" | "award-medal" | "sport" | "game" | "arts & crafts" => EmojiCategory::Activities,
-        "place-map"
-        | "place-geographic"
-        | "place-building"
-        | "place-religious"
-        | "place-other"
-        | "transport-ground"
-        | "transport-water"
-        | "transport-air"
-        | "hotel"
-        | "time"
+        "place-map" | "place-geographic" | "place-building" | "place-religious" | "place-other"
+        | "transport-ground" | "transport-water" | "transport-air" | "hotel" | "time"
         | "sky & weather" => EmojiCategory::Travel,
-        "clothing"
-        | "sound"
-        | "music"
-        | "musical-instrument"
-        | "phone"
-        | "computer"
-        | "light & video"
-        | "book-paper"
-        | "money"
-        | "mail"
-        | "writing"
-        | "office"
-        | "lock"
-        | "tool"
-        | "science"
-        | "medical"
-        | "household"
-        | "other-object" => EmojiCategory::Objects,
-        "heart"
-        | "transport-sign"
-        | "warning"
-        | "arrow"
-        | "religion"
-        | "zodiac"
-        | "av-symbol"
-        | "gender"
-        | "math"
-        | "punctuation"
-        | "currency"
-        | "other-symbol"
-        | "keycap"
-        | "alphanum"
-        | "geometric" => EmojiCategory::Symbols,
+        "clothing" | "sound" | "music" | "musical-instrument" | "phone" | "computer"
+        | "light & video" | "book-paper" | "money" | "mail" | "writing" | "office" | "lock"
+        | "tool" | "science" | "medical" | "household" | "other-object" => EmojiCategory::Objects,
+        "heart" | "transport-sign" | "warning" | "arrow" | "religion" | "zodiac" | "av-symbol"
+        | "gender" | "math" | "punctuation" | "currency" | "other-symbol" | "keycap"
+        | "alphanum" | "geometric" => EmojiCategory::Symbols,
         "flag" | "country-flag" | "subdivision-flag" => EmojiCategory::Flags,
         _ => return None,
     };
@@ -762,7 +715,6 @@ impl EmojiPickerState {
         let idx = *self.matches.get(self.selected)?;
         EmojiCatalog::global().get(idx)
     }
-
 }
 
 /// Reaction chip click decision (`reaction_chip.zig:3-16`).

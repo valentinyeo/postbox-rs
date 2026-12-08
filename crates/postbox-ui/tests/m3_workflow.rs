@@ -2507,7 +2507,7 @@ fn reactions_of(vm: &PostboxViewModel, msg_id: &str) -> Vec<Reaction> {
 
 #[test]
 fn slack_chip_click_removes_your_reaction_and_joins_others_without_dropping_yours() {
-    let store = Store::open_in_memory().unwrap();
+    let mut store = Store::open_in_memory().unwrap();
     let chat = mk_chat(
         Provider::Slack,
         "T1",
@@ -2588,7 +2588,7 @@ fn slack_chip_click_removes_your_reaction_and_joins_others_without_dropping_your
 
 #[test]
 fn whatsapp_chip_click_removes_with_an_empty_emoji_and_swaps_to_others() {
-    let store = Store::open_in_memory().unwrap();
+    let mut store = Store::open_in_memory().unwrap();
     let chat = mk_chat(
         Provider::Whatsapp,
         "main",
@@ -2625,7 +2625,7 @@ fn whatsapp_chip_click_removes_with_an_empty_emoji_and_swaps_to_others() {
 
 #[test]
 fn picked_emoji_is_saved_and_comes_first_when_the_picker_reopens_and_after_restart() {
-    let store = Store::open_in_memory().unwrap();
+    let mut store = Store::open_in_memory().unwrap();
     let chat = mk_chat(
         Provider::Whatsapp,
         "main",

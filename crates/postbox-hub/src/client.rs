@@ -356,7 +356,8 @@ impl HubClient {
         emoji: &str,
         client_id: &str,
     ) -> Result<SendReply, HubError> {
-        self.react_with_remove(chat, msg_id, emoji, false, client_id).await
+        self.react_with_remove(chat, msg_id, emoji, false, client_id)
+            .await
     }
 
     /// Adds `emoji`, or takes it off when `remove` is set (Slack keeps one reaction per emoji

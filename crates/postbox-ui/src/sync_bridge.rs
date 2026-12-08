@@ -172,10 +172,13 @@ pub enum SyncCommand {
         name: String,
         url: String,
     },
+    /// Adds `emoji`. With `remove`, takes `emoji` off instead (Slack); the other providers
+    /// remove with an empty `emoji` and `remove == false`.
     ReactToMessage {
         chat: ChatKey,
         msg_id: String,
         emoji: String,
+        remove: bool,
         client_id: String,
     },
     UnfurlUrl {
@@ -311,6 +314,7 @@ pub enum SyncEvent {
         chat: ChatKey,
         msg_id: String,
         emoji: String,
+        remove: bool,
         ok: bool,
         http_status: Option<u16>,
     },

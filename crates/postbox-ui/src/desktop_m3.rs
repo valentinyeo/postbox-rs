@@ -5,7 +5,7 @@ use crate::desktop::{
     SLACK_AVATAR_GUTTER_PX,
 };
 use crate::desktop_m6::ExternalMedia;
-use crate::geometry::{TYPE_LABEL_PX, TYPE_TIME_PX};
+use crate::geometry::{EMOJI_INLINE_PX, EMOJI_PICKER_GLYPH_PX, TYPE_LABEL_PX, TYPE_TIME_PX};
 use crate::m3::ComposerTarget;
 use crate::theme::ShadcnPalette;
 use crate::timeline::{
@@ -30,7 +30,7 @@ use postbox_media::decode::{
     BitmapLru, DecodedImage, decode_circle_avatar_file, decode_file_sync,
     decode_workspace_icon_file, recommended_decode_workers,
 };
-use postbox_media::emoji::{EMOJI_GRID_COLUMNS, EmojiCatalog, EmojiPickerMode};
+use postbox_media::emoji::{EMOJI_GRID_COLUMNS, EmojiCatalog, EmojiCategory};
 use postbox_media::giphy::{GIPHY_GRID_COLUMNS, GiphyStatus};
 use postbox_media::lightbox::LightboxState;
 use postbox_media::unfurl::{
@@ -43,6 +43,10 @@ use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Picker tab, query length, match count and selection: when it changes, the emoji grid
+/// scrolls the selection into view.
+pub(crate) type EmojiScrollKey = (EmojiCategory, usize, usize, usize);
 
 fn format_byte_size(bytes: u64) -> String {
     if bytes < 1024 {
@@ -1194,7 +1198,8 @@ impl PostboxShell {
             ..
         } = style;
         let team = msg.chat.account.as_str();
-        let emoji_px = (body_px * 1.35).round().clamp(16.0, 28.0);
+        // Custom emoji images match Unicode emoji: 16px at 100%, scaled with the text.
+        let emoji_px = (EMOJI_INLINE_PX * body_px / crate::BASE_FONT_PX).round();
         let mut parts: Vec<AnyElement> = Vec::new();
         let mut cursor = 0usize;
         let mut scan = 0usize;
@@ -1501,11 +1506,7 @@ impl PostboxShell {
             .gap_1();
         for (seg_ix, r) in msg.reactions.iter().enumerate() {
             let emoji = postbox_media::mrkdwn::reaction_display_emoji(&r.emoji);
-            let label = if r.count > 1 {
-                format!("{emoji} {}", r.count)
-            } else {
-                emoji
-            };
+            let count = (r.count > 1).then(|| r.count.to_string());
             let bg = if r.from_me { p.accent } else { p.card };
             let fg = if pending {
                 p.muted_foreground
@@ -1520,8 +1521,11 @@ impl PostboxShell {
                         "{id_prefix}-react-{ix}-{seg_ix}"
                     )))
                     .test_support()
+                    .h(px(26.0))
                     .px_1p5()
-                    .py_0p5()
+                    .flex()
+                    .items_center()
+                    .gap_1()
                     .rounded(px(RADIUS_CHIP_PX))
                     .bg(rgb(bg))
                     .border_1()
@@ -1541,7 +1545,15 @@ impl PostboxShell {
                             this.sync_after_vm_change(window, cx);
                         });
                     })
-                    .child(label),
+                    .child(
+                        div()
+                            .text_size(px(EMOJI_INLINE_PX))
+                            .line_height(px(EMOJI_INLINE_PX + 2.0))
+                            .child(emoji),
+                    )
+                    .when_some(count, |el, count| {
+                        el.child(div().text_size(px(TYPE_LABEL_PX)).child(count))
+                    }),
             );
         }
         let chat = msg.chat.clone();
@@ -1551,8 +1563,10 @@ impl PostboxShell {
             div()
                 .id(SharedString::from(format!("{id_prefix}-react-add-{ix}")))
                 .test_support()
+                .h(px(26.0))
                 .px_1p5()
-                .py_0p5()
+                .flex()
+                .items_center()
                 .rounded(px(RADIUS_CHIP_PX))
                 .bg(rgb(p.card))
                 .border_1()
@@ -1960,7 +1974,7 @@ impl PostboxShell {
                             this.vm.accept_composer_popup();
                             this.sync_after_vm_change(window, cx);
                         }))
-                        .child(m.emoji.to_owned())
+                        .child(div().text_size(px(EMOJI_INLINE_PX)).child(m.emoji))
                         .child(format!(":{}:", m.code)),
                 );
             }
@@ -2603,6 +2617,8 @@ impl PostboxShell {
         )
     }
 
+    /// Desktop emoji picker: search, nine category tabs, a scrolling 8-column grid and a
+    /// preview of the selected emoji.
     pub(crate) fn render_emoji_picker_overlay(
         &self,
         p: &ShadcnPalette,
@@ -2610,106 +2626,83 @@ impl PostboxShell {
         input: &Entity<InputState>,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let picker = self.vm.emoji_picker()?;
-        let (start, visible) = picker.visible_slice();
+        let Some(picker) = self.vm.emoji_picker() else {
+            self.emoji_picker_scrolled_to.set(None);
+            return None;
+        };
         let catalog = EmojiCatalog::global();
-        let title = match &picker.mode {
-            EmojiPickerMode::React { .. } => "React to message",
-            EmojiPickerMode::InsertIntoComposer { .. } => "Insert emoji",
-        };
-        let quick_reactions = if let EmojiPickerMode::React { chat, msg_id } = &picker.mode {
-            let mut strip = div().flex().items_center().gap_1();
-            for (qix, emoji) in postbox_media::emoji::QUICK_REACTIONS
-                .into_iter()
-                .enumerate()
-            {
-                let chat = chat.clone();
-                let msg_id = msg_id.clone();
-                strip = strip.child(
-                    div()
-                        .id(SharedString::from(format!("emoji-picker-quick-{qix}")))
-                        .test_support()
-                        .aria_label(emoji)
-                        .w(px(40.0))
-                        .h(px(40.0))
-                        .rounded(px(RADIUS_ROW_PX))
-                        .hover(|s| s.bg(rgb(p.accent)))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(22.0))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.vm.close_emoji_picker();
-                            this.vm
-                                .set_focus(crate::viewmodel::FocusTarget::MessageList);
-                            this.vm
-                                .react_to_message_with_chip(&chat, &msg_id, emoji, false);
-                            this.sync_after_vm_change(window, cx);
-                        }))
-                        .child(emoji),
-                );
-            }
-            Some(strip)
-        } else {
-            None
-        };
-        let mut categories = div().flex().flex_wrap().gap_1();
-        for (label, query) in [
-            ("Recents", ""),
-            ("Smileys", "face"),
-            ("Hands", "hand"),
-            ("Hearts", "heart"),
-            ("Party", "event"),
-            ("Objects", "tool"),
-        ] {
-            categories = categories.child(
+        let searching = !picker.query.trim_matches(' ').is_empty();
+
+        let mut tabs = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .pb_1()
+            .border_b_1()
+            .border_color(rgb(p.border));
+        for category in EmojiCategory::ALL {
+            let active = !searching && picker.active_category == category;
+            let tab_id = SharedString::from(format!("emoji-category-{}", category.id_slug()));
+            tabs = tabs.child(
                 div()
-                    .id(SharedString::from(format!(
-                        "emoji-category-{}",
-                        label.to_ascii_lowercase()
-                    )))
+                    .id(tab_id)
                     .test_support()
-                    .px_2()
-                    .py_1()
-                    .rounded(px(RADIUS_CHIP_PX))
-                    .bg(rgb(if picker.query == query {
-                        p.accent
-                    } else {
-                        p.secondary
-                    }))
-                    .text_size(px(TYPE_LABEL_PX))
-                    .text_color(rgb(p.foreground))
-                    .cursor_pointer()
+                    .aria_label(category.label())
+                    .w(px(36.0))
+                    .h(px(32.0))
+                    .rounded(px(RADIUS_ROW_PX))
+                    .when(active, |el| el.bg(rgb(p.accent)))
                     .hover(|s| s.bg(rgb(p.accent)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(18.0))
+                    .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        this.emoji_search_input.update(cx, |input, cx| {
-                            input.set_value(query, window, cx);
-                        });
-                        this.vm.set_emoji_picker_query(query);
+                        this.vm.set_emoji_picker_category(category);
                         this.sync_after_vm_change(window, cx);
                     }))
-                    .child(label),
+                    .child(category.icon_emoji()),
             );
         }
 
-        let mut grid = div().flex().flex_col().gap_1();
-        if visible.is_empty() {
-            grid = grid.child(
+        let all = 0..picker.matches.len();
+        let sections = if searching {
+            vec![("Search results", all)]
+        } else if picker.active_category == EmojiCategory::Recent {
+            let split = picker.recent_len.min(all.end);
+            vec![
+                ("Recently used", 0..split),
+                (EmojiCategory::Smileys.label(), split..all.end),
+            ]
+        } else {
+            vec![(picker.active_category.label(), all)]
+        };
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let mut selected_row = 0;
+        for (heading, range) in sections {
+            if range.is_empty() {
+                continue;
+            }
+            rows.push(
                 div()
-                    .p_4()
+                    .pt_1()
+                    .pb_0p5()
                     .text_size(px(TYPE_LABEL_PX))
                     .text_color(rgb(p.muted_foreground))
-                    .child("No matching emoji"),
+                    .child(heading)
+                    .into_any_element(),
             );
-        } else {
-            for (row_idx, chunk) in visible.chunks(EMOJI_GRID_COLUMNS).enumerate() {
+            for row_start in range.clone().step_by(EMOJI_GRID_COLUMNS) {
+                let row_end = (row_start + EMOJI_GRID_COLUMNS).min(range.end);
+                if (row_start..row_end).contains(&picker.selected) {
+                    selected_row = rows.len();
+                }
                 let mut row_el = div().flex().flex_row().gap_1();
-                for (col_idx, &cat_idx) in chunk.iter().enumerate() {
-                    let match_idx = start + row_idx * EMOJI_GRID_COLUMNS + col_idx;
+                for match_idx in row_start..row_end {
                     let selected = match_idx == picker.selected;
+                    let cat_idx = picker.matches[match_idx];
                     let emoji = catalog.get(cat_idx).map(|e| e.emoji).unwrap_or("?");
                     row_el = row_el.child(
                         div()
@@ -2717,13 +2710,14 @@ impl PostboxShell {
                             .test_support()
                             .w(px(40.0))
                             .h(px(40.0))
+                            .flex_shrink_0()
                             .rounded(px(RADIUS_ROW_PX))
-                            .bg(rgb(if selected { p.accent } else { p.popover }))
+                            .when(selected, |el| el.bg(rgb(p.accent)))
                             .hover(|s| s.bg(rgb(p.accent)))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(22.0))
+                            .text_size(px(EMOJI_PICKER_GLYPH_PX))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
@@ -2733,9 +2727,56 @@ impl PostboxShell {
                             .child(emoji),
                     );
                 }
-                grid = grid.child(row_el);
+                rows.push(row_el.into_any_element());
             }
         }
+        if rows.is_empty() {
+            rows.push(
+                div()
+                    .p_4()
+                    .text_size(px(TYPE_LABEL_PX))
+                    .text_color(rgb(p.muted_foreground))
+                    .child("No matching emoji")
+                    .into_any_element(),
+            );
+        }
+        // Keep the selection in view after arrow keys, a tab switch or a new search, but never
+        // undo the user's own wheel scrolling.
+        let scroll_key = (
+            picker.active_category,
+            picker.query.len(),
+            picker.matches.len(),
+            picker.selected,
+        );
+        if self.emoji_picker_scrolled_to.replace(Some(scroll_key)) != Some(scroll_key) {
+            let first_row = picker.selected < EMOJI_GRID_COLUMNS;
+            let target = if first_row { 0 } else { selected_row };
+            self.emoji_picker_scroll.scroll_to_item(target);
+        }
+        let grid = div()
+            .id("emoji-picker-scroll")
+            .test_support()
+            .h(px(300.0))
+            .overflow_y_scroll()
+            .track_scroll(&self.emoji_picker_scroll)
+            .flex()
+            .flex_col()
+            .gap_1()
+            .children(rows);
+
+        let preview = picker.selected_entry().map(|entry| {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(EMOJI_PICKER_GLYPH_PX))
+                        .child(entry.emoji),
+                )
+                .child(div().text_color(rgb(p.foreground)).child(entry.name))
+                .child(format!(":{}:", entry.normalized_code))
+        });
 
         Some(
             div()
@@ -2764,6 +2805,7 @@ impl PostboxShell {
                         .bg(rgb(p.popover))
                         .border_1()
                         .border_color(rgb(p.border))
+                        .shadow_lg()
                         .flex()
                         .flex_col()
                         .gap_2()
@@ -2772,16 +2814,17 @@ impl PostboxShell {
                             div()
                                 .flex()
                                 .items_center()
-                                .justify_between()
-                                .text_color(rgb(p.foreground))
-                                .child(title)
+                                .gap_2()
+                                .child(div().flex_1().min_w_0().child(Input::new(input)))
                                 .child(
                                     div()
                                         .id("emoji-picker-close-btn")
                                         .test_support()
+                                        .aria_label("Close")
                                         .px_2()
                                         .py_1()
                                         .rounded(px(RADIUS_CHIP_PX))
+                                        .text_color(rgb(p.foreground))
                                         .cursor_pointer()
                                         .hover(|s| s.bg(rgb(p.accent)))
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -2792,25 +2835,19 @@ impl PostboxShell {
                                         .child(sized_icon(IconName::X, 13.0)),
                                 ),
                         )
-                        .when_some(quick_reactions, |el, strip| el.child(strip))
-                        .child(categories)
-                        .child(Input::new(input))
+                        .child(tabs)
                         .child(grid)
                         .child(
                             div()
                                 .id("emoji-picker-footer")
                                 .test_support()
+                                .h(px(36.0))
                                 .pt_2()
                                 .border_t_1()
                                 .border_color(rgb(p.border))
                                 .text_size(px(TYPE_LABEL_PX))
                                 .text_color(rgb(p.muted_foreground))
-                                .when_some(picker.selected_entry(), |el, entry| {
-                                    el.child(format!(
-                                        "{}  {}  :{}:",
-                                        entry.emoji, entry.name, entry.normalized_code
-                                    ))
-                                }),
+                                .when_some(preview, |el, row| el.child(row)),
                         ),
                 )
                 .into_any_element(),

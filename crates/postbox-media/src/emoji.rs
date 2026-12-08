@@ -4,10 +4,14 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 pub const EMOJI_GRID_COLUMNS: usize = 8;
-pub const EMOJI_GRID_ROWS: usize = 6;
-pub const MAX_EMOJI_RECENTS: usize = 8;
+/// Two full picker rows of recently used emoji.
+pub const MAX_EMOJI_RECENTS: usize = 16;
 pub const DEFAULT_EMOJI_RECENTS: [&str; 8] = ["👍", "❤️", "😂", "😮", "😢", "🙏", "🔥", "🎉"];
-pub const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
+/// Search results the picker keeps, so a one-letter query still renders in one frame.
+pub const EMOJI_PICKER_SEARCH_CAP: usize = 240;
+
+/// Emoji presentation selector. Hubs and keyboards disagree on whether `❤` carries it.
+const VARIATION_SELECTOR_16: char = '\u{FE0F}';
 
 pub const SHORTCODE_MAX_MATCHES: usize = 6;
 pub const SHORTCODE_MIN_QUERY: usize = 2;
@@ -35,6 +39,8 @@ pub struct EmojiEntry {
 pub struct EmojiCatalog {
     entries: Vec<EmojiEntry>,
     by_emoji: HashMap<&'static str, usize>,
+    /// Entries whose glyph carries `U+FE0F`, keyed without it.
+    by_bare_emoji: HashMap<String, usize>,
     gemoji_aliases: Vec<(&'static str, &'static str)>, // (code, emoji)
 }
 
@@ -56,6 +62,7 @@ impl EmojiCatalog {
     fn build() -> Self {
         let mut entries = Vec::with_capacity(1923);
         let mut by_emoji = HashMap::with_capacity(1923);
+        let mut by_bare_emoji = HashMap::new();
         for line in EMOJI_RECORDS_TXT.lines() {
             let mut parts = line.splitn(4, '|');
             let (Some(emoji), Some(name), Some(aliases), Some(subgroup)) =
@@ -66,6 +73,9 @@ impl EmojiCatalog {
             let idx = entries.len();
             let normalized_code = normalize_shortcode_cow(name);
             by_emoji.insert(emoji, idx);
+            if let Cow::Owned(bare) = without_variation_selector(emoji) {
+                by_bare_emoji.entry(bare).or_insert(idx);
+            }
             entries.push(EmojiEntry {
                 index: idx,
                 emoji,
@@ -92,6 +102,7 @@ impl EmojiCatalog {
         Self {
             entries,
             by_emoji,
+            by_bare_emoji,
             gemoji_aliases,
         }
     }
@@ -108,16 +119,37 @@ impl EmojiCatalog {
         self.entries.get(index)
     }
 
+    /// Finds `emoji` with or without the `U+FE0F` presentation selector, so `❤` and `❤️`,
+    /// `☀` and `☀️`, or `✈` and `✈️` all resolve to the same entry.
     pub fn index_of(&self, emoji: &str) -> Option<usize> {
-        self.by_emoji.get(emoji).copied()
+        if let Some(&idx) = self.by_emoji.get(emoji) {
+            return Some(idx);
+        }
+        let bare = without_variation_selector(emoji);
+        self.by_emoji
+            .get(&*bare)
+            .or_else(|| self.by_bare_emoji.get(&*bare))
+            .copied()
+    }
+
+    /// Every entry of `category` in catalog order. `Recent` has no entries of its own.
+    pub fn category_indices(&self, category: EmojiCategory) -> Vec<usize> {
+        if category == EmojiCategory::Recent {
+            return Vec::new();
+        }
+        self.entries
+            .iter()
+            .filter(|e| category_for_subgroup(e.subgroup) == category)
+            .map(|e| e.index)
+            .collect()
     }
 
     pub fn gemoji_alias_count(&self) -> usize {
         self.gemoji_aliases.len()
     }
 
-    /// Builds the 8-entry frequent row from `recents` backfilled with `DEFAULT_EMOJI_RECENTS`
-    /// (`emoji_picker.zig:73-90`).
+    /// Builds the frequent rows: up to 16 `recents`, most recent first, backfilled with
+    /// `DEFAULT_EMOJI_RECENTS` only while there are fewer than 8 (`emoji_picker.zig:73-90`).
     pub fn frequent_row(&self, recents: &[usize]) -> Vec<usize> {
         let mut out = Vec::with_capacity(MAX_EMOJI_RECENTS);
         for &idx in recents {
@@ -129,13 +161,13 @@ impl EmojiCatalog {
             }
         }
         for default_emoji in DEFAULT_EMOJI_RECENTS {
+            if out.len() >= DEFAULT_EMOJI_RECENTS.len() {
+                break;
+            }
             if let Some(idx) = self.index_of(default_emoji)
                 && !out.contains(&idx)
             {
                 out.push(idx);
-                if out.len() >= MAX_EMOJI_RECENTS {
-                    break;
-                }
             }
         }
         out
@@ -273,13 +305,156 @@ impl EmojiCatalog {
     }
 }
 
-/// Pushes `index` to front of recents capped at 8 (`emoji_picker.zig:180-195`).
+/// Pushes `index` to front of recents capped at `MAX_EMOJI_RECENTS`
+/// (`emoji_picker.zig:180-195`).
 pub fn push_recent(recents: &mut Vec<usize>, index: usize) {
     if let Some(pos) = recents.iter().position(|&i| i == index) {
         recents.remove(pos);
     }
     recents.insert(0, index);
     recents.truncate(MAX_EMOJI_RECENTS);
+}
+
+fn without_variation_selector(emoji: &str) -> Cow<'_, str> {
+    if emoji.contains(VARIATION_SELECTOR_16) {
+        Cow::Owned(emoji.replace(VARIATION_SELECTOR_16, ""))
+    } else {
+        Cow::Borrowed(emoji)
+    }
+}
+
+/// True when two reaction glyphs differ at most by the `U+FE0F` presentation selector.
+pub fn same_emoji(a: &str, b: &str) -> bool {
+    a == b || without_variation_selector(a) == without_variation_selector(b)
+}
+
+/// The nine tabs of the emoji picker, in the order every desktop picker shows them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmojiCategory {
+    Recent,
+    Smileys,
+    Nature,
+    Food,
+    Activities,
+    Travel,
+    Objects,
+    Symbols,
+    Flags,
+}
+
+impl EmojiCategory {
+    pub const ALL: [EmojiCategory; 9] = [
+        EmojiCategory::Recent,
+        EmojiCategory::Smileys,
+        EmojiCategory::Nature,
+        EmojiCategory::Food,
+        EmojiCategory::Activities,
+        EmojiCategory::Travel,
+        EmojiCategory::Objects,
+        EmojiCategory::Symbols,
+        EmojiCategory::Flags,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            EmojiCategory::Recent => "Recent",
+            EmojiCategory::Smileys => "Smileys & People",
+            EmojiCategory::Nature => "Animals & Nature",
+            EmojiCategory::Food => "Food & Drink",
+            EmojiCategory::Activities => "Activities",
+            EmojiCategory::Travel => "Travel & Places",
+            EmojiCategory::Objects => "Objects",
+            EmojiCategory::Symbols => "Symbols",
+            EmojiCategory::Flags => "Flags",
+        }
+    }
+
+    pub fn icon_emoji(&self) -> &'static str {
+        match self {
+            EmojiCategory::Recent => "🕒",
+            EmojiCategory::Smileys => "😀",
+            EmojiCategory::Nature => "🐻",
+            EmojiCategory::Food => "🍔",
+            EmojiCategory::Activities => "⚽",
+            EmojiCategory::Travel => "✈️",
+            EmojiCategory::Objects => "💡",
+            EmojiCategory::Symbols => "❤️",
+            EmojiCategory::Flags => "🏳️",
+        }
+    }
+
+    pub fn id_slug(&self) -> &'static str {
+        match self {
+            EmojiCategory::Recent => "recents",
+            EmojiCategory::Smileys => "smileys",
+            EmojiCategory::Nature => "nature",
+            EmojiCategory::Food => "food",
+            EmojiCategory::Activities => "activities",
+            EmojiCategory::Travel => "travel",
+            EmojiCategory::Objects => "objects",
+            EmojiCategory::Symbols => "symbols",
+            EmojiCategory::Flags => "flags",
+        }
+    }
+}
+
+/// Picker tab for a CLDR subgroup of `emoji_records.txt`. Hearts sit under Symbols, as on
+/// macOS and Slack, so the ❤️ tab holds them.
+pub fn category_for_subgroup(subgroup: &str) -> EmojiCategory {
+    known_category(subgroup).unwrap_or(EmojiCategory::Symbols)
+}
+
+fn known_category(subgroup: &str) -> Option<EmojiCategory> {
+    let category = match subgroup {
+        "face-smiling"
+        | "face-affection"
+        | "face-tongue"
+        | "face-hand"
+        | "face-neutral-skeptical"
+        | "face-sleepy"
+        | "face-unwell"
+        | "face-hat"
+        | "face-glasses"
+        | "face-concerned"
+        | "face-negative"
+        | "face-costume"
+        | "cat-face"
+        | "monkey-face"
+        | "emotion"
+        | "hand-fingers-open"
+        | "hand-fingers-partial"
+        | "hand-single-finger"
+        | "hand-fingers-closed"
+        | "hands"
+        | "hand-prop"
+        | "body-parts"
+        | "person"
+        | "person-gesture"
+        | "person-role"
+        | "person-fantasy"
+        | "person-activity"
+        | "person-sport"
+        | "person-resting"
+        | "family"
+        | "person-symbol" => EmojiCategory::Smileys,
+        "animal-mammal" | "animal-bird" | "animal-amphibian" | "animal-reptile"
+        | "animal-marine" | "animal-bug" | "plant-flower" | "plant-other" => EmojiCategory::Nature,
+        "food-fruit" | "food-vegetable" | "food-prepared" | "food-asian" | "food-marine"
+        | "food-sweet" | "drink" | "dishware" => EmojiCategory::Food,
+        "event" | "award-medal" | "sport" | "game" | "arts & crafts" => EmojiCategory::Activities,
+        "place-map" | "place-geographic" | "place-building" | "place-religious" | "place-other"
+        | "transport-ground" | "transport-water" | "transport-air" | "hotel" | "time"
+        | "sky & weather" => EmojiCategory::Travel,
+        "clothing" | "sound" | "music" | "musical-instrument" | "phone" | "computer"
+        | "light & video" | "book-paper" | "money" | "mail" | "writing" | "office" | "lock"
+        | "tool" | "science" | "medical" | "household" | "other-object" => EmojiCategory::Objects,
+        "heart" | "transport-sign" | "warning" | "arrow" | "religion" | "zodiac" | "av-symbol"
+        | "gender" | "math" | "punctuation" | "currency" | "other-symbol" | "keycap"
+        | "alphanum" | "geometric" => EmojiCategory::Symbols,
+        "flag" | "country-flag" | "subdivision-flag" => EmojiCategory::Flags,
+        _ => return None,
+    };
+    Some(category)
 }
 
 fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
@@ -445,30 +620,59 @@ pub fn replace_shortcode_token(
     (out, new_caret)
 }
 
-/// Mode of the `8×6` emoji picker overlay.
+/// Mode of the emoji picker overlay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EmojiPickerMode {
     React { chat: ChatKey, msg_id: String },
     InsertIntoComposer { origin_chat: Option<ChatKey> },
 }
 
-/// Complete `8×6` emoji & reaction picker state machine (`emoji_picker.zig`, `main.zig:13164-13359`).
+/// Emoji & reaction picker state machine (`emoji_picker.zig`, `main.zig:13164-13359`): an
+/// 8-column grid over one category tab, or over search results while the query is not empty.
 #[derive(Debug, Clone)]
 pub struct EmojiPickerState {
     pub mode: EmojiPickerMode,
     pub query: String,
     pub matches: Vec<usize>,
     pub selected: usize,
+    pub active_category: EmojiCategory,
+    /// How many leading `matches` are the "Recently used" section (only on the Recent tab).
+    pub recent_len: usize,
 }
 
 impl EmojiPickerState {
     pub fn open(mode: EmojiPickerMode, recents: &[usize]) -> Self {
-        let matches = EmojiCatalog::global().search("", recents);
-        Self {
+        let mut picker = Self {
             mode,
             query: String::new(),
-            matches,
+            matches: Vec::new(),
             selected: 0,
+            active_category: EmojiCategory::Recent,
+            recent_len: 0,
+        };
+        picker.set_category(EmojiCategory::Recent, recents);
+        picker
+    }
+
+    /// Switches tabs and clears the search. The Recent tab lists the recently used emoji first
+    /// (the latest pick at index 0), then Smileys & People so the grid keeps scrolling.
+    pub fn set_category(&mut self, category: EmojiCategory, recents: &[usize]) {
+        self.query.clear();
+        self.active_category = category;
+        self.selected = 0;
+        self.rebuild_category_matches(recents);
+    }
+
+    fn rebuild_category_matches(&mut self, recents: &[usize]) {
+        let catalog = EmojiCatalog::global();
+        if self.active_category == EmojiCategory::Recent {
+            self.matches = catalog.frequent_row(recents);
+            self.recent_len = self.matches.len();
+            self.matches
+                .extend(catalog.category_indices(EmojiCategory::Smileys));
+        } else {
+            self.matches = catalog.category_indices(self.active_category);
+            self.recent_len = 0;
         }
     }
 
@@ -479,10 +683,22 @@ impl EmojiPickerState {
         }
     }
 
+    /// Searches the whole catalog. An empty query shows the active tab again; setting the same
+    /// query twice keeps the selection.
     pub fn set_query(&mut self, query: String, recents: &[usize]) {
+        if query == self.query {
+            return;
+        }
         self.query = query;
-        self.matches = EmojiCatalog::global().search(&self.query, recents);
         self.selected = 0;
+        if self.query.trim_matches(' ').is_empty() {
+            self.rebuild_category_matches(recents);
+            return;
+        }
+        let mut matches = EmojiCatalog::global().search(&self.query, recents);
+        matches.truncate(EMOJI_PICKER_SEARCH_CAP);
+        self.matches = matches;
+        self.recent_len = 0;
     }
 
     pub fn move_grid(&mut self, delta_rows: isize, delta_cols: isize) {
@@ -498,15 +714,6 @@ impl EmojiPickerState {
     pub fn selected_entry(&self) -> Option<&'static EmojiEntry> {
         let idx = *self.matches.get(self.selected)?;
         EmojiCatalog::global().get(idx)
-    }
-
-    pub fn visible_slice(&self) -> (usize, &[usize]) {
-        let page_size = EMOJI_GRID_COLUMNS * EMOJI_GRID_ROWS;
-        let sel_row = self.selected / EMOJI_GRID_COLUMNS;
-        let start_row = sel_row.saturating_sub(EMOJI_GRID_ROWS - 1);
-        let start = (start_row * EMOJI_GRID_COLUMNS).min(self.matches.len());
-        let end = (start + page_size).min(self.matches.len());
-        (start, &self.matches[start..end])
     }
 }
 
@@ -550,52 +757,60 @@ pub fn format_reactions_chip(reactions: &[Reaction]) -> String {
         .join("  ")
 }
 
-/// Applies an optimistic reaction toggle to a `Vec<Reaction>`, respecting `preserve_chip`
-/// (`IGSH-674` multi-reaction preservation!).
+/// Applies an optimistic reaction to a `Vec<Reaction>`. An empty `emoji` removes your reaction;
+/// `preserve_chip` keeps your other reactions, as a provider with several per person does.
 pub fn apply_optimistic_reaction(
     existing: &[Reaction],
     emoji: &str,
     preserve_chip: bool,
 ) -> Vec<Reaction> {
-    if !preserve_chip {
-        let mut next: Vec<Reaction> = existing
-            .iter()
-            .filter_map(|r| {
-                if r.from_me {
-                    if r.count > 1 {
-                        Some(Reaction {
-                            emoji: r.emoji.clone(),
-                            count: r.count - 1,
-                            from_me: false,
-                        })
-                    } else {
-                        None
-                    }
-                } else {
-                    Some(r.clone())
-                }
-            })
-            .collect();
-        if !emoji.is_empty() {
-            if let Some(slot) = next.iter_mut().find(|r| r.emoji == emoji) {
-                slot.count += 1;
-                slot.from_me = true;
-            } else {
-                next.push(Reaction {
-                    emoji: emoji.to_owned(),
-                    count: 1,
-                    from_me: true,
-                });
+    apply_optimistic_reaction_toggle(existing, emoji, emoji.is_empty(), preserve_chip)
+}
+
+/// Adds or removes your `emoji` reaction, the way a click on a chip does.
+///
+/// - Removing (or an empty `emoji`) takes one count off your chip for `emoji` (any of your chips
+///   when `emoji` is empty) and drops the chip at zero. Other chips stay as they are.
+/// - Adding joins an existing chip (`count + 1`) or starts a new one. Without `allow_multiple`
+///   (WhatsApp, Telegram, Signal) your previous reaction is taken off first; Slack keeps it.
+///
+/// Both directions are idempotent, so replaying a pending reaction onto fresh data is safe.
+/// Glyphs that differ only by `U+FE0F` count as the same emoji.
+pub fn apply_optimistic_reaction_toggle(
+    existing: &[Reaction],
+    emoji: &str,
+    remove: bool,
+    allow_multiple: bool,
+) -> Vec<Reaction> {
+    let mut next = existing.to_vec();
+    if remove || emoji.is_empty() {
+        let mine = |r: &Reaction| r.from_me && (emoji.is_empty() || same_emoji(&r.emoji, emoji));
+        if let Some(pos) = next.iter().position(mine) {
+            let chip = &mut next[pos];
+            chip.from_me = false;
+            chip.count = chip.count.saturating_sub(1);
+            if chip.count == 0 {
+                next.remove(pos);
             }
         }
         return next;
     }
-    // `preserve_chip == true`: preserve all existing chips while updating `from_me` markers.
-    let mut next = existing.to_vec();
-    for r in &mut next {
-        r.from_me = !emoji.is_empty() && r.emoji == emoji;
+    if !allow_multiple {
+        next.retain_mut(|r| {
+            if !r.from_me || same_emoji(&r.emoji, emoji) {
+                return true;
+            }
+            r.from_me = false;
+            r.count = r.count.saturating_sub(1);
+            r.count > 0
+        });
     }
-    if !emoji.is_empty() && !next.iter().any(|r| r.emoji == emoji) {
+    if let Some(chip) = next.iter_mut().find(|r| same_emoji(&r.emoji, emoji)) {
+        if !chip.from_me {
+            chip.count += 1;
+            chip.from_me = true;
+        }
+    } else {
         next.push(Reaction {
             emoji: emoji.to_owned(),
             count: 1,
@@ -629,16 +844,64 @@ pub fn decide_bubble_double_click(
 }
 
 /// Pending optimistic reaction entry (`main.zig:554-568, 12889-12987`).
+///
+/// `emoji` and `remove` are exactly what goes to the Hub and comes back on settle: Slack names
+/// the emoji it takes off (`remove == true`), the other providers send an empty `emoji`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingReaction {
     pub chat: ChatKey,
     pub msg_id: String,
     pub emoji: String,
+    pub remove: bool,
+    /// Slack: one person keeps several reactions, so each emoji is its own pending entry.
+    pub allow_multiple: bool,
     pub client_id: String,
     pub previous_reactions: Vec<Reaction>,
-    pub preserve_chip: bool,
     pub retries: u8,
     pub retry_at_ms: u64,
+}
+
+impl PendingReaction {
+    /// An add of `emoji` (or, with an empty `emoji`, a removal) on a single-reaction provider.
+    pub fn new(
+        chat: ChatKey,
+        msg_id: String,
+        emoji: String,
+        client_id: String,
+        previous_reactions: Vec<Reaction>,
+    ) -> Self {
+        Self {
+            chat,
+            msg_id,
+            emoji,
+            remove: false,
+            allow_multiple: false,
+            client_id,
+            previous_reactions,
+            retries: 0,
+            retry_at_ms: 0,
+        }
+    }
+
+    /// The optimistic chips once this reaction lands on `reactions`.
+    pub fn apply_to(&self, reactions: &[Reaction]) -> Vec<Reaction> {
+        apply_optimistic_reaction_toggle(reactions, &self.emoji, self.remove, self.allow_multiple)
+    }
+
+    /// Takes this reaction back off `reactions` (Slack rollback, which leaves your other
+    /// reactions alone).
+    pub fn revert_on(&self, reactions: &[Reaction]) -> Vec<Reaction> {
+        apply_optimistic_reaction_toggle(reactions, &self.emoji, !self.remove, true)
+    }
+}
+
+/// One Hub reaction attempt as it comes back to settle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReactionAttempt<'a> {
+    pub chat: &'a ChatKey,
+    pub msg_id: &'a str,
+    pub emoji: &'a str,
+    pub remove: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -690,6 +953,21 @@ impl PendingReactionQueue {
         &self.entries
     }
 
+    /// The pending entry `attempt` would settle, or `None` when the reply is stale.
+    pub fn get(&self, attempt: ReactionAttempt<'_>) -> Option<&PendingReaction> {
+        let entry = &self.entries[self.position(attempt.chat, attempt.msg_id, attempt.emoji)?];
+        (entry.emoji == attempt.emoji && entry.remove == attempt.remove).then_some(entry)
+    }
+
+    /// The entry a reaction on `emoji` supersedes or settles: one per message on single-reaction
+    /// providers, one per emoji on Slack.
+    fn position(&self, chat: &ChatKey, msg_id: &str, emoji: &str) -> Option<usize> {
+        let same_target = |e: &PendingReaction| {
+            &e.chat == chat && e.msg_id == msg_id && (!e.allow_multiple || e.emoji == emoji)
+        };
+        self.entries.iter().position(same_target)
+    }
+
     /// Earliest `retry_at_ms` among all `RetryScheduled` entries (`None` when nothing needs a timer).
     pub fn next_retry_at_ms(&self) -> Option<u64> {
         self.entries
@@ -699,26 +977,16 @@ impl PendingReactionQueue {
             .min()
     }
 
-    /// Enqueues or supersedes a pending reaction. Reusing an existing `(chat, msg_id)` preserves
-    /// the original rollback snapshot `previous_reactions` (`main.zig:12904-12915`).
-    pub fn enqueue(
-        &mut self,
-        chat: ChatKey,
-        msg_id: String,
-        emoji: String,
-        client_id: String,
-        current_reactions: Vec<Reaction>,
-        preserve_chip: bool,
-    ) -> Result<&PendingReaction, &'static str> {
-        if let Some(pos) = self
-            .entries
-            .iter()
-            .position(|e| e.chat == chat && e.msg_id == msg_id)
-        {
+    /// Enqueues or supersedes a pending reaction. `op.previous_reactions` is the chips before
+    /// it. Superseding an entry keeps that entry's original rollback snapshot
+    /// (`main.zig:12904-12915`).
+    pub fn enqueue(&mut self, op: PendingReaction) -> Result<&PendingReaction, &'static str> {
+        if let Some(pos) = self.position(&op.chat, &op.msg_id, &op.emoji) {
             let entry = &mut self.entries[pos];
-            entry.emoji = emoji;
-            entry.client_id = client_id;
-            entry.preserve_chip = preserve_chip;
+            entry.emoji = op.emoji;
+            entry.remove = op.remove;
+            entry.allow_multiple = op.allow_multiple;
+            entry.client_id = op.client_id;
             entry.retries = 0;
             entry.retry_at_ms = 0;
             return Ok(&self.entries[pos]);
@@ -727,19 +995,14 @@ impl PendingReactionQueue {
             return Err("Too many reactions still sending; try again");
         }
         self.entries.push(PendingReaction {
-            chat,
-            msg_id,
-            emoji,
-            client_id,
-            previous_reactions: current_reactions,
-            preserve_chip,
             retries: 0,
             retry_at_ms: 0,
+            ..op
         });
         Ok(self.entries.last().expect("just pushed"))
     }
 
-    /// Settles a Hub reaction attempt (`main.zig:12939-12987`).
+    /// Settles a Hub reaction add (or an empty-emoji removal) (`main.zig:12939-12987`).
     pub fn settle(
         &mut self,
         chat: &ChatKey,
@@ -749,14 +1012,29 @@ impl PendingReactionQueue {
         http_status: Option<u16>,
         now_ms: u64,
     ) -> ReactionSettleOutcome {
-        let Some(pos) = self
-            .entries
-            .iter()
-            .position(|e| &e.chat == chat && e.msg_id == msg_id)
-        else {
+        let attempt = ReactionAttempt {
+            chat,
+            msg_id,
+            emoji,
+            remove: false,
+        };
+        self.settle_attempt(attempt, ok, http_status, now_ms)
+    }
+
+    /// Settles a Hub reaction attempt. A reply for anything but the entry's latest
+    /// `(emoji, remove)` is stale.
+    pub fn settle_attempt(
+        &mut self,
+        attempt: ReactionAttempt<'_>,
+        ok: bool,
+        http_status: Option<u16>,
+        now_ms: u64,
+    ) -> ReactionSettleOutcome {
+        let Some(pos) = self.position(attempt.chat, attempt.msg_id, attempt.emoji) else {
             return ReactionSettleOutcome::IgnoredStale;
         };
-        if self.entries[pos].emoji != emoji {
+        let entry = &self.entries[pos];
+        if entry.emoji != attempt.emoji || entry.remove != attempt.remove {
             return ReactionSettleOutcome::IgnoredStale;
         }
         if http_status == Some(409) {
@@ -766,8 +1044,8 @@ impl PendingReactionQueue {
             };
         }
         if ok {
-            let removed_emoji = self.entries.remove(pos).emoji;
-            let notice = if removed_emoji.is_empty() {
+            let settled = self.entries.remove(pos);
+            let notice = if settled.remove || settled.emoji.is_empty() {
                 "Reaction removed"
             } else {
                 "Reaction sent"
@@ -942,14 +1220,13 @@ mod tests {
             from_me: true,
         }];
         let mut q = PendingReactionQueue::new();
-        q.enqueue(
+        q.enqueue(PendingReaction::new(
             chat.clone(),
             "m1".into(),
             "👍".into(),
             "cid1".into(),
             prev.clone(),
-            false,
-        )
+        ))
         .unwrap();
 
         // 3 retries: 3s, 10s, 30s, then terminal revert on 4th failure
@@ -983,14 +1260,13 @@ mod tests {
         );
 
         // 409 unknown delivery clears pending WITHOUT reverting
-        q.enqueue(
+        q.enqueue(PendingReaction::new(
             chat.clone(),
             "m2".into(),
             "🔥".into(),
             "cid2".into(),
             prev,
-            false,
-        )
+        ))
         .unwrap();
         assert_eq!(
             q.settle(&chat, "m2", "🔥", false, Some(409), 1000),
@@ -1028,5 +1304,234 @@ mod tests {
             assert_eq!(out, s);
             assert_eq!(caret, s.len());
         }
+    }
+
+    fn chip(emoji: &str, count: u32, from_me: bool) -> Reaction {
+        Reaction {
+            emoji: emoji.into(),
+            count,
+            from_me,
+        }
+    }
+
+    #[test]
+    fn slack_chip_toggle_removes_yours_joins_others_and_keeps_your_other_reactions() {
+        // Clicking your own sole reaction takes the chip away.
+        let own = vec![chip("👍", 1, true)];
+        assert!(apply_optimistic_reaction_toggle(&own, "👍", true, true).is_empty());
+
+        // Clicking your own reaction that others share leaves their count.
+        let shared = vec![chip("👍", 2, true)];
+        assert_eq!(
+            apply_optimistic_reaction_toggle(&shared, "👍", true, true),
+            vec![chip("👍", 1, false)]
+        );
+
+        // Clicking someone else's reaction adds you to it.
+        let theirs = vec![chip("😂", 1, false)];
+        assert_eq!(
+            apply_optimistic_reaction_toggle(&theirs, "😂", false, true),
+            vec![chip("😂", 2, true)]
+        );
+
+        // Slack keeps every reaction of yours while one of them toggles.
+        let several = vec![
+            chip("👍", 1, true),
+            chip("🎉", 3, true),
+            chip("😂", 2, false),
+        ];
+        assert_eq!(
+            apply_optimistic_reaction_toggle(&several, "😂", false, true),
+            vec![
+                chip("👍", 1, true),
+                chip("🎉", 3, true),
+                chip("😂", 3, true),
+            ]
+        );
+        assert_eq!(
+            apply_optimistic_reaction_toggle(&several, "🎉", true, true),
+            vec![
+                chip("👍", 1, true),
+                chip("🎉", 2, false),
+                chip("😂", 2, false),
+            ]
+        );
+
+        // Replaying a pending toggle onto data that already has it changes nothing.
+        let joined = apply_optimistic_reaction_toggle(&theirs, "😂", false, true);
+        assert_eq!(
+            apply_optimistic_reaction_toggle(&joined, "😂", false, true),
+            joined
+        );
+        assert_eq!(
+            apply_optimistic_reaction_toggle(&theirs, "😂", true, true),
+            theirs
+        );
+
+        // `❤` from the Hub and `❤️` from the picker are the same chip.
+        assert_eq!(
+            apply_optimistic_reaction_toggle(&[chip("❤", 1, false)], "❤️", false, true),
+            vec![chip("❤", 2, true)]
+        );
+
+        // A single-reaction provider swaps your reaction instead of stacking it.
+        let mut swapped = vec![chip("👍", 1, true), chip("😂", 1, false)];
+        swapped = apply_optimistic_reaction_toggle(&swapped, "😂", false, false);
+        assert_eq!(swapped, vec![chip("😂", 2, true)]);
+        assert_eq!(
+            apply_optimistic_reaction_toggle(&swapped, "", true, false),
+            vec![chip("😂", 1, false)]
+        );
+    }
+
+    #[test]
+    fn slack_pending_reactions_settle_per_emoji_and_ignore_stale_toggles() {
+        let chat = ChatKey::new(Provider::Slack, "T1", "slack:T1:C1");
+        let mut q = PendingReactionQueue::new();
+        let slack = |emoji: &str, remove: bool, cid: &str| PendingReaction {
+            remove,
+            allow_multiple: true,
+            ..PendingReaction::new(
+                chat.clone(),
+                "m1".into(),
+                emoji.into(),
+                cid.into(),
+                Vec::new(),
+            )
+        };
+        q.enqueue(slack("👍", false, "c1")).unwrap();
+        q.enqueue(slack("🎉", false, "c2")).unwrap();
+        assert_eq!(q.len(), 2, "each Slack emoji is its own pending reaction");
+
+        // Add then remove the same emoji before the Hub answers: the add reply is stale.
+        q.enqueue(slack("👍", true, "c3")).unwrap();
+        assert_eq!(q.len(), 2);
+        let attempt = |emoji: &'static str, remove: bool| ReactionAttempt {
+            chat: &chat,
+            msg_id: "m1",
+            emoji,
+            remove,
+        };
+        assert_eq!(
+            q.settle_attempt(attempt("👍", false), true, Some(200), 1_000),
+            ReactionSettleOutcome::IgnoredStale
+        );
+        assert_eq!(
+            q.settle_attempt(attempt("👍", true), true, Some(200), 1_100),
+            ReactionSettleOutcome::Confirmed {
+                notice: "Reaction removed"
+            }
+        );
+        assert_eq!(
+            q.settle_attempt(attempt("🎉", false), true, Some(200), 1_200),
+            ReactionSettleOutcome::Confirmed {
+                notice: "Reaction sent"
+            }
+        );
+        assert!(q.is_empty());
+
+        // Rolling back one Slack reaction leaves your other reactions alone.
+        let removal = slack("👍", true, "c4");
+        let after = removal.apply_to(&[chip("👍", 1, true), chip("🎉", 1, true)]);
+        assert_eq!(after, vec![chip("🎉", 1, true)]);
+        assert_eq!(
+            removal.revert_on(&after),
+            vec![chip("🎉", 1, true), chip("👍", 1, true)]
+        );
+    }
+
+    #[test]
+    fn index_of_ignores_the_emoji_presentation_selector() {
+        let cat = EmojiCatalog::global();
+        for (a, b) in [("❤️", "❤"), ("☀️", "☀"), ("✈️", "✈"), ("☺️", "☺")] {
+            let left = cat.index_of(a);
+            assert!(left.is_some(), "{a} must resolve");
+            assert_eq!(left, cat.index_of(b), "{a} and {b} are the same emoji");
+        }
+        assert!(cat.index_of("👍").is_some());
+        assert_eq!(cat.index_of("👍\u{FE0F}"), cat.index_of("👍"));
+        assert_eq!(cat.index_of("not an emoji"), None);
+
+        // Every catalog glyph resolves to itself, and a heart reaction records as a recent.
+        for i in 0..cat.len() {
+            let entry = cat.get(i).unwrap();
+            let found = cat.index_of(entry.emoji).unwrap();
+            assert_eq!(cat.get(found).unwrap().emoji, entry.emoji);
+        }
+        let mut recents = Vec::new();
+        push_recent(&mut recents, cat.index_of("❤").unwrap());
+        assert_eq!(
+            cat.format_recents(&recents),
+            vec![cat.get(recents[0]).unwrap().emoji]
+        );
+    }
+
+    #[test]
+    fn every_catalog_subgroup_maps_to_a_non_empty_picker_category() {
+        let cat = EmojiCatalog::global();
+        for i in 0..cat.len() {
+            let subgroup = cat.get(i).unwrap().subgroup;
+            assert!(
+                known_category(subgroup).is_some(),
+                "subgroup {subgroup:?} has no picker category"
+            );
+            assert_ne!(category_for_subgroup(subgroup), EmojiCategory::Recent);
+        }
+        let mut total = 0;
+        for category in EmojiCategory::ALL {
+            let indices = cat.category_indices(category);
+            if category == EmojiCategory::Recent {
+                assert!(indices.is_empty());
+            } else {
+                assert!(!indices.is_empty(), "{} is empty", category.label());
+            }
+            assert!(!category.icon_emoji().is_empty());
+            assert!(!category.id_slug().is_empty());
+            total += indices.len();
+        }
+        assert_eq!(total, cat.len(), "every emoji sits in exactly one tab");
+        let food = cat.category_indices(EmojiCategory::Food);
+        assert!(food.contains(&cat.index_of("🍔").unwrap()));
+        let flags = cat.category_indices(EmojiCategory::Flags);
+        assert!(flags.windows(2).all(|w| w[0] < w[1]), "catalog order");
+    }
+
+    #[test]
+    fn picker_tabs_filter_by_category_without_touching_the_query_and_put_recents_first() {
+        let cat = EmojiCatalog::global();
+        let fire = cat.index_of("🔥").unwrap();
+        let pray = cat.index_of("🙏").unwrap();
+        let mut picker = EmojiPickerState::open(
+            EmojiPickerMode::InsertIntoComposer { origin_chat: None },
+            &[pray, fire],
+        );
+        assert_eq!(picker.active_category, EmojiCategory::Recent);
+        assert_eq!(picker.matches[0], pray, "latest pick comes first");
+        assert_eq!(picker.matches[1], fire);
+        assert_eq!(picker.recent_len, 8, "backfilled to one full row");
+
+        picker.selected = 5;
+        picker.set_category(EmojiCategory::Food, &[pray, fire]);
+        assert_eq!(picker.query, "");
+        assert_eq!(picker.selected, 0);
+        assert_eq!(picker.recent_len, 0);
+        assert_eq!(picker.matches, cat.category_indices(EmojiCategory::Food));
+
+        // Clearing an empty search box keeps the tab; a real search spans the whole catalog.
+        picker.set_query(String::new(), &[]);
+        assert_eq!(picker.active_category, EmojiCategory::Food);
+        assert_eq!(picker.matches, cat.category_indices(EmojiCategory::Food));
+        picker.set_query("fire".into(), &[]);
+        assert_eq!(picker.matches[0], fire);
+        picker.set_query("a".into(), &[]);
+        assert_eq!(picker.matches.len(), EMOJI_PICKER_SEARCH_CAP);
+        picker.set_query(String::new(), &[]);
+        assert_eq!(picker.matches, cat.category_indices(EmojiCategory::Food));
+
+        // Sixteen recents fill two rows with no defaults mixed in.
+        let sixteen: Vec<usize> = (100..116).collect();
+        picker.set_category(EmojiCategory::Recent, &sixteen);
+        assert_eq!(picker.recent_len, MAX_EMOJI_RECENTS);
+        assert_eq!(&picker.matches[..MAX_EMOJI_RECENTS], sixteen.as_slice());
     }
 }

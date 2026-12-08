@@ -1,5 +1,5 @@
 use crate::desktop_m3::{
-    GpuTextureLru, LightboxContextMenu, avatar_tex_key, workspace_icon_tex_key,
+    EmojiScrollKey, GpuTextureLru, LightboxContextMenu, avatar_tex_key, workspace_icon_tex_key,
 };
 use crate::desktop_message_menu::{MessageContextMenu, format_message_menu_timestamp};
 use crate::geometry::{
@@ -80,6 +80,11 @@ pub const TIMELINE_PADDING_PX: f32 = 20.0;
 pub const MESSAGE_SCROLLER_ROW_INSET_PX: f32 = 12.0;
 /// What a timeline row adds on each side to land on the header's 20px gridline.
 pub const TIMELINE_ROW_INSET_PX: f32 = TIMELINE_PADDING_PX - MESSAGE_SCROLLER_ROW_INSET_PX;
+/// How far the widest hover bar (react, reply, delete) and its gap reach past a message row.
+pub const HOVER_BAR_OVERHANG_PX: f32 = 96.0;
+/// Narrowest message pane with room for the Slack hover bar beside the centred column.
+pub const SLACK_BAR_OUTSIDE_MIN_PANE_PX: f32 =
+    CHAT_COLUMN_MAX_WIDTH_PX + 2.0 * (MESSAGE_SCROLLER_ROW_INSET_PX + HOVER_BAR_OVERHANG_PX);
 /// Circular sender avatar in a flat Slack message row.
 pub const SLACK_AVATAR_PX: f32 = 28.0;
 /// Gap between that avatar and the message column.
@@ -764,6 +769,9 @@ pub struct PostboxShell {
     /// Wheel travel not yet turned into a zoom step: trackpads send many small deltas.
     pub(crate) lightbox_wheel_px: f32,
     emoji_picker_focus: FocusHandle,
+    pub(crate) emoji_picker_scroll: gpui_kit::ScrollHandle,
+    /// The picker state the emoji grid last scrolled for, so a wheel scroll is never undone.
+    pub(crate) emoji_picker_scrolled_to: std::cell::Cell<Option<EmojiScrollKey>>,
     giphy_picker_focus: FocusHandle,
     pub(crate) voice_record_focus: FocusHandle,
     sidebar_scroll: VirtualListScrollHandle,
@@ -1173,6 +1181,8 @@ impl PostboxShell {
             lightbox_dragged: false,
             lightbox_wheel_px: 0.0,
             emoji_picker_focus,
+            emoji_picker_scroll: gpui_kit::ScrollHandle::new(),
+            emoji_picker_scrolled_to: std::cell::Cell::new(None),
             giphy_picker_focus,
             voice_record_focus,
             sidebar_scroll: VirtualListScrollHandle::new(),
@@ -2576,6 +2586,10 @@ impl PostboxShell {
         // A thread row is a narrow column: its media, cards and quote strips must stay inside it.
         let narrow = id_prefix == "thread";
         let beside_bubble = !slack_style && !narrow && pane_width >= CHAT_COLUMN_MAX_WIDTH_PX;
+        // The Slack hover bar sits outside the column, to its right, when the pane leaves room.
+        let slack_bar_outside =
+            slack_style && !narrow && pane_width >= SLACK_BAR_OUTSIDE_MIN_PANE_PX;
+        let bar_outside = beside_bubble || slack_bar_outside;
 
         match item {
             TimelineItem::DateDivider { date_label } => {
@@ -3195,11 +3209,13 @@ impl PostboxShell {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .flex()
                     .flex_shrink_0()
-                    .when(!beside_bubble, |el| el.flex_wrap().max_w_full())
+                    .when(!bar_outside, |el| el.flex_wrap().max_w_full())
                     .items_center()
                     .gap_0p5()
                     .opacity(if *selected { 1.0 } else { 0.0 })
-                    .group_hover(group_name.clone(), |s| s.opacity(1.0));
+                    .group_hover(group_name.clone(), |s| s.opacity(1.0))
+                    // A bar outside the row keeps showing while the pointer is on it.
+                    .hover(|s| s.opacity(1.0));
                 if !message.deleted {
                     let react_chat = message.chat.clone();
                     let react_msg_id = message.msg_id.clone();
@@ -3293,6 +3309,41 @@ impl PostboxShell {
                     }
                 }
 
+                // Outside the row, the bar hangs off a zero-width anchor beside the bubble,
+                // vertically centred on it, so the column never changes width or alignment. The
+                // 8px padding bridges the gap, so the pointer never leaves the row's hover group.
+                let mut inside_bar = None;
+                let bubble_slot = if bar_outside && !message.deleted {
+                    let bar_on_left = !slack_style && message.from_me;
+                    let anchor = div()
+                        .relative()
+                        .w(px(0.0))
+                        .h(px(0.0))
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .absolute()
+                                // Half the 26px buttons, so the bar centres on the anchor.
+                                .top(px(-13.0))
+                                .when(bar_on_left, |el| el.right_0().pr_2())
+                                .when(!bar_on_left, |el| el.left_0().pl_2())
+                                .child(reaction_bar),
+                        );
+                    let wrapper = div()
+                        .flex()
+                        .items_center()
+                        .min_w_0()
+                        .when(slack_style, |el| el.w_full());
+                    let wrapper = if bar_on_left {
+                        wrapper.child(anchor).child(bubble)
+                    } else {
+                        wrapper.child(bubble).child(anchor)
+                    };
+                    wrapper.into_any_element()
+                } else {
+                    inside_bar = Some(reaction_bar);
+                    bubble.into_any_element()
+                };
                 let mut bubble_column = div()
                     .flex()
                     .flex_col()
@@ -3304,7 +3355,7 @@ impl PostboxShell {
                             .when(message.from_me, |el| el.items_end())
                             .when(!message.from_me, |el| el.items_start())
                     })
-                    .child(bubble);
+                    .child(bubble_slot);
                 if let Some(chips) = self.render_reaction_chips(message, &p, ix, id_prefix, &shell)
                 {
                     bubble_column = bubble_column.child(chips);
@@ -3333,38 +3384,26 @@ impl PostboxShell {
                     .flex()
                     .when(!slack_style && message.from_me, |el| el.justify_end())
                     .when(slack_style || !message.from_me, |el| el.justify_start());
-                if message.deleted {
-                    row = row.child(bubble_column);
-                } else if beside_bubble {
-                    let anchor = div()
-                        .relative()
-                        .w(px(0.0))
-                        .h(px(0.0))
-                        .flex_shrink_0()
-                        .child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .when(message.from_me, |el| el.right(px(8.0)))
-                                .when(!message.from_me, |el| el.left(px(8.0)))
-                                .child(reaction_bar),
-                        );
-                    row = if message.from_me {
-                        row.child(anchor).child(bubble_column)
-                    } else {
-                        row.child(bubble_column).child(anchor)
-                    };
-                } else {
-                    row = row.child(bubble_column).child(
-                        reaction_bar
-                            .absolute()
-                            .top(px(top_pt))
-                            // Flush with the bubble, which sits on the row's own 16px padding
-                            // in the centred column and on the 20px gutter in the thread panel.
-                            .when(slack_style && narrow, |el| {
-                                el.right(px(TIMELINE_ROW_INSET_PX))
+                row = row.child(bubble_column);
+                if let Some(bar) = inside_bar.filter(|_| !message.deleted) {
+                    // Flush with the bubble, which sits on the row's own 16px padding in the
+                    // centred column and on the 20px gutter in the thread panel.
+                    let slack_right = if narrow { TIMELINE_ROW_INSET_PX } else { 16.0 };
+                    row = row.child(
+                        bar.absolute()
+                            // A Slack row has no margin to spare here: the bar floats as an
+                            // opaque pill on the row's top edge, clear of the timestamp.
+                            .when(slack_style, |el| {
+                                el.top(px((top_pt - 10.0).max(0.0)))
+                                    .right(px(slack_right))
+                                    .px_0p5()
+                                    .rounded(px(RADIUS_CHIP_PX))
+                                    .bg(rgb(p.popover))
+                                    .border_1()
+                                    .border_color(rgb(p.border))
+                                    .shadow_sm()
                             })
-                            .when(slack_style && !narrow, |el| el.right(px(16.0)))
+                            .when(!slack_style, |el| el.top(px(top_pt)))
                             .when(!slack_style && message.from_me, |el| el.left(px(16.0)))
                             .when(!slack_style && !message.from_me, |el| el.right(px(16.0))),
                     );
@@ -8747,9 +8786,25 @@ mod desktop_tests {
                     assert!(left >= pane_left && right <= pane_right);
                     let (react_left, react_right, _) = edges(window, "msg-react-bar-2");
                     assert!(react_left >= pane_left && react_right <= pane_right);
-                    if slack_style {
+                    let pane = pane_right - pane_left;
+                    let outside = if slack_style {
+                        pane >= SLACK_BAR_OUTSIDE_MIN_PANE_PX
+                    } else {
+                        pane >= CHAT_COLUMN_MAX_WIDTH_PX
+                    };
+                    // Both layouts run: inside the row at 1200px, beside the message at 1600px.
+                    assert_eq!(outside, width > 1500.0);
+                    if slack_style && outside {
+                        // Beside the message on its right, never over its top-right corner.
+                        let (_, own_bubble_right, _) = edges(window, "msg-bubble-2");
+                        assert!(
+                            left >= bubble_right,
+                            "bar at {left}px overlaps the message ending at {bubble_right}px"
+                        );
+                        assert!(react_left >= own_bubble_right);
+                    } else if slack_style {
                         assert!((right - bubble_right).abs() < 1.5);
-                    } else if pane_right - pane_left >= CHAT_COLUMN_MAX_WIDTH_PX {
+                    } else if outside {
                         let (bubble_left, _, _) = edges(window, "msg-bubble-2");
                         assert!((left - bubble_right - 8.0).abs() < 1.5);
                         assert!((bubble_left - react_right - 8.0).abs() < 1.5);
@@ -8760,7 +8815,17 @@ mod desktop_tests {
                     }
                     let bar = window.find("msg-react-bar-1").bounds();
                     let bubble = window.find("msg-bubble-1").bounds();
-                    assert!((f32::from(bar.top()) - f32::from(bubble.top())).abs() < 1.5);
+                    let (bar_top, bubble_top) = (f32::from(bar.top()), f32::from(bubble.top()));
+                    if outside {
+                        // Vertically centred on the message.
+                        let bar_mid = f32::from(bar.center().y);
+                        assert!((bar_mid - f32::from(bubble.center().y)).abs() < 1.5);
+                    } else if slack_style {
+                        // Lifted onto the row's top edge, clear of the text.
+                        assert!(bar_top <= bubble_top);
+                    } else {
+                        assert!((bar_top - bubble_top).abs() < 1.5);
+                    }
                     let before = window.find("msg-bubble-1").bounds();
                     window.hover("msg-bubble-1", cx);
                     window.render_frame(cx);
@@ -8773,14 +8838,16 @@ mod desktop_tests {
                 cx.update_window(handle.into(), |_, window, cx| {
                     window.render_frame(cx);
                     let card = window.find("emoji-picker-card").bounds();
-                    for qix in 0..postbox_media::emoji::QUICK_REACTIONS.len() {
-                        let quick = window
-                            .find(SharedString::from(format!("emoji-picker-quick-{qix}")))
+                    let grid = window.find("emoji-picker-scroll").bounds();
+                    for cell_ix in 0..postbox_media::emoji::EMOJI_GRID_COLUMNS {
+                        let cell = window
+                            .find(SharedString::from(format!("emoji-cell-{cell_ix}")))
                             .bounds();
-                        assert!(quick.left() >= card.left() && quick.right() <= card.right());
-                        assert!(quick.top() >= card.top() && quick.bottom() <= card.bottom());
+                        assert!(cell.left() >= card.left() && cell.right() <= card.right());
+                        assert!(cell.top() >= grid.top() && cell.bottom() <= grid.bottom());
                     }
-                    window.click("emoji-picker-quick-0", cx);
+                    // The first Recent cell is 👍, from the defaults or the last pick.
+                    window.click("emoji-cell-0", cx);
                 })
                 .unwrap();
                 cx.run_until_parked();
@@ -9048,7 +9115,7 @@ mod desktop_tests {
 
     #[gpui_kit::test]
     fn composer_emoji_button_categories_selection_and_close_work(cx: &mut TestAppContext) {
-        use postbox_media::emoji::EmojiPickerMode;
+        use postbox_media::emoji::{EmojiCategory, EmojiPickerMode};
 
         let (handle, shell) = open_shell_with_ctx(cx, seeded_launch_ctx());
         cx.update_window(handle.into(), |_, window, cx| {
@@ -9066,7 +9133,6 @@ mod desktop_tests {
                 shell.read(cx).vm.emoji_picker().unwrap().mode,
                 EmojiPickerMode::InsertIntoComposer { .. }
             ));
-            assert!(window.try_find("emoji-picker-quick-0").is_none());
             window.click("emoji-picker-close-btn", cx);
         })
         .unwrap();
@@ -9080,17 +9146,24 @@ mod desktop_tests {
         })
         .unwrap();
         cx.run_until_parked();
-        for (category, query) in [
-            ("smileys", "face"),
-            ("hands", "hand"),
-            ("hearts", "heart"),
-            ("party", "event"),
-            ("objects", "tool"),
-            ("recents", ""),
-        ] {
+        // A search first, so the tabs must clear it.
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                this.vm.set_emoji_picker_query("pizza");
+                this.sync_after_vm_change(window, cx);
+                assert_eq!(this.emoji_search_input.read(cx).value().as_ref(), "pizza");
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("emoji-cell-0").is_some());
+        })
+        .unwrap();
+        // Every tab shows its own emoji without typing a word into the search box. Recent comes
+        // last, so the first cell below is 👍.
+        for category in EmojiCategory::ALL.into_iter().rev() {
             cx.update_window(handle.into(), |_, window, cx| {
                 window.render_frame(cx);
-                window.click(SharedString::from(format!("emoji-category-{category}")), cx);
+                let tab = SharedString::from(format!("emoji-category-{}", category.id_slug()));
+                window.click(tab, cx);
             })
             .unwrap();
             cx.run_until_parked();
@@ -9098,8 +9171,9 @@ mod desktop_tests {
                 window.render_frame(cx);
                 let this = shell.read(cx);
                 let picker = this.vm.emoji_picker().unwrap();
-                assert_eq!(picker.query, query);
-                assert_eq!(this.emoji_search_input.read(cx).value().as_ref(), query);
+                assert_eq!(picker.active_category, category);
+                assert_eq!(picker.query, "");
+                assert_eq!(this.emoji_search_input.read(cx).value().as_ref(), "");
                 assert!(picker.matches.len() >= 16);
                 assert!(window.try_find("emoji-cell-0").is_some());
                 assert!(window.try_find("emoji-picker-footer").is_some());
@@ -9598,6 +9672,7 @@ mod desktop_tests {
                     chat: alice_key.clone(),
                     msg_id: "m1".into(),
                     emoji: "👍".into(),
+                    remove: false,
                     ok: false,
                     http_status: Some(503),
                 });
@@ -9628,6 +9703,7 @@ mod desktop_tests {
                     chat: alice_key.clone(),
                     msg_id: "m1".into(),
                     emoji: "👍".into(),
+                    remove: false,
                     ok: true,
                     http_status: Some(200),
                 });
@@ -14533,7 +14609,12 @@ mod desktop_tests {
             assert!(react_left >= panel_left && react_right <= panel_right);
             let before = window.find("thread-bubble-1").bounds();
             let bar = window.find("thread-react-bar-1").bounds();
-            assert!((f32::from(bar.top()) - f32::from(before.top())).abs() < 1.5);
+            let bar_top = f32::from(bar.top());
+            let bubble_top = f32::from(before.top());
+            assert!(
+                bar_top <= bubble_top + 1.5 && bar_top >= bubble_top - 12.0,
+                "thread hover pill at {bar_top}px vs bubble top {bubble_top}px"
+            );
             window.hover("thread-bubble-1", cx);
             window.render_frame(cx);
             assert_eq!(window.find("thread-bubble-1").bounds(), before);

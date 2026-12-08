@@ -3338,16 +3338,26 @@ mod tests {
         assert_eq!(marker.status, "none");
         assert_eq!(marker.checked_at, 2000);
 
-        // emoji recents persistence + dedup + cap 8
+        // emoji recents persistence + dedup
         let recents: Vec<String> = ["🔥", "👍", "🔥", "😂", "❤️", "😮", "😢", "🙏", "🎉", "🚀"]
             .into_iter()
             .map(str::to_owned)
             .collect();
         store.save_emoji_recents(&recents).unwrap();
         let loaded = store.load_emoji_recents().unwrap();
-        assert_eq!(loaded.len(), 8);
+        assert_eq!(loaded.len(), 9);
         assert_eq!(loaded[0], "🔥");
         assert_eq!(loaded[1], "👍");
+
+        // Sixteen recents (two picker rows) persist and reload in order; extras drop off the end.
+        let sixteen: Vec<String> = "🔥 👍 😂 ❤️ 😮 😢 🙏 🎉 🚀 👀 ✅ 💯 🙌 👏 🤔 😍 🍕 ⚽"
+            .split(' ')
+            .map(str::to_owned)
+            .collect();
+        store.save_emoji_recents(&sixteen).unwrap();
+        let reloaded = store.load_emoji_recents().unwrap();
+        assert_eq!(reloaded.len(), media::MAX_SAVED_EMOJI_RECENTS);
+        assert_eq!(reloaded, sixteen[..media::MAX_SAVED_EMOJI_RECENTS].to_vec());
 
         // file_size + update_message_reactions
         let msg = Message {

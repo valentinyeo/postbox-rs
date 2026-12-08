@@ -4,6 +4,8 @@ use rusqlite::{OptionalExtension, params};
 use std::collections::HashMap;
 
 pub const SETTING_EMOJI_RECENTS: &str = "ui.emoji_recents";
+/// Two picker rows of recently used emoji, most recent first.
+pub const MAX_SAVED_EMOJI_RECENTS: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaCacheEntry {
@@ -234,7 +236,7 @@ impl Store {
             let trimmed = part.trim();
             if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
                 out.push(trimmed.to_owned());
-                if out.len() >= 8 {
+                if out.len() >= MAX_SAVED_EMOJI_RECENTS {
                     break;
                 }
             }
@@ -243,12 +245,12 @@ impl Store {
     }
 
     pub fn save_emoji_recents(&self, recents: &[String]) -> Result<(), StoreError> {
-        let mut dedup: Vec<&str> = Vec::with_capacity(8);
+        let mut dedup: Vec<&str> = Vec::with_capacity(MAX_SAVED_EMOJI_RECENTS);
         for item in recents {
             let trimmed = item.trim();
             if !trimmed.is_empty() && !dedup.contains(&trimmed) {
                 dedup.push(trimmed);
-                if dedup.len() >= 8 {
+                if dedup.len() >= MAX_SAVED_EMOJI_RECENTS {
                     break;
                 }
             }

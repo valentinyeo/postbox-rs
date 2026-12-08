@@ -649,17 +649,17 @@ impl PostboxViewModel {
                 chat,
                 msg_id,
                 emoji,
+                remove,
                 ok,
                 http_status,
             } => {
-                self.settle_reaction_event(
-                    &chat,
-                    &msg_id,
-                    &emoji,
-                    ok,
-                    http_status,
-                    now_epoch_millis() as u64,
-                );
+                let attempt = postbox_media::emoji::ReactionAttempt {
+                    chat: &chat,
+                    msg_id: &msg_id,
+                    emoji: &emoji,
+                    remove,
+                };
+                self.settle_reaction_attempt(attempt, ok, http_status, now_epoch_millis() as u64);
                 0
             }
             SyncEvent::UnfurlReady { target, card } => {
@@ -2355,11 +2355,7 @@ impl PostboxViewModel {
             if pending.chat == chat_key
                 && let Some(msg) = thread_msgs.iter_mut().find(|m| m.msg_id == pending.msg_id)
             {
-                msg.reactions = postbox_media::emoji::apply_optimistic_reaction(
-                    &msg.reactions,
-                    &pending.emoji,
-                    pending.preserve_chip,
-                );
+                msg.reactions = pending.apply_to(&msg.reactions);
             }
         }
         let outbox = self

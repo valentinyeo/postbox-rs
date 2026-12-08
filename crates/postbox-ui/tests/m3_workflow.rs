@@ -4,6 +4,7 @@ use postbox_core::{
 };
 use postbox_keymap::{Action, Keymap};
 use postbox_media::drain::MediaItemStatus;
+use postbox_media::emoji::{EmojiCatalog, EmojiCategory, ReactionAttempt};
 use postbox_media::giphy::{GiphyItem, GiphyPage, GiphyRendition, GiphyStatus};
 use postbox_media::paste::{PasteStageResult, encode_png};
 use postbox_media::unfurl::{UnfurlCard, UnfurlProvider, classify_url};
@@ -418,6 +419,7 @@ fn reaction_picker_chips_wa_double_click_shortcodes_mentions_lightbox_unfurl_and
         chat: chat.key.clone(),
         msg_id: "img2".into(),
         emoji: "🔥".into(),
+        remove: false,
         ok: false,
         http_status: Some(409),
     });
@@ -795,16 +797,17 @@ fn m3_regression_slack_thread_panel_immediate_reaction_and_terminal_rollback() {
             from_me: true,
         },
     ];
+    // Slack: clicking someone else's 😂 adds you to it and keeps your ❤️.
     let expected_optimistic = vec![
         Reaction {
             emoji: "😂".into(),
-            count: 2,
+            count: 3,
             from_me: true,
         },
         Reaction {
             emoji: "❤️".into(),
             count: 1,
-            from_me: false,
+            from_me: true,
         },
     ];
 
@@ -1034,7 +1037,7 @@ fn m3_regression_b1_interleaved_messages_updated_confirmed_and_409_preserve_thre
     assert!(vm.select_chat_key(&chat.key));
     assert!(vm.open_thread("m_root"));
 
-    // Case A: preserve_chip = false -> interleaved stale MessagesUpdated -> Confirmed (HTTP 200)
+    // Case A: interleaved stale MessagesUpdated -> Confirmed (HTTP 200)
     assert!(vm.react_to_message_with_chip(&chat.key, "m_reply", "🔥", false));
     let expected_reply = vec![
         Reaction {
@@ -1080,7 +1083,7 @@ fn m3_regression_b1_interleaved_messages_updated_confirmed_and_409_preserve_thre
         "Confirmed after interleaved MessagesUpdated",
     );
 
-    // Case B: preserve_chip = false -> interleaved stale MessagesUpdated -> UnknownDelivery409
+    // Case B: interleaved stale MessagesUpdated -> UnknownDelivery409
     assert!(vm.react_to_message_with_chip(&chat.key, "m_root", "👍", false));
     let expected_root = vec![Reaction {
         emoji: "👍".into(),
@@ -1153,11 +1156,11 @@ fn m3_regression_b1_interleaved_messages_updated_during_retry_backoff_preserves_
     assert!(vm.select_chat_key(&chat.key));
     assert!(vm.open_thread("m_root"));
 
-    // Click existing chip "😂" (preserve_chip = true)
+    // Click someone else's chip "😂": you join it
     assert!(vm.click_reaction_chip("m_reply", 0));
     let expected = vec![Reaction {
         emoji: "😂".into(),
-        count: 1,
+        count: 2,
         from_me: true,
     }];
     assert_thread_reaction_consistent(&vm, &chat.key, "m_reply", &expected, "chip click");
@@ -1293,7 +1296,7 @@ fn m3_regression_b1_cross_chat_settlement_after_interleaved_messages_updated_per
     // Queue 3 pending reactions in chat_s
     assert!(vm.react_to_message_with_chip(&chat_s.key, "m1", "🔥", false));
     assert!(vm.react_to_message_with_chip(&chat_s.key, "m2", "👍", false));
-    assert!(vm.click_reaction_chip("m3", 0)); // preserve_chip = true, emoji = "😂"
+    assert!(vm.click_reaction_chip("m3", 0)); // joins someone else's "😂"
 
     // Switch to chat_w so chat_s messages are no longer in vm.messages()
     assert!(vm.select_chat_key(&chat_w.key));
@@ -1405,11 +1408,12 @@ fn m3_regression_b1_cross_chat_settlement_after_interleaved_messages_updated_per
 #[test]
 fn m3_regression_o1_superseding_chip_click_with_ctrl_r_uses_baseline_without_count_drift() {
     let mut store = Store::open_in_memory().unwrap();
+    // One reaction per person (WhatsApp): a new reaction replaces yours.
     let chat = mk_chat(
-        Provider::Slack,
-        "T1",
-        "slack:T1:C1",
-        "General",
+        Provider::Whatsapp,
+        "main",
+        "group@g.us",
+        "Group",
         "2026-11-26T12:05:00Z",
     );
     store.upsert_chat(&chat, 1000).unwrap();
@@ -1451,23 +1455,16 @@ fn m3_regression_o1_superseding_chip_click_with_ctrl_r_uses_baseline_without_cou
     assert!(vm.select_chat_key(&chat.key));
     assert!(vm.open_thread("m_root"));
 
-    // 1. Click chip "😂" (preserve_chip = true) -> counts stay 2 & 1, from_me flips
+    // 1. Click someone else's chip "😂" -> you move from ❤️ to 😂
     assert!(vm.click_reaction_chip("m_reply", 0));
-    let after_chip = vec![
-        Reaction {
-            emoji: "😂".into(),
-            count: 2,
-            from_me: true,
-        },
-        Reaction {
-            emoji: "❤️".into(),
-            count: 1,
-            from_me: false,
-        },
-    ];
+    let after_chip = vec![Reaction {
+        emoji: "😂".into(),
+        count: 3,
+        from_me: true,
+    }];
     assert_thread_reaction_consistent(&vm, &chat.key, "m_reply", &after_chip, "after chip click");
 
-    // 2. Before settlement, supersede with "❤️" via Ctrl+R (preserve_chip = false):
+    // 2. Before settlement, supersede with "❤️" via Ctrl+R:
     //    MUST compute against original baseline [😂 2 false, ❤️ 1 true] -> [😂 2 false, ❤️ 1 true],
     //    NOT drifting to [😂 1 false, ❤️ 2 true]!
     assert!(vm.react_to_message_with_chip(&chat.key, "m_reply", "❤️", false));
@@ -1490,7 +1487,7 @@ fn m3_regression_o1_superseding_chip_click_with_ctrl_r_uses_baseline_without_cou
         "after stale settlement ignored",
     );
 
-    // 3. Supersede again with a new emoji "🔥" (preserve_chip = false):
+    // 3. Supersede again with a new emoji "🔥":
     //    Computed against original baseline [😂 2 false, ❤️ 1 true] -> [😂 2 false, 🔥 1 true]
     assert!(vm.react_to_message_with_chip(&chat.key, "m_reply", "🔥", false));
     let expected_fire = vec![
@@ -2493,4 +2490,195 @@ fn multi_media_message_queues_auto_and_explicit_downloads_and_opens_lightbox_on_
         lb.current().map(|item| item.msg_id.as_str()),
         Some("1700.5")
     );
+}
+
+fn chip(emoji: &str, count: u32, from_me: bool) -> Reaction {
+    Reaction {
+        emoji: emoji.into(),
+        count,
+        from_me,
+    }
+}
+
+fn reactions_of(vm: &PostboxViewModel, msg_id: &str) -> Vec<Reaction> {
+    let msg = vm.messages().iter().find(|m| m.msg_id == msg_id).unwrap();
+    msg.reactions.clone()
+}
+
+#[test]
+fn slack_chip_click_removes_your_reaction_and_joins_others_without_dropping_yours() {
+    let mut store = Store::open_in_memory().unwrap();
+    let chat = mk_chat(
+        Provider::Slack,
+        "T1",
+        "slack:T1:C1",
+        "General",
+        "2026-11-26T12:05:00Z",
+    );
+    store.upsert_chat(&chat, 1000).unwrap();
+    let mut msg = mk_media_msg(
+        &chat.key,
+        "m1",
+        false,
+        "2026-11-26T12:00:00Z",
+        "Ship it",
+        None,
+    );
+    msg.reactions = vec![
+        chip("👍", 1, true),
+        chip("🎉", 2, true),
+        chip("😂", 1, false),
+    ];
+    store.upsert_message(&msg).unwrap();
+    let mut vm = PostboxViewModel::new(store, Keymap::postbox_defaults(), "0.1.0");
+    assert!(vm.select_chat_key(&chat.key));
+    vm.take_emitted_sync_commands();
+
+    // Your own 👍 comes off entirely, and the Hub is told which emoji to remove.
+    assert!(vm.click_reaction_chip("m1", 0));
+    assert_eq!(
+        reactions_of(&vm, "m1"),
+        vec![chip("🎉", 2, true), chip("😂", 1, false)]
+    );
+    let cmds = vm.take_emitted_sync_commands();
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        SyncCommand::ReactToMessage { emoji, remove: true, .. } if emoji == "👍"
+    )));
+
+    // Someone else's 😂 gets yours added, and your 🎉 stays.
+    assert!(vm.click_reaction_chip("m1", 1));
+    assert_eq!(
+        reactions_of(&vm, "m1"),
+        vec![chip("🎉", 2, true), chip("😂", 2, true)]
+    );
+    let cmds = vm.take_emitted_sync_commands();
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        SyncCommand::ReactToMessage { emoji, remove: false, .. } if emoji == "😂"
+    )));
+
+    // Both settle on their own: the removal first, then the add.
+    let removal = ReactionAttempt {
+        chat: &chat.key,
+        msg_id: "m1",
+        emoji: "👍",
+        remove: true,
+    };
+    vm.settle_reaction_attempt(removal, true, Some(200), 1_000);
+    assert_eq!(vm.status_notice(), Some("Reaction removed"));
+    assert!(vm.is_reaction_pending(&chat.key, "m1"));
+    vm.settle_reaction_event(&chat.key, "m1", "😂", true, Some(200), 1_100);
+    assert!(!vm.is_reaction_pending(&chat.key, "m1"));
+    assert_eq!(
+        vm.store()
+            .get_message_reactions(&chat.key, "m1")
+            .unwrap()
+            .unwrap(),
+        vec![chip("🎉", 2, true), chip("😂", 2, true)]
+    );
+
+    // Your 🎉 that someone else shares drops to their count.
+    assert!(vm.click_reaction_chip("m1", 0));
+    assert_eq!(
+        reactions_of(&vm, "m1"),
+        vec![chip("🎉", 1, false), chip("😂", 2, true)]
+    );
+}
+
+#[test]
+fn whatsapp_chip_click_removes_with_an_empty_emoji_and_swaps_to_others() {
+    let mut store = Store::open_in_memory().unwrap();
+    let chat = mk_chat(
+        Provider::Whatsapp,
+        "main",
+        "a@s.whatsapp.net",
+        "Alice",
+        "2026-11-26T10:05:00Z",
+    );
+    store.upsert_chat(&chat, 1000).unwrap();
+    let mut msg = mk_media_msg(
+        &chat.key,
+        "m1",
+        false,
+        "2026-11-26T10:00:00Z",
+        "Lunch?",
+        None,
+    );
+    msg.reactions = vec![chip("❤️", 1, true), chip("😂", 1, false)];
+    store.upsert_message(&msg).unwrap();
+    let mut vm = PostboxViewModel::new(store, Keymap::postbox_defaults(), "0.1.0");
+    assert!(vm.select_chat_key(&chat.key));
+    vm.take_emitted_sync_commands();
+
+    assert!(vm.click_reaction_chip("m1", 0));
+    assert_eq!(reactions_of(&vm, "m1"), vec![chip("😂", 1, false)]);
+    let cmds = vm.take_emitted_sync_commands();
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        SyncCommand::ReactToMessage { emoji, remove: false, .. } if emoji.is_empty()
+    )));
+
+    assert!(vm.click_reaction_chip("m1", 0));
+    assert_eq!(reactions_of(&vm, "m1"), vec![chip("😂", 2, true)]);
+}
+
+#[test]
+fn picked_emoji_is_saved_and_comes_first_when_the_picker_reopens_and_after_restart() {
+    let mut store = Store::open_in_memory().unwrap();
+    let chat = mk_chat(
+        Provider::Whatsapp,
+        "main",
+        "a@s.whatsapp.net",
+        "Alice",
+        "2026-11-26T10:05:00Z",
+    );
+    store.upsert_chat(&chat, 1000).unwrap();
+    store
+        .upsert_message(&mk_media_msg(
+            &chat.key,
+            "m1",
+            false,
+            "2026-11-26T10:00:00Z",
+            "Dinner?",
+            None,
+        ))
+        .unwrap();
+    let mut vm = PostboxViewModel::new(store, Keymap::postbox_defaults(), "0.1.0");
+    assert!(vm.select_chat_key(&chat.key));
+    let catalog = EmojiCatalog::global();
+
+    assert!(vm.open_reaction_picker_for_message(&chat.key, "m1"));
+    vm.set_emoji_picker_query("pizza");
+    let pizza = vm.emoji_picker().unwrap().selected_entry().unwrap().emoji;
+    assert!(vm.activate_emoji_picker());
+    assert_eq!(vm.store().load_emoji_recents().unwrap()[0], pizza);
+
+    assert!(vm.open_insert_emoji_picker());
+    let picker = vm.emoji_picker().unwrap();
+    assert_eq!(picker.active_category, EmojiCategory::Recent);
+    assert_eq!(picker.query, "");
+    assert_eq!(catalog.get(picker.matches[0]).unwrap().emoji, pizza);
+
+    // A tab switch never types into the search box.
+    vm.set_emoji_picker_category(EmojiCategory::Food);
+    let picker = vm.emoji_picker().unwrap();
+    assert_eq!(picker.query, "");
+    assert_eq!(
+        picker.matches,
+        catalog.category_indices(EmojiCategory::Food)
+    );
+    vm.close_emoji_picker();
+
+    // After a restart the saved recents load on the first open, including a heart saved
+    // without its presentation selector.
+    let restarted = Store::open_in_memory().unwrap();
+    restarted
+        .save_emoji_recents(&[pizza.to_owned(), "❤".to_owned()])
+        .unwrap();
+    let mut vm = PostboxViewModel::new(restarted, Keymap::postbox_defaults(), "0.1.0");
+    assert!(vm.open_insert_emoji_picker());
+    let picker = vm.emoji_picker().unwrap();
+    assert_eq!(catalog.get(picker.matches[0]).unwrap().emoji, pizza);
+    assert_eq!(catalog.get(picker.matches[1]).unwrap().emoji, "❤️");
 }

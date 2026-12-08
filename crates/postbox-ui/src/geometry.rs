@@ -11,6 +11,10 @@ pub const TYPE_LABEL_PX: f32 = 11.0;
 /// Inline voice-note transcripts: smaller than chat message text, still easy to read.
 pub const TYPE_TRANSCRIPT_PX: f32 = 12.0;
 const _: () = assert!(TYPE_TRANSCRIPT_PX < crate::BASE_FONT_PX);
+/// Every emoji inside the chat: reaction chips, custom Slack emoji images and shortcode rows.
+pub const EMOJI_INLINE_PX: f32 = 16.0;
+/// Every emoji cell of the emoji picker, recents and category grids alike.
+pub const EMOJI_PICKER_GLYPH_PX: f32 = 22.0;
 
 pub const SIDEBAR_WIDTH_PX: f32 = 300.0;
 pub const VIEW_RAIL_WIDTH_PX: f32 = 52.0;

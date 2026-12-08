@@ -91,7 +91,12 @@ pub(crate) fn fold_hub_messages_and_reactions(
     }
 
     reaction_rows.sort_by_key(|m| (m.ts.as_str(), m.msg_id.as_str()));
-    let mut active = BTreeMap::new();
+    // Slack lets one person hold several reactions on a message, so each emoji is its own slot
+    // there. The other providers keep one reaction per person.
+    let slack = chat.provider == Provider::Slack;
+    let mut active: BTreeMap<(&str, &str, &str), (String, bool)> = BTreeMap::new();
+    // Messages with rows of your own: those rows, not the inline counts, say what is yours.
+    let mut your_rows: HashSet<&str> = HashSet::new();
     let mut reactions_by_target_id: BTreeMap<String, Vec<postbox_core::Reaction>> = BTreeMap::new();
     for msg in reaction_rows {
         let target_id = msg.reaction_to_id.as_str();
@@ -106,14 +111,21 @@ pub(crate) fn fold_hub_messages_and_reactions(
         reactions_by_target_id
             .entry(target_id.to_owned())
             .or_default();
+        if msg.from_me {
+            your_rows.insert(target_id);
+        }
         let emoji = msg.reaction_emoji.trim();
         if emoji.is_empty() {
-            active.remove(&(target_id, sender_key));
+            active.retain(|&(target, sender, _), _| target != target_id || sender != sender_key);
         } else {
-            active.insert((target_id, sender_key), (emoji.to_owned(), msg.from_me));
+            let slot = if slack { emoji } else { "" };
+            active.insert(
+                (target_id, sender_key, slot),
+                (emoji.to_owned(), msg.from_me),
+            );
         }
     }
-    for ((target_id, _), (emoji, from_me)) in active {
+    for ((target_id, _, _), (emoji, from_me)) in active {
         let reactions = reactions_by_target_id
             .entry(target_id.to_owned())
             .or_default();
@@ -133,11 +145,51 @@ pub(crate) fn fold_hub_messages_and_reactions(
     }
     for msg in &mut core_msgs {
         if let Some(reactions) = reactions_by_target_id.remove(&msg.msg_id) {
-            // Slack supplies both inline counts and per-user rows for the same reactions.
-            msg.reactions = reactions;
+            let yours_folded = your_rows.contains(msg.msg_id.as_str());
+            msg.reactions = if slack {
+                merge_slack_reactions(&msg.reactions, reactions, yours_folded)
+            } else {
+                reactions
+            };
         }
     }
     (core_msgs, reaction_row_ids, reactions_by_target_id)
+}
+
+/// Slack supplies both inline counts (with your own `from_me`) and per-user rows for the same
+/// reactions. Each chip keeps the larger count, so nothing is counted twice. Your highlight
+/// comes from the inline chips only until rows of your own arrive (`yours_folded`): after
+/// that, an inline chip that still counts you on an emoji they do not is from before you
+/// took it off.
+fn merge_slack_reactions(
+    inline: &[postbox_core::Reaction],
+    folded: Vec<postbox_core::Reaction>,
+    yours_folded: bool,
+) -> Vec<postbox_core::Reaction> {
+    let mut merged = folded;
+    for chip in inline {
+        let slot = merged.iter_mut().find(|r| r.emoji == chip.emoji);
+        let folded_mine = slot.as_ref().is_some_and(|r| r.from_me);
+        let stale_you = yours_folded && chip.from_me && !folded_mine;
+        let count = if stale_you {
+            chip.count.saturating_sub(1)
+        } else {
+            chip.count
+        };
+        let from_me = chip.from_me && !stale_you;
+        if let Some(slot) = slot {
+            slot.count = slot.count.max(count);
+            slot.from_me |= from_me;
+        } else if count > 0 {
+            merged.push(postbox_core::Reaction {
+                emoji: chip.emoji.clone(),
+                count,
+                from_me,
+            });
+        }
+    }
+    merged.sort_by(|a, b| a.emoji.cmp(&b.emoji));
+    merged
 }
 
 pub(crate) fn sse_event_provider(ev: &SseEvent) -> Option<Provider> {
@@ -337,6 +389,7 @@ enum BackgroundTaskResult {
         chat: ChatKey,
         msg_id: String,
         emoji: String,
+        remove: bool,
         result: Result<SendReply, HubError>,
     },
     OutboxSendDone {
@@ -1145,16 +1198,27 @@ impl SyncEngine {
                 chat,
                 msg_id,
                 emoji,
+                remove,
                 client_id,
             } => {
                 let client = Arc::clone(&self.client);
                 let bg_tx = self.bg_tx.clone();
+                // Only Slack names the emoji it takes off. The other providers remove a reaction
+                // with an empty emoji, so a removal is sent that way.
+                let (wire_emoji, wire_remove) = if remove && chat.provider != Provider::Slack {
+                    (String::new(), false)
+                } else {
+                    (emoji.clone(), remove)
+                };
                 tokio::spawn(async move {
-                    let result = client.react(&chat.id, &msg_id, &emoji, &client_id).await;
+                    let result = client
+                        .react_with_remove(&chat.id, &msg_id, &wire_emoji, wire_remove, &client_id)
+                        .await;
                     let _ = bg_tx.send(BackgroundTaskResult::ReactionDone {
                         chat,
                         msg_id,
                         emoji,
+                        remove,
                         result,
                     });
                 });
@@ -1746,6 +1810,7 @@ impl SyncEngine {
                 chat,
                 msg_id,
                 emoji,
+                remove,
                 result,
             } => {
                 let (ok, http_status) = match result {
@@ -1757,6 +1822,7 @@ impl SyncEngine {
                     chat,
                     msg_id,
                     emoji,
+                    remove,
                     ok,
                     http_status,
                 });
@@ -3092,6 +3158,63 @@ mod tests {
         );
         assert_eq!(ids, vec!["reaction:aaa", "reaction:bbb"]);
         assert!(orphans.is_empty());
+    }
+
+    #[test]
+    fn slack_fold_keeps_several_reactions_per_person_and_inline_from_me() {
+        let chat = ChatKey::new(Provider::Slack, "T1", "slack:T1:C1");
+        let hub_msgs = postbox_hub::normalize_messages(
+            r#"[
+                {"MsgID":"m1","ChatJID":"slack:T1:C1","Text":"Hello","reactions":[{"name":"thumbsup","count":1,"from_me":true},{"name":"tada","count":2}]},
+                {"MsgID":"reaction:a","ChatJID":"slack:T1:C1","SenderJID":"U1","Timestamp":"2026-11-26T10:01:00Z","ReactionToID":"m1","ReactionEmoji":"🎉"},
+                {"MsgID":"reaction:b","ChatJID":"slack:T1:C1","SenderJID":"U1","Timestamp":"2026-11-26T10:02:00Z","ReactionToID":"m1","ReactionEmoji":"😂"},
+                {"MsgID":"reaction:c","ChatJID":"slack:T1:C1","SenderJID":"U2","Timestamp":"2026-11-26T10:03:00Z","ReactionToID":"m1","ReactionEmoji":"🎉"}
+            ]"#,
+            &chat.id,
+        ).unwrap();
+        let (messages, _, _) = fold_hub_messages_and_reactions(&hub_msgs, &chat, true);
+        let mut expected = vec![
+            postbox_core::Reaction {
+                emoji: "👍".into(),
+                count: 1,
+                from_me: true,
+            },
+            postbox_core::Reaction {
+                emoji: "🎉".into(),
+                count: 2,
+                from_me: false,
+            },
+            postbox_core::Reaction {
+                emoji: "😂".into(),
+                count: 1,
+                from_me: false,
+            },
+        ];
+        expected.sort_by(|a, b| a.emoji.cmp(&b.emoji));
+        assert_eq!(messages[0].reactions, expected);
+    }
+
+    #[test]
+    fn slack_fold_trusts_your_removal_row_over_a_stale_inline_count() {
+        let chat = ChatKey::new(Provider::Slack, "T1", "slack:T1:C1");
+        let hub_msgs = postbox_hub::normalize_messages(
+            r#"[
+                {"MsgID":"m1","ChatJID":"slack:T1:C1","Text":"Hello","reactions":[{"name":"thumbsup","count":2,"from_me":true}]},
+                {"MsgID":"reaction:a","ChatJID":"slack:T1:C1","SenderJID":"U1","Timestamp":"2026-11-26T10:01:00Z","ReactionToID":"m1","ReactionEmoji":"👍"},
+                {"MsgID":"reaction:b","ChatJID":"slack:T1:C1","FromMe":true,"Timestamp":"2026-11-26T10:02:00Z","ReactionToID":"m1","ReactionEmoji":"👍"},
+                {"MsgID":"reaction:c","ChatJID":"slack:T1:C1","FromMe":true,"Timestamp":"2026-11-26T10:03:00Z","ReactionToID":"m1","ReactionEmoji":""}
+            ]"#,
+            &chat.id,
+        ).unwrap();
+        let (messages, _, _) = fold_hub_messages_and_reactions(&hub_msgs, &chat, true);
+        assert_eq!(
+            messages[0].reactions,
+            vec![postbox_core::Reaction {
+                emoji: "👍".into(),
+                count: 1,
+                from_me: false,
+            }]
+        );
     }
 
     #[tokio::test]
@@ -5577,6 +5700,7 @@ mod tests {
                         chat: chat.clone(),
                         msg_id: "m0".into(),
                         emoji: "👍".into(),
+                        remove: false,
                         client_id: "cid_react".into(),
                     })
                     .await

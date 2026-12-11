@@ -1,4 +1,5 @@
 use postbox_core::ChatKey;
+use postbox_core::voice::VoiceSpeakerContext;
 
 /// Live Hub connection/setup status surfaced in the zero-toolbar empty state (`hub-status-card`),
 /// `Ctrl+K` command palette, and transient window-title notice when disconnected/errored.
@@ -217,8 +218,7 @@ pub enum SyncCommand {
         msg_id: String,
         sha256: String,
         raw_text: String,
-        from_me: bool,
-        contact_name: String,
+        speaker: VoiceSpeakerContext,
         local_path: Option<PathBuf>,
     },
     VoicePlay {

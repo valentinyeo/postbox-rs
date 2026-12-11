@@ -7,7 +7,7 @@ use postbox_audio::{encode_voice_note, transcript_txt_path, write_transcript_sid
 use postbox_core::outbox::{MAX_PENDING_SENDS, OutboxKind, OutboxRecord};
 use postbox_core::voice::{
     AudioDeviceInfo, PlaybackSpeed, TranscriptError, TranscriptStatus, VOICE_SUMMARY_MIN_CHARS,
-    VoicePlaybackStatus, VoiceRecordState,
+    VoicePlaybackStatus, VoiceRecordState, VoiceSpeakerContext,
 };
 use postbox_core::{Account, Chat, ChatKey, MediaKind, Message, Provider, ReadStatus};
 use postbox_keymap::{Action, Keymap};
@@ -1033,8 +1033,13 @@ fn long_voice_notes_request_one_summary_per_session_and_keep_raw_text() {
             msg_id: "v1".into(),
             sha256: "sha-v1".into(),
             raw_text: long_raw.clone(),
-            from_me: false,
-            contact_name: "Alice".into(),
+            speaker: VoiceSpeakerContext {
+                from_me: false,
+                contact_name: "Alice".into(),
+                is_group: false,
+                group_name: String::new(),
+                owner_name: String::new(),
+            },
             local_path: Some(dir.join("v1.ogg")),
         }]
     );
@@ -1083,6 +1088,148 @@ fn long_voice_notes_request_one_summary_per_session_and_keep_raw_text() {
     assert_eq!(vm.take_pending_clipboard_text(), Some(long_raw.clone()));
     assert!(vm.copy_message_text(&chat1, "v1"));
     assert_eq!(vm.take_pending_clipboard_text(), Some(long_raw));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn voice_message(
+    chat: ChatKey,
+    msg_id: &str,
+    sender_name: &str,
+    ts: &str,
+    from_me: bool,
+) -> Message {
+    Message {
+        chat,
+        msg_id: msg_id.into(),
+        sender_id: "49123@s.whatsapp.net".into(),
+        sender_name: sender_name.into(),
+        from_me,
+        ts: ts.into(),
+        body: String::new(),
+        reply_to_id: None,
+        reply_broadcast: false,
+        media_kind: Some(MediaKind::Voice),
+        mime_type: Some("audio/ogg".into()),
+        filename: Some(format!("{msg_id}.ogg")),
+        file_size: Some(2048),
+        reactions: vec![],
+        read_status: ReadStatus::None,
+        deleted: false,
+    }
+}
+
+#[test]
+fn owner_name_is_inferred_and_overridden_for_voice_summaries() {
+    let dir = std::env::temp_dir().join(format!("postbox_m4_owner_{}", std::process::id()));
+    let (mut vm, chat1, chat2) = seeded_voice_vm(&dir);
+    let long_raw = "also ich wollte dir kurz sagen dass wir das Angebot anpassen ".repeat(7);
+    assert!(long_raw.chars().count() >= VOICE_SUMMARY_MIN_CHARS);
+
+    // v1 carries a summary from the impersonal era, where the owner was "der Leser".
+    // v2 has no summary yet.
+    vm.store()
+        .cache_raw_transcript("sha-v1", "de", &long_raw, 100)
+        .unwrap();
+    let legacy_summary = "Angebot anpassen\n- der Leser soll zusagen";
+    vm.store()
+        .save_formatted_transcript("sha-v1", legacy_summary, 101)
+        .unwrap();
+    vm.store()
+        .cache_raw_transcript("sha-v2", "de", &long_raw, 100)
+        .unwrap();
+
+    // One synced outgoing message names the app owner; nothing is configured yet.
+    let ts = "2026-11-27T09:30:00Z";
+    let outgoing = voice_message(chat2.clone(), "o1", "Valentin Yeo", ts, true);
+    vm.store_mut().upsert_message(&outgoing).unwrap();
+    assert_eq!(vm.owner_name(), None);
+    assert_eq!(vm.resolved_owner_name(), "Valentin Yeo");
+
+    for id in ["v1", "v2"] {
+        let path = dir.join(format!("{id}.ogg"));
+        std::fs::write(&path, b"not an ogg file").unwrap();
+        vm.apply_sync_event(SyncEvent::MediaDownloaded {
+            chat: chat1.clone(),
+            msg_id: id.into(),
+            path,
+            mime_type: "audio/ogg".into(),
+            sha256: format!("sha-{id}"),
+        });
+    }
+    vm.select_chat_index(1);
+    vm.select_chat_index(0);
+    assert!(summary_requests(&mut vm).is_empty());
+
+    // The legacy impersonal summary regenerates, and the inferred owner reaches the request.
+    vm.set_llm_format_key_available(true);
+    vm.select_chat_index(1);
+    vm.select_chat_index(0);
+    let requests = summary_requests(&mut vm);
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    for request in &requests {
+        let SyncCommand::FormatTranscript { speaker, .. } = request else {
+            panic!("expected a format request, got {request:?}");
+        };
+        assert_eq!(speaker.owner_name, "Valentin Yeo");
+        assert_eq!(speaker.contact_name, "Alice");
+        assert!(!speaker.from_me);
+        assert!(!speaker.is_group);
+        assert!(speaker.group_name.is_empty());
+    }
+    let TranscriptStatus::Ready(rec) = vm.transcript_status(&chat1, "v1") else {
+        panic!("v1 not ready");
+    };
+    assert_eq!(rec.summary(), None);
+
+    // At most one request per note per session, so reopening the chat asks for nothing new.
+    vm.select_chat_index(1);
+    vm.select_chat_index(0);
+    assert!(summary_requests(&mut vm).is_empty());
+
+    // An explicit owner name wins over inference and survives a settings reload.
+    vm.set_owner_name(Some("  Valentin  ".into()));
+    assert_eq!(vm.owner_name(), Some("Valentin"));
+    assert_eq!(vm.resolved_owner_name(), "Valentin");
+    assert_eq!(
+        vm.store().load_ui_settings().unwrap().owner_name.as_deref(),
+        Some("Valentin")
+    );
+    vm.set_owner_name(Some("   ".into()));
+    assert_eq!(vm.owner_name(), None);
+    assert_eq!(vm.store().load_ui_settings().unwrap().owner_name, None);
+    assert_eq!(vm.resolved_owner_name(), "Valentin Yeo");
+    vm.set_owner_name(Some("Valentin".into()));
+
+    // The next note picks the explicit name up.
+    let incoming = voice_message(chat1.clone(), "v4", "Alice", "2026-11-27T10:04:00Z", false);
+    vm.store_mut().upsert_message(&incoming).unwrap();
+    let path = dir.join("v4.ogg");
+    std::fs::write(&path, b"not an ogg file").unwrap();
+    vm.apply_sync_event(SyncEvent::MediaDownloaded {
+        chat: chat1.clone(),
+        msg_id: "v4".into(),
+        path,
+        mime_type: "audio/ogg".into(),
+        sha256: "sha-v4".into(),
+    });
+    vm.select_chat_index(1);
+    vm.select_chat_index(0);
+    vm.apply_sync_event(SyncEvent::TranscriptReady {
+        chat: chat1.clone(),
+        msg_id: "v4".into(),
+        sha256: "sha-v4".into(),
+        raw_text: long_raw.clone(),
+        formatted_text: None,
+        language: "de".into(),
+    });
+    let requests = summary_requests(&mut vm);
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    let SyncCommand::FormatTranscript { speaker, .. } = &requests[0] else {
+        panic!("expected a format request for v4");
+    };
+    assert_eq!(speaker.owner_name, "Valentin");
+    assert_eq!(speaker.contact_name, "Alice");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

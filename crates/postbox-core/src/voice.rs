@@ -125,6 +125,22 @@ impl VoiceRecordState {
     }
 }
 
+/// Who is in the conversation behind one voice note, so the summary can name the owner or
+/// address them as "you" instead of talking about "the reader".
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct VoiceSpeakerContext {
+    pub from_me: bool,
+    /// Direct DM contact name, or in group chats the actual speaker name when incoming.
+    pub contact_name: String,
+    /// True when the voice note belongs to a group chat or channel.
+    pub is_group: bool,
+    /// Group chat or channel title when `is_group` is true.
+    pub group_name: String,
+    /// Display name of the app owner (recipient on incoming DMs, sender on outgoing notes).
+    /// Empty when unknown.
+    pub owner_name: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscriptRecord {
     pub media_sha256: String,
@@ -142,10 +158,47 @@ impl TranscriptRecord {
     }
 
     /// The cached headline-and-bullets summary. Numbered essays cached by older builds are not
-    /// summaries, so they read as `None` and get regenerated.
+    /// summaries, and summaries that call the owner "the reader" / "der Leser" are stale, so
+    /// both read as `None` and get regenerated once.
     pub fn summary(&self) -> Option<VoiceSummary> {
-        self.formatted_text.as_deref().and_then(parse_voice_summary)
+        let formatted = self.formatted_text.as_deref()?;
+        if has_impersonal_reader_phrase(formatted) {
+            return None;
+        }
+        parse_voice_summary(formatted)
     }
+}
+
+/// Abstract third-person stand-ins that older prompts leaked into summaries instead of naming
+/// the app owner or addressing them directly.
+const IMPERSONAL_READER_PHRASES: &[&str] = &[
+    "the reader",
+    "der leser",
+    "des lesers",
+    "dem leser",
+    "den leser",
+    "the speaker",
+    "der sprecher",
+    "die sprecherin",
+];
+
+/// Whether `text` still speaks about "the reader" / "der Leser" / "die Sprecherin" instead of
+/// naming or addressing the person the voice note was meant for. Matches case-insensitively on
+/// word boundaries, so "readerboard" and "loudspeaker" do not count.
+pub fn has_impersonal_reader_phrase(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    for phrase in IMPERSONAL_READER_PHRASES {
+        for (idx, _) in lower.match_indices(*phrase) {
+            let before = lower[..idx].chars().next_back();
+            let after = lower[idx + phrase.len()..].chars().next();
+            let starts_word = before.is_none_or(|c| !c.is_alphanumeric());
+            let ends_word = after.is_none_or(|c| !c.is_alphanumeric());
+            if starts_word && ends_word {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Whether a voice note is long enough to summarize: over 30 seconds, or, with an unknown
@@ -462,6 +515,50 @@ mod tests {
         let rec = record_with(Some("Kurz gesagt: Termin steht\n- Freitag 10 Uhr"));
         assert_eq!(rec.summary().unwrap().bullets, ["Freitag 10 Uhr"]);
         assert_eq!(rec.display_text(), "also ich wollte nur kurz sagen");
+    }
+
+    #[test]
+    fn impersonal_reader_phrases_are_detected_case_insensitively_on_word_boundaries() {
+        for text in [
+            "The note the reader needs",
+            "Say this to the reader first",
+            "Der Leser soll bis Freitag zusagen",
+            "Die Sprecherin meint den Termin am Freitag",
+            "Hinweis für den Leser: Freitag",
+            "Das ist der Sprecher des Teams",
+            "THE READER",
+            "fuer dem Leser.",
+        ] {
+            assert!(has_impersonal_reader_phrase(text), "{text:?}");
+        }
+
+        for text in [
+            "Valentin soll bis Freitag zusagen",
+            "You should reply to Alice",
+            "the readerboard at the venue",
+            "the loudspeaker broke",
+            "Ein Leserbrief an die Zeitung",
+            "speakerphone mode",
+            "",
+        ] {
+            assert!(!has_impersonal_reader_phrase(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn legacy_impersonal_summaries_regenerate_while_natural_ones_stay() {
+        for legacy in [
+            "Termin steht am Freitag\n- der Leser muss noch zusagen",
+            "Angebot anpassen\n- Die Sprecherin will 4.200 EUR",
+            "Quote due Friday\n- the reader sends it today",
+        ] {
+            assert_eq!(record_with(Some(legacy)).summary(), None, "{legacy:?}");
+        }
+
+        let natural = record_with(Some("Freitag steht\n- Valentin sagt zu"));
+        assert_eq!(natural.summary().unwrap().headline, "Freitag steht");
+        let second_person = record_with(Some("Angebot anpassen\n- Du schickst es"));
+        assert_eq!(second_person.summary().unwrap().bullets, ["Du schickst es"]);
     }
 
     #[test]

@@ -10,7 +10,7 @@ use postbox_audio::{
 };
 use postbox_core::ChatKey;
 use postbox_core::dictation::DictationLanguage;
-use postbox_core::voice::{PlaybackSpeed, TranscriptError};
+use postbox_core::voice::{PlaybackSpeed, TranscriptError, VoiceSpeakerContext};
 use postbox_platform::{
     ApiKeyOutcome, AudioBackend, FormatProviderConfig, NativePlatform,
     discover_deepgram_api_key_from_system, refresh_deepgram_api_key_if_changed_from_system,
@@ -413,8 +413,7 @@ pub fn spawn_format_task(
     msg_id: String,
     sha256: String,
     raw_text: String,
-    from_me: bool,
-    contact_name: String,
+    speaker: VoiceSpeakerContext,
     local_path: Option<PathBuf>,
     event_tx: async_channel::Sender<SyncEvent>,
 ) {
@@ -422,7 +421,12 @@ pub fn spawn_format_task(
         return;
     };
     tokio::spawn(async move {
-        let cache_key = FormatCacheKey::new(chat.account.clone(), chat.id.clone(), msg_id.clone());
+        let cache_key = FormatCacheKey::new(
+            chat.account.clone(),
+            chat.id.clone(),
+            msg_id.clone(),
+            speaker.owner_name.replace(['\r', '\n'], " "),
+        );
         if let Some(cached) = FormatCache::load_from_disk(&data_dir, &cache_key) {
             let _ = event_tx.try_send(SyncEvent::TranscriptFormatted {
                 chat,
@@ -432,10 +436,7 @@ pub fn spawn_format_task(
             });
             return;
         }
-        if let Ok(formatted) = formatter
-            .format_transcript(&config, &raw_text, from_me, &contact_name)
-            .await
-        {
+        if let Ok(formatted) = formatter.format_transcript(&config, &raw_text, &speaker).await {
             let _ = FormatCache::save_to_disk(&data_dir, &cache_key, &formatted);
             if let Some(ref p) = local_path {
                 let _ = write_formatted_txt_sidecar(p, &formatted);
@@ -848,8 +849,7 @@ pub fn spawn_offline_audio_worker(
                             msg_id,
                             sha256,
                             raw_text,
-                            from_me,
-                            contact_name,
+                            speaker,
                             local_path,
                         } => {
                             spawn_format_task(
@@ -860,8 +860,7 @@ pub fn spawn_offline_audio_worker(
                                 msg_id,
                                 sha256,
                                 raw_text,
-                                from_me,
-                                contact_name,
+                                speaker,
                                 local_path,
                                 worker.event_tx.clone(),
                             );

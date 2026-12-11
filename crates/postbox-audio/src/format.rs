@@ -1,9 +1,9 @@
-//! Optional LLM voice note summaries (headline + bullets shown above the player), v3
+//! Optional LLM voice note summaries (headline + bullets shown above the player), v4
 //! collision-safe disk cache, refusal detection, dominant EN/DE language detection, and
 //! 512-slot once-per-session claim ring.
 //! Strictly dormant unless the user explicitly configures an Anthropic or OpenRouter API key.
 
-use postbox_core::voice::parse_voice_summary;
+use postbox_core::voice::{VoiceSpeakerContext, parse_voice_summary};
 use postbox_platform::FormatProviderConfig;
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -14,8 +14,9 @@ use thiserror::Error;
 use crate::MAX_IDLE_CONNECTIONS_PER_HOST;
 
 pub const FORMAT_CACHE_MAX_BYTES: usize = 64 * 1024;
-/// v3 holds headline + bullet summaries; v2 files (numbered essays) are cache misses.
-pub const FORMAT_CACHE_HEADER_V3: &str = "wazig-voice-format v3\n";
+/// v4 holds headline + bullet summaries plus the owner name they were written for; v1 to v3
+/// files predate owner-aware perspective and are cache misses.
+pub const FORMAT_CACHE_HEADER_V4: &str = "wazig-voice-format v4\n";
 pub const FORMAT_REQUEST_RING_CAP: usize = 512;
 pub const FORMAT_HTTP_TIMEOUT: Duration = Duration::from_secs(180);
 pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
@@ -146,36 +147,83 @@ pub fn dominant_language(text: &str) -> Option<DominantLanguage> {
     }
 }
 
-/// Builds speaker perspective instructions for voice note summaries.
-pub fn speaker_instruction(from_me: bool, contact_name: &str, owner_name: &str) -> String {
-    let contact = contact_name.trim();
-    let other = if contact.is_empty() {
-        "the other person"
-    } else {
-        contact
-    };
-    let owner = owner_name.trim();
-    let reader = if owner.is_empty() {
-        "the reader"
-    } else {
-        owner
-    };
-    if from_me {
-        format!(
-            "Speaker perspective: {reader} recorded this voice note to {other}. \
-             First-person pronouns (\"I\"/\"ich\") refer to {reader}; \"you\"/\"du\" refers to {other}."
-        )
-    } else {
-        format!(
-            "Speaker perspective: {other} recorded this voice note to {reader}. \
-             First-person pronouns (\"I\"/\"ich\") refer to {other}; \"you\"/\"du\" refers to {reader}."
-        )
+/// Collapses a display name to one line so it can never break the prompt or a cache header.
+fn single_line_name(name: &str) -> Option<String> {
+    let joined = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!joined.is_empty()).then_some(joined)
+}
+
+/// Builds speaker perspective instructions so the summary names the app owner or addresses them
+/// as "you"/"du" instead of talking about "the reader" or "the speaker".
+pub fn speaker_instruction(ctx: &VoiceSpeakerContext) -> String {
+    let other = single_line_name(&ctx.contact_name).unwrap_or_else(|| "the other person".into());
+    let owner = single_line_name(&ctx.owner_name);
+    if ctx.is_group {
+        let group = single_line_name(&ctx.group_name).unwrap_or_else(|| "the group chat".into());
+        if ctx.from_me {
+            return match owner {
+                Some(owner) => format!(
+                    "Speaker perspective: {owner} recorded this voice note in group chat {group}. \
+                     First-person pronouns (\"I\"/\"ich\") refer to {owner}. Refer to {owner} by \
+                     name ({owner}) or directly in second person (\"you\"/\"du\"). Never say \
+                     \"the speaker\", \"der Sprecher\", \"die Sprecherin\", or \"the reader\"."
+                ),
+                None => format!(
+                    "Speaker perspective: You recorded this voice note in group chat {group}. \
+                     First-person pronouns (\"I\"/\"ich\") refer to you. Never say \"the speaker\", \
+                     \"der Sprecher\", \"die Sprecherin\", or \"the reader\"."
+                ),
+            };
+        }
+        return match owner {
+            Some(owner) => format!(
+                "Speaker perspective: {other} recorded this voice note in group chat {group}, \
+                 where {owner} is a participant. First-person pronouns (\"I\"/\"ich\") refer to \
+                 {other}. Refer to {owner} by name ({owner}) or directly in second person \
+                 (\"you\"/\"du\") if addressed. Never say \"the reader\" or \"der Leser\"."
+            ),
+            None => format!(
+                "Speaker perspective: {other} recorded this voice note in group chat {group}. \
+                 First-person pronouns (\"I\"/\"ich\") refer to {other}. Never say \"the reader\" or \
+                 \"der Leser\"."
+            ),
+        };
+    }
+    if ctx.from_me {
+        return match owner {
+            Some(owner) => format!(
+                "Speaker perspective: {owner} recorded this voice note to {other}. First-person \
+                 pronouns (\"I\"/\"ich\") refer to {owner}; \"you\"/\"du\" refers to {other}. Refer to \
+                 {owner} by name ({owner}) or directly in second person (\"you\"/\"du\"). Never say \
+                 \"the speaker\", \"der Sprecher\", \"die Sprecherin\", or \"the reader\"."
+            ),
+            None => format!(
+                "Speaker perspective: You recorded this voice note to {other}. First-person \
+                 pronouns (\"I\"/\"ich\") refer to you; \"you\"/\"du\" refers to {other}. Refer to \
+                 the sender directly as \"you\"/\"du\". Never say \"the speaker\", \"der Sprecher\", \
+                 \"die Sprecherin\", or \"the reader\"."
+            ),
+        };
+    }
+    match owner {
+        Some(owner) => format!(
+            "Speaker perspective: {other} recorded this voice note directly to {owner}. \
+             First-person pronouns (\"I\"/\"ich\") refer to {other}; \"you\"/\"du\" refers to \
+             {owner}. Refer to {owner} by name ({owner}) or directly in second person \
+             (\"you\"/\"du\"). Never say \"the reader\" or \"der Leser\"."
+        ),
+        None => format!(
+            "Speaker perspective: {other} recorded this voice note directly to you. \
+             First-person pronouns (\"I\"/\"ich\") refer to {other}; \"you\"/\"du\" refers to you. \
+             Address the recipient directly in second person (\"you\"/\"du\"). Never say \
+             \"the reader\" or \"der Leser\"."
+        ),
     }
 }
 
-pub fn build_format_system_prompt(raw_text: &str, from_me: bool, contact_name: &str) -> String {
+pub fn build_format_system_prompt(raw_text: &str, ctx: &VoiceSpeakerContext) -> String {
     let mut prompt = String::from(
-        "Summarize the voice note transcript so the reader can scan it above the audio player. \
+        "Summarize this voice note transcript for quick scanning above the audio player. \
          Output exactly this format:\n\
          Line 1: one short declarative headline naming the main point or question. Plain text: \
          no markdown, no numbering, no label such as \"Summary:\".\n\
@@ -183,7 +231,7 @@ pub fn build_format_system_prompt(raw_text: &str, from_me: bool, contact_name: &
          concrete detail, name, price, number, deadline and open question.\n\
          No preamble, no closing line, no blank lines, no disclaimers.\n",
     );
-    prompt.push_str(&speaker_instruction(from_me, contact_name, ""));
+    prompt.push_str(&speaker_instruction(ctx));
     match dominant_language(raw_text) {
         Some(DominantLanguage::German) => {
             prompt.push_str(" OUTPUT LANGUAGE: German. Write the headline and bullets in German.");
@@ -215,6 +263,8 @@ pub struct FormatCacheKey {
     pub account: String,
     pub chat: String,
     pub message: String,
+    /// Owner display name the summary was written for, empty when unknown.
+    pub owner_name: String,
 }
 
 impl FormatCacheKey {
@@ -222,17 +272,23 @@ impl FormatCacheKey {
         account: impl Into<String>,
         chat: impl Into<String>,
         message: impl Into<String>,
+        owner_name: impl Into<String>,
     ) -> Self {
         Self {
             account: account.into(),
             chat: chat.into(),
             message: message.into(),
+            owner_name: owner_name.into(),
         }
     }
 
     pub fn is_valid(&self) -> bool {
         let valid_part = |s: &str| !s.is_empty() && !s.contains('\r') && !s.contains('\n');
-        valid_part(&self.account) && valid_part(&self.chat) && valid_part(&self.message)
+        let valid_owner = |s: &str| !s.contains('\r') && !s.contains('\n');
+        valid_part(&self.account)
+            && valid_part(&self.chat)
+            && valid_part(&self.message)
+            && valid_owner(&self.owner_name)
     }
 
     pub fn filename(&self) -> String {
@@ -243,13 +299,15 @@ impl FormatCacheKey {
             b"\n",
             self.message.as_bytes(),
             b"\n",
+            self.owner_name.as_bytes(),
+            b"\n",
         ]);
         format!("{h:016x}.txt")
     }
 }
 
-/// v3 collision-safe summary cache envelope (`"wazig-voice-format v3\n"`, max `64 KiB`, rejects
-/// v1 and v2).
+/// v4 collision-safe summary cache envelope (`"wazig-voice-format v4\n"`, max `64 KiB`, rejects
+/// v1 to v3).
 pub struct FormatCache;
 
 impl FormatCache {
@@ -261,19 +319,22 @@ impl FormatCache {
             return Err(FormatError::InvalidCache);
         }
         let mut out = Vec::with_capacity(
-            FORMAT_CACHE_HEADER_V3.len()
+            FORMAT_CACHE_HEADER_V4.len()
                 + key.account.len()
                 + key.chat.len()
                 + key.message.len()
+                + key.owner_name.len()
                 + formatted_text.len()
-                + 3,
+                + 4,
         );
-        out.extend_from_slice(FORMAT_CACHE_HEADER_V3.as_bytes());
+        out.extend_from_slice(FORMAT_CACHE_HEADER_V4.as_bytes());
         out.extend_from_slice(key.account.as_bytes());
         out.push(b'\n');
         out.extend_from_slice(key.chat.as_bytes());
         out.push(b'\n');
         out.extend_from_slice(key.message.as_bytes());
+        out.push(b'\n');
+        out.extend_from_slice(key.owner_name.as_bytes());
         out.push(b'\n');
         out.extend_from_slice(formatted_text.as_bytes());
         if out.len() > FORMAT_CACHE_MAX_BYTES {
@@ -287,11 +348,12 @@ impl FormatCache {
             return None;
         }
         let text = std::str::from_utf8(data).ok()?;
-        let rest = text.strip_prefix(FORMAT_CACHE_HEADER_V3)?;
+        let rest = text.strip_prefix(FORMAT_CACHE_HEADER_V4)?;
         let (acc, rest) = rest.split_once('\n')?;
         let (chat, rest) = rest.split_once('\n')?;
-        let (msg, body) = rest.split_once('\n')?;
-        if acc != key.account || chat != key.chat || msg != key.message {
+        let (msg, rest) = rest.split_once('\n')?;
+        let (owner, body) = rest.split_once('\n')?;
+        if acc != key.account || chat != key.chat || msg != key.message || owner != key.owner_name {
             return None;
         }
         parse_voice_summary(body).is_some().then_some(body)
@@ -413,10 +475,9 @@ impl TranscriptFormatter {
         &self,
         provider: &FormatProviderConfig,
         raw_text: &str,
-        from_me: bool,
-        contact_name: &str,
+        ctx: &VoiceSpeakerContext,
     ) -> Result<String, FormatError> {
-        let system_prompt = build_format_system_prompt(raw_text, from_me, contact_name);
+        let system_prompt = build_format_system_prompt(raw_text, ctx);
         let user_content = format!("<transcript>\n{raw_text}\n</transcript>");
 
         let formatted = match provider {
@@ -560,7 +621,7 @@ mod tests {
     }
 
     #[test]
-    fn dominant_language_and_format_cache_v3_work_correctly() {
+    fn dominant_language_and_format_cache_v4_work_correctly() {
         assert_eq!(
             dominant_language("Hallo, wir müssen morgen bitte noch das Dokument schicken."),
             Some(DominantLanguage::German)
@@ -571,10 +632,10 @@ mod tests {
         );
         assert_eq!(dominant_language("12345"), None);
 
-        let key = FormatCacheKey::new("main", "123@s.whatsapp.net", "m1");
+        let key = FormatCacheKey::new("main", "123@s.whatsapp.net", "m1", "Valentin Yeo");
         let summary = "Call Ada back\n- About the venue";
         let env = FormatCache::build_envelope(&key, summary).unwrap();
-        assert!(env.starts_with(FORMAT_CACHE_HEADER_V3.as_bytes()));
+        assert!(env.starts_with(FORMAT_CACHE_HEADER_V4.as_bytes()));
         assert_eq!(FormatCache::parse_envelope(&env, &key), Some(summary));
 
         // Numbered essays are never cached as summaries.
@@ -583,20 +644,38 @@ mod tests {
             Err(FormatError::InvalidCache)
         );
 
-        // Collision / wrong key rejected.
-        let other = FormatCacheKey::new("main", "999@s.whatsapp.net", "m1");
-        assert_eq!(FormatCache::parse_envelope(&env, &other), None);
+        // A different owner (or a different chat) is a different summary.
+        let other_owner = FormatCacheKey::new("main", "123@s.whatsapp.net", "m1", "Valentin");
+        assert_eq!(FormatCache::parse_envelope(&env, &other_owner), None);
+        assert_ne!(other_owner.filename(), key.filename());
+        let other_chat = FormatCacheKey::new("main", "999@s.whatsapp.net", "m1", "Valentin Yeo");
+        assert_eq!(FormatCache::parse_envelope(&env, &other_chat), None);
 
-        // Legacy v1 and v2 rejected, so their numbered essays regenerate as summaries.
+        // An unknown owner is allowed; a newline in it is not.
+        let no_owner = FormatCacheKey::new("main", "123@s.whatsapp.net", "m1", "");
+        let no_owner_env = FormatCache::build_envelope(&no_owner, summary).unwrap();
+        assert_eq!(
+            FormatCache::parse_envelope(&no_owner_env, &no_owner),
+            Some(summary)
+        );
+        let broken_owner = FormatCacheKey::new("main", "123@s.whatsapp.net", "m1", "a\nb");
+        assert_eq!(
+            FormatCache::build_envelope(&broken_owner, summary),
+            Err(FormatError::InvalidCache)
+        );
+
+        // Legacy v1 to v3 rejected, so their summaries regenerate with owner perspective.
         let v1 = b"wazig-voice-format v1\nmain\n123@s.whatsapp.net\nm1\n1. Old";
         assert_eq!(FormatCache::parse_envelope(v1, &key), None);
         let v2 = b"wazig-voice-format v2\nmain\n123@s.whatsapp.net\nm1\n1. Old";
         assert_eq!(FormatCache::parse_envelope(v2, &key), None);
         let v3_essay = b"wazig-voice-format v3\nmain\n123@s.whatsapp.net\nm1\n1. Old";
         assert_eq!(FormatCache::parse_envelope(v3_essay, &key), None);
+        let v3_summary = b"wazig-voice-format v3\nmain\n123\nm1\nCall Ada back\n- venue";
+        assert_eq!(FormatCache::parse_envelope(v3_summary, &key), None);
 
         // Disk roundtrip.
-        let root = std::env::temp_dir().join(format!("postbox_fmt_v3_{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("postbox_fmt_v4_{}", std::process::id()));
         FormatCache::save_to_disk(&root, &key, summary).unwrap();
         assert_eq!(
             FormatCache::load_from_disk(&root, &key).as_deref(),
@@ -629,6 +708,31 @@ mod tests {
         format!("http://{addr}")
     }
 
+    fn dm(from_me: bool, contact_name: &str, owner_name: &str) -> VoiceSpeakerContext {
+        VoiceSpeakerContext {
+            from_me,
+            contact_name: contact_name.into(),
+            is_group: false,
+            group_name: String::new(),
+            owner_name: owner_name.into(),
+        }
+    }
+
+    fn group(
+        from_me: bool,
+        speaker: &str,
+        group_name: &str,
+        owner_name: &str,
+    ) -> VoiceSpeakerContext {
+        VoiceSpeakerContext {
+            from_me,
+            contact_name: speaker.into(),
+            is_group: true,
+            group_name: group_name.into(),
+            owner_name: owner_name.into(),
+        }
+    }
+
     #[tokio::test]
     async fn loopback_formatter_supports_anthropic_openrouter_and_rejects_refusals() {
         let anth_url = spawn_mock_json_server(
@@ -652,8 +756,7 @@ mod tests {
             .format_transcript(
                 &anth_cfg,
                 "Let us meet at 14:00 and bring the prototype",
-                false,
-                "Ada",
+                &dm(false, "Ada", ""),
             )
             .await
             .unwrap();
@@ -668,8 +771,7 @@ mod tests {
             .format_transcript(
                 &or_cfg,
                 "We have a call tomorrow to confirm the venue",
-                true,
-                "Ada",
+                &dm(true, "Ada", "Valentin Yeo"),
             )
             .await
             .unwrap();
@@ -684,7 +786,7 @@ mod tests {
         let refusing = TranscriptFormatter::new().with_base_urls(&refuse_url, &or_url);
         assert_eq!(
             refusing
-                .format_transcript(&anth_cfg, "Raw text", false, "Ada")
+                .format_transcript(&anth_cfg, "Raw text", &dm(false, "Ada", ""))
                 .await,
             Err(FormatError::Refused)
         );
@@ -698,21 +800,71 @@ mod tests {
         let essay = TranscriptFormatter::new().with_base_urls(&essay_url, &or_url);
         assert_eq!(
             essay
-                .format_transcript(&anth_cfg, "Raw text", false, "Ada")
+                .format_transcript(&anth_cfg, "Raw text", &dm(false, "Ada", ""))
                 .await,
             Err(FormatError::Refused)
         );
     }
 
     #[test]
-    fn build_format_system_prompt_uses_neutral_reader_perspective() {
-        let prompt = build_format_system_prompt("Let us meet tomorrow at 14:00", false, "Ada");
-        assert!(prompt.contains("Ada recorded this voice note to the reader."));
-        assert!(prompt.contains("OUTPUT LANGUAGE: English."));
-        assert!(prompt.contains("headline"));
-        assert!(prompt.contains("each starting with \"- \""));
+    fn speaker_instruction_names_the_owner_or_addresses_them_as_you() {
+        // Incoming DM with a known owner: name them, or say "you".
+        let incoming = build_format_system_prompt(
+            "Let us meet tomorrow at 14:00",
+            &dm(false, "Ada", "Valentin Yeo"),
+        );
+        assert!(incoming.starts_with("Summarize this voice note transcript for quick scanning"));
+        assert!(incoming.contains("Ada recorded this voice note directly to Valentin Yeo."));
+        assert!(incoming.contains("Refer to Valentin Yeo by name (Valentin Yeo)"));
+        assert!(!incoming.contains("so the reader"));
+        assert!(incoming.contains("OUTPUT LANGUAGE: English."));
+        assert!(incoming.contains("each starting with \"- \""));
 
-        let german = build_format_system_prompt("Wir müssen morgen bitte das Angebot", true, "");
+        // Incoming DM without an owner: address the recipient as "you".
+        let unknown = speaker_instruction(&dm(false, "Ada", ""));
+        assert!(unknown.contains("Ada recorded this voice note directly to you."));
+        assert!(unknown.contains("Address the recipient directly in second person"));
+        assert!(!unknown.contains("the reader recorded"));
+        assert!(!unknown.contains("to the reader"));
+
+        // Outgoing DM with a known owner: the owner is the speaker, the contact is "you".
+        let outgoing = speaker_instruction(&dm(true, "Ada", "Valentin Yeo"));
+        assert!(outgoing.contains("Valentin Yeo recorded this voice note to Ada."));
+        assert!(outgoing.contains("Refer to Valentin Yeo by name (Valentin Yeo)"));
+        assert!(outgoing.contains("Never say \"the speaker\""));
+
+        // Outgoing DM without an owner: the sender is "you".
+        let outgoing_unknown = speaker_instruction(&dm(true, "Ada", ""));
+        assert!(outgoing_unknown.contains("You recorded this voice note to Ada."));
+        assert!(outgoing_unknown.contains("Refer to the sender directly as \"you\"/\"du\"."));
+
+        // Group chats name the group and keep the owner as a participant.
+        let group_in = speaker_instruction(&group(false, "Bob", "Team Launch", "Valentin Yeo"));
+        assert!(group_in.contains("Bob recorded this voice note in group chat Team Launch,"));
+        assert!(group_in.contains("where Valentin Yeo is a participant"));
+        assert!(group_in.contains("if addressed"));
+        let group_unknown = speaker_instruction(&group(false, "Bob", "Team Launch", ""));
+        assert!(group_unknown.contains("in group chat Team Launch."));
+        assert!(!group_unknown.contains("participant"));
+        let group_out = speaker_instruction(&group(true, "", "Team Launch", "Valentin Yeo"));
+        assert!(group_out.contains("Valentin Yeo recorded this voice note"));
+        assert!(group_out.contains("in group chat Team Launch."));
+        let group_unknown_out = speaker_instruction(&group(true, "", "Team Launch", ""));
+        assert!(group_unknown_out.contains("You recorded this voice note"));
+        assert!(group_unknown_out.contains("in group chat Team Launch."));
+
+        // A missing group title still reads naturally, and names collapse to one line.
+        let named = group(false, "  Bob\n  Smith ", "  ", " Valentin\n Yeo ");
+        let no_title = speaker_instruction(&named);
+        assert!(no_title.contains("Bob Smith recorded this voice note"));
+        assert!(no_title.contains("in group chat the group chat,"));
+        assert!(no_title.contains("where Valentin Yeo is a participant"));
+
+        let german = build_format_system_prompt(
+            "Wir müssen morgen bitte das Angebot",
+            &dm(false, "Ada", "Valentin"),
+        );
         assert!(german.contains("OUTPUT LANGUAGE: German."));
+        assert!(german.contains("Ada recorded this voice note directly to Valentin."));
     }
 }

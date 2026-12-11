@@ -21,7 +21,7 @@ use postbox_core::threads::channel_message_visible;
 use postbox_core::voice::{
     AudioDeviceInfo, PlaybackSpeed, TranscriptError, TranscriptRecord, TranscriptStatus,
     VOICE_POS_END_CLEAR_MS, VoicePlaybackState, VoicePlaybackStatus, VoiceRecordState,
-    format_voice_clock, parse_voice_summary, should_summarize_voice,
+    VoiceSpeakerContext, format_voice_clock, parse_voice_summary, should_summarize_voice,
 };
 use postbox_core::{ChatKey, MediaKind, Message, Provider, ReadStatus};
 use postbox_media::drain::{MediaItemStatus, media_cache_key};
@@ -1180,7 +1180,15 @@ impl PostboxViewModel {
         if rec.summary().is_some() || !should_summarize_voice(dur_ms, &rec.raw_text) {
             return;
         }
-        let Some(from_me) = self.loaded_message(chat, msg_id).map(|msg| msg.from_me) else {
+        let Some(msg) = self.loaded_message(chat, msg_id).cloned() else {
+            return;
+        };
+        let Some((title, is_group)) = self
+            .chats
+            .iter()
+            .find(|c| &c.key == chat)
+            .map(|c| (c.title.clone(), c.is_group))
+        else {
             return;
         };
         let raw_text = rec.raw_text.clone();
@@ -1191,20 +1199,30 @@ impl PostboxViewModel {
         if !self.m4.format_attempted_this_session.insert(pair.clone()) {
             return;
         }
-        let contact_name = self
-            .chats
-            .iter()
-            .find(|c| &c.key == chat)
-            .map(|c| c.title.clone())
-            .unwrap_or_default();
+        let (contact_name, group_name) = if is_group {
+            let group_speaker = if msg.from_me {
+                String::new()
+            } else {
+                msg.sender_name.trim().to_owned()
+            };
+            (group_speaker, title)
+        } else {
+            (title, String::new())
+        };
         let local_path = self.m3.media_paths.get(&pair).cloned();
+        let speaker = VoiceSpeakerContext {
+            from_me: msg.from_me,
+            contact_name,
+            is_group,
+            group_name,
+            owner_name: self.resolved_owner_name(),
+        };
         self.emit_sync_command(SyncCommand::FormatTranscript {
             chat: pair.0,
             msg_id: pair.1,
             sha256,
             raw_text,
-            from_me,
-            contact_name,
+            speaker,
             local_path,
         });
     }

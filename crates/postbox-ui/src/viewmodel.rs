@@ -227,6 +227,9 @@ pub struct PostboxViewModel {
     theme: ThemeChoice,
     font_scale: FontScale,
     view_order: Vec<String>,
+    /// The app owner's display name, persisted in `ui.owner_name`, so voice note summaries
+    /// address the user directly instead of talking about "the reader".
+    owner_name: Option<String>,
     show_archived_by_view: BTreeMap<String, bool>,
     view_selected_chat: BTreeMap<String, ChatKey>,
     pub(crate) dictation_language: DictationLanguage,
@@ -359,6 +362,7 @@ impl PostboxViewModel {
             theme: settings.theme,
             font_scale: settings.font_scale,
             view_order: settings.view_order,
+            owner_name: settings.owner_name,
             show_archived_by_view,
             view_selected_chat: BTreeMap::new(),
             dictation_language: saved_dictation_lang,
@@ -1249,6 +1253,7 @@ impl PostboxViewModel {
             font_scale: self.font_scale,
             view_order: self.view_order.clone(),
             show_archived: self.show_archived_inline(),
+            owner_name: self.owner_name.clone(),
         };
         let _ = self.store.save_ui_settings(&settings);
     }
@@ -1271,6 +1276,42 @@ impl PostboxViewModel {
 
     pub fn font_smaller(&mut self) {
         self.set_font_scale(self.font_scale.smaller());
+    }
+
+    /// The owner name the user set explicitly, if any.
+    pub fn owner_name(&self) -> Option<&str> {
+        self.owner_name.as_deref()
+    }
+
+    /// Sets (or clears) the owner name and saves it, so summaries address the user by name.
+    pub fn set_owner_name(&mut self, name: Option<String>) {
+        let name = name.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty());
+        self.status_notice = Some(match name.as_deref() {
+            Some(name) => format!("Owner name: {name}"),
+            None => "Owner name cleared".to_owned(),
+        });
+        self.owner_name = name;
+        self.persist_ui_settings();
+    }
+
+    /// Who the app owner is, in order of confidence: the saved setting, `POSTBOX_OWNER_NAME`,
+    /// then the sender name on recent synced outgoing messages. Empty when still unknown.
+    pub fn resolved_owner_name(&self) -> String {
+        if let Some(name) = self
+            .owner_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        {
+            return name.to_owned();
+        }
+        if let Ok(from_env) = std::env::var("POSTBOX_OWNER_NAME") {
+            let trimmed = from_env.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+        self.store.infer_owner_name().unwrap_or_default()
     }
 
     pub fn font_reset(&mut self) {

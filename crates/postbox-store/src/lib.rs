@@ -433,6 +433,20 @@ const SETTING_THEME: &str = "ui.theme";
 const SETTING_FONT_SCALE: &str = "ui.font_scale";
 pub(crate) const SETTING_VIEW_ORDER: &str = "ui.view_order";
 const SETTING_SHOW_ARCHIVED: &str = "ui.show_archived";
+const SETTING_OWNER_NAME: &str = "ui.owner_name";
+
+/// Whether a synced sender name can stand in for the app owner's own display name: a real name,
+/// never the placeholders or identifiers WhatsApp puts on outgoing messages.
+fn is_plausible_owner_name(name: &str) -> bool {
+    let name = name.trim();
+    if name.is_empty() || name.contains('@') || !name.chars().any(char::is_alphabetic) {
+        return false;
+    }
+    !matches!(
+        name.to_lowercase().as_str(),
+        "you" | "me" | "self" | "unknown"
+    )
+}
 
 fn map_chat_row(row: &Row<'_>) -> rusqlite::Result<Chat> {
     let provider_str: String = row.get(0)?;
@@ -1380,6 +1394,26 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    /// Best guess at the app owner's own display name, read from the senders of recent outgoing
+    /// messages. Placeholders (`You`, `Me`), phone numbers and JIDs are skipped.
+    pub fn infer_owner_name(&self) -> Option<String> {
+        let sql = "SELECT trim(sender_name) FROM messages \
+                   WHERE from_me = 1 \
+                     AND trim(sender_name) != '' \
+                     AND lower(trim(sender_name)) NOT IN ('you', 'me', 'self', 'unknown') \
+                   GROUP BY trim(sender_name) \
+                   ORDER BY MAX(ts) DESC \
+                   LIMIT 32";
+        let mut stmt = self.conn.prepare(sql).ok()?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0)).ok()?;
+        for row in rows.flatten() {
+            if is_plausible_owner_name(&row) {
+                return Some(row.trim().to_owned());
+            }
+        }
+        None
+    }
+
     pub fn load_ui_settings(&self) -> Result<UiSettings, StoreError> {
         let mut settings = UiSettings::default();
         let mut stmt = self
@@ -1409,6 +1443,10 @@ impl Store {
                 SETTING_SHOW_ARCHIVED => {
                     settings.show_archived = matches!(value.as_str(), "1" | "true");
                 }
+                SETTING_OWNER_NAME => {
+                    let name = value.trim();
+                    settings.owner_name = (!name.is_empty()).then_some(name.to_owned());
+                }
                 _ => {}
             }
         }
@@ -1423,6 +1461,11 @@ impl Store {
         let view_order_json = serde_json::to_string(&settings.view_order)?;
         let font_scale_str = settings.font_scale.percent().to_string();
         let show_archived_str = if settings.show_archived { "1" } else { "0" };
+        let owner_name = settings
+            .owner_name
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default();
 
         self.conn.execute_batch("SAVEPOINT save_ui_settings")?;
         let res = (|| -> Result<(), StoreError> {
@@ -1433,6 +1476,7 @@ impl Store {
             stmt.execute(params![SETTING_FONT_SCALE, font_scale_str])?;
             stmt.execute(params![SETTING_VIEW_ORDER, view_order_json])?;
             stmt.execute(params![SETTING_SHOW_ARCHIVED, show_archived_str])?;
+            stmt.execute(params![SETTING_OWNER_NAME, owner_name])?;
             self.conn.execute("DELETE FROM view_order", [])?;
             let mut vo = self.conn.prepare(
                 "INSERT OR REPLACE INTO view_order (position, view_key) VALUES (?1, ?2)",
@@ -2637,9 +2681,28 @@ mod tests {
             font_scale: FontScale::preset_large(),
             view_order: vec!["slack:T1".into(), "whatsapp:main".into()],
             show_archived: true,
+            owner_name: Some("Valentin Yeo".into()),
         };
         store.save_ui_settings(&saved).unwrap();
         assert_eq!(store.load_ui_settings().unwrap(), saved);
+
+        // An emptied owner name persists as "no name" rather than a blank string.
+        for (saved_name, loaded) in [
+            (Some("  Valentin Yeo  "), Some("Valentin Yeo")),
+            (Some("   "), None),
+            (None, None),
+        ] {
+            let settings = UiSettings {
+                owner_name: saved_name.map(str::to_owned),
+                ..saved.clone()
+            };
+            store.save_ui_settings(&settings).unwrap();
+            assert_eq!(
+                store.load_ui_settings().unwrap().owner_name.as_deref(),
+                loaded
+            );
+        }
+        store.save_ui_settings(&saved).unwrap();
 
         store
             .conn
@@ -2650,6 +2713,61 @@ mod tests {
             .unwrap();
         let migrated = store.load_ui_settings().unwrap();
         assert_eq!(migrated.font_scale, FontScale::default());
+    }
+
+    #[test]
+    fn infer_owner_name_skips_placeholders_phones_and_jids() {
+        let mut store = Store::open_in_memory().unwrap();
+        let chat = ChatKey::new(Provider::Whatsapp, "main", "49123@s.whatsapp.net");
+        assert_eq!(store.infer_owner_name(), None);
+
+        let outgoing = |msg_id: &str, sender_name: &str, ts: &str, from_me: bool| Message {
+            chat: chat.clone(),
+            msg_id: msg_id.into(),
+            sender_id: "49123@s.whatsapp.net".into(),
+            sender_name: sender_name.into(),
+            from_me,
+            ts: ts.into(),
+            body: "hello".into(),
+            reply_to_id: None,
+            reply_broadcast: false,
+            media_kind: None,
+            mime_type: None,
+            filename: None,
+            file_size: None,
+            reactions: vec![],
+            read_status: ReadStatus::None,
+            deleted: false,
+        };
+        for (msg_id, sender_name, ts, from_me) in [
+            ("o1", "", "2026-11-27T10:00:00Z", true),
+            ("o2", "You", "2026-11-27T10:01:00Z", true),
+            ("o3", " Me ", "2026-11-27T10:02:00Z", true),
+            ("o4", "4915123456789", "2026-11-27T10:03:00Z", true),
+            (
+                "o5",
+                "4915123456789@s.whatsapp.net",
+                "2026-11-27T10:04:00Z",
+                true,
+            ),
+            ("o6", "Alice", "2026-11-27T10:06:00Z", false),
+            ("o7", "  Valentin Yeo  ", "2026-11-27T10:05:00Z", true),
+        ] {
+            store
+                .upsert_message(&outgoing(msg_id, sender_name, ts, from_me))
+                .unwrap();
+        }
+        assert_eq!(store.infer_owner_name().as_deref(), Some("Valentin Yeo"));
+
+        // Many newer placeholder outgoing messages must never crowd out a real owner name.
+        for i in 0..40u32 {
+            let msg_id = format!("you-{i}");
+            let ts = format!("2026-11-27T11:{:02}:00Z", i);
+            store
+                .upsert_message(&outgoing(&msg_id, "You", &ts, true))
+                .unwrap();
+        }
+        assert_eq!(store.infer_owner_name().as_deref(), Some("Valentin Yeo"));
     }
 
     #[test]

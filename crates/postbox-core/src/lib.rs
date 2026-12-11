@@ -394,6 +394,10 @@ pub struct UiSettings {
     pub font_scale: FontScale,
     pub view_order: Vec<String>,
     pub show_archived: bool,
+    /// The app owner's display name, used so voice note summaries address the user directly.
+    /// `None` means unknown, and the name is then inferred from synced outgoing messages.
+    #[serde(default)]
+    pub owner_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

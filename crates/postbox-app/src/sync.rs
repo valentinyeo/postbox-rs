@@ -1425,8 +1425,7 @@ impl SyncEngine {
                 msg_id,
                 sha256,
                 raw_text,
-                from_me,
-                contact_name,
+                speaker,
                 local_path,
             } => {
                 persist_transcript_to_store(&self.store, &sha256, "auto", &raw_text);
@@ -1438,8 +1437,7 @@ impl SyncEngine {
                     msg_id,
                     sha256,
                     raw_text,
-                    from_me,
-                    contact_name,
+                    speaker,
                     local_path,
                     self.worker.event_tx.clone(),
                 );

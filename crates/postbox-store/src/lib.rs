@@ -442,7 +442,10 @@ fn is_plausible_owner_name(name: &str) -> bool {
     if name.is_empty() || name.contains('@') || !name.chars().any(char::is_alphabetic) {
         return false;
     }
-    !matches!(name.to_lowercase().as_str(), "you" | "me" | "self" | "unknown")
+    !matches!(
+        name.to_lowercase().as_str(),
+        "you" | "me" | "self" | "unknown"
+    )
 }
 
 fn map_chat_row(row: &Row<'_>) -> rusqlite::Result<Chat> {
@@ -1458,7 +1461,11 @@ impl Store {
         let view_order_json = serde_json::to_string(&settings.view_order)?;
         let font_scale_str = settings.font_scale.percent().to_string();
         let show_archived_str = if settings.show_archived { "1" } else { "0" };
-        let owner_name = settings.owner_name.as_deref().map(str::trim).unwrap_or_default();
+        let owner_name = settings
+            .owner_name
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default();
 
         self.conn.execute_batch("SAVEPOINT save_ui_settings")?;
         let res = (|| -> Result<(), StoreError> {
@@ -2737,7 +2744,12 @@ mod tests {
             ("o2", "You", "2026-11-27T10:01:00Z", true),
             ("o3", " Me ", "2026-11-27T10:02:00Z", true),
             ("o4", "4915123456789", "2026-11-27T10:03:00Z", true),
-            ("o5", "4915123456789@s.whatsapp.net", "2026-11-27T10:04:00Z", true),
+            (
+                "o5",
+                "4915123456789@s.whatsapp.net",
+                "2026-11-27T10:04:00Z",
+                true,
+            ),
             ("o6", "Alice", "2026-11-27T10:06:00Z", false),
             ("o7", "  Valentin Yeo  ", "2026-11-27T10:05:00Z", true),
         ] {

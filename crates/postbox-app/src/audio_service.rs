@@ -436,7 +436,10 @@ pub fn spawn_format_task(
             });
             return;
         }
-        if let Ok(formatted) = formatter.format_transcript(&config, &raw_text, &speaker).await {
+        if let Ok(formatted) = formatter
+            .format_transcript(&config, &raw_text, &speaker)
+            .await
+        {
             let _ = FormatCache::save_to_disk(&data_dir, &cache_key, &formatted);
             if let Some(ref p) = local_path {
                 let _ = write_formatted_txt_sidecar(p, &formatted);

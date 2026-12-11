@@ -1297,7 +1297,12 @@ impl PostboxViewModel {
     /// Who the app owner is, in order of confidence: the saved setting, `POSTBOX_OWNER_NAME`,
     /// then the sender name on recent synced outgoing messages. Empty when still unknown.
     pub fn resolved_owner_name(&self) -> String {
-        if let Some(name) = self.owner_name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+        if let Some(name) = self
+            .owner_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        {
             return name.to_owned();
         }
         if let Ok(from_env) = std::env::var("POSTBOX_OWNER_NAME") {

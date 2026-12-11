@@ -1395,8 +1395,11 @@ impl Store {
     /// messages. Placeholders (`You`, `Me`), phone numbers and JIDs are skipped.
     pub fn infer_owner_name(&self) -> Option<String> {
         let sql = "SELECT trim(sender_name) FROM messages \
-                   WHERE from_me = 1 AND trim(sender_name) != '' \
-                   ORDER BY ts DESC \
+                   WHERE from_me = 1 \
+                     AND trim(sender_name) != '' \
+                     AND lower(trim(sender_name)) NOT IN ('you', 'me', 'self', 'unknown') \
+                   GROUP BY trim(sender_name) \
+                   ORDER BY MAX(ts) DESC \
                    LIMIT 32";
         let mut stmt = self.conn.prepare(sql).ok()?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0)).ok()?;
@@ -2740,6 +2743,16 @@ mod tests {
         ] {
             store
                 .upsert_message(&outgoing(msg_id, sender_name, ts, from_me))
+                .unwrap();
+        }
+        assert_eq!(store.infer_owner_name().as_deref(), Some("Valentin Yeo"));
+
+        // Many newer placeholder outgoing messages must never crowd out a real owner name.
+        for i in 0..40u32 {
+            let msg_id = format!("you-{i}");
+            let ts = format!("2026-11-27T11:{:02}:00Z", i);
+            store
+                .upsert_message(&outgoing(&msg_id, "You", &ts, true))
                 .unwrap();
         }
         assert_eq!(store.infer_owner_name().as_deref(), Some("Valentin Yeo"));

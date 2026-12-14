@@ -2270,9 +2270,9 @@ mod tests {
             Action::JumpLatest => "Ctrl+End",
             Action::ReactToMessage => "Ctrl+R",
             Action::ReplyToMessage => "Ctrl+Shift+R",
-            Action::OpenThread
-            | Action::ResendFailedMessage
-            | Action::OpenImageLightbox => "Enter or R",
+            Action::OpenThread | Action::ResendFailedMessage | Action::OpenImageLightbox => {
+                "Enter or R"
+            }
             Action::CopyMessageText | Action::SmartCopy => "Ctrl+C or Ctrl+Shift+C",
             Action::PlayPauseVoice => "Ctrl+P",
             Action::ToggleTranscript => "Ctrl+T",
@@ -2284,16 +2284,16 @@ mod tests {
             Action::PasteImage => "Ctrl+V / Ctrl+Shift+V",
             Action::ToggleVoiceRecord => "Ctrl+Shift+M",
             Action::ToggleDictation => "Ctrl+D",
-            Action::FontSmaller
-            | Action::FontLarger
-            | Action::FontReset => "Ctrl+- / Ctrl++ / Ctrl+0",
+            Action::FontSmaller | Action::FontLarger | Action::FontReset => {
+                "Ctrl+- / Ctrl++ / Ctrl+0"
+            }
             Action::ToggleVideoFullscreen => "F / F11",
             Action::CloseVideoPlayer => "Esc (video)",
             Action::CloseLightbox => "Esc / Space / Enter",
             Action::PrevLightboxImage | Action::NextLightboxImage => "Left / Right",
-            Action::ZoomInLightbox
-            | Action::ZoomOutLightbox
-            | Action::ResetLightboxZoom => "+ / - / 0",
+            Action::ZoomInLightbox | Action::ZoomOutLightbox | Action::ResetLightboxZoom => {
+                "+ / - / 0"
+            }
             Action::DownloadLightboxImage => "S / Ctrl+S",
             Action::PaletteNext | Action::PalettePrev => "Up / Down / J / K",
             Action::PaletteActivate | Action::ClosePalette => "Enter / Esc (palette)",
@@ -2308,9 +2308,9 @@ mod tests {
             Action::CycleThreadFocus | Action::ToggleThreadBroadcast => "Tab / Space (thread)",
             Action::FinishDictation | Action::CancelDictation => "Ctrl+Enter / Esc",
             Action::FinishVoiceRecord | Action::CancelVoiceRecord => "Enter / Esc (recording)",
-            Action::ShortcodePrev
-            | Action::ShortcodeNext
-            | Action::ShortcodeAccept => "Up / Down / Tab / Enter",
+            Action::ShortcodePrev | Action::ShortcodeNext | Action::ShortcodeAccept => {
+                "Up / Down / Tab / Enter"
+            }
         }
     }
 }

@@ -1198,6 +1198,10 @@ const CHATS_SHORTCUTS: &[ShortcutEntry] = &[
         desc: "Next / previous chat",
     },
     ShortcutEntry {
+        key: "J / K",
+        desc: "Next / previous chat (chat list)",
+    },
+    ShortcutEntry {
         key: "Ctrl+Shift+Home",
         desc: "Jump to the first chat",
     },
@@ -1206,12 +1210,8 @@ const CHATS_SHORTCUTS: &[ShortcutEntry] = &[
         desc: "Jump to the last chat",
     },
     ShortcutEntry {
-        key: "Ctrl+Page Up / Ctrl+Page Down",
-        desc: "Move the selection by a page",
-    },
-    ShortcutEntry {
-        key: "Mouse wheel over the list",
-        desc: "Scroll the chat list",
+        key: "Ctrl+Page Up / Page Down",
+        desc: "Move chat selection by a page",
     },
     ShortcutEntry {
         key: "Ctrl+F or /",
@@ -1219,7 +1219,7 @@ const CHATS_SHORTCUTS: &[ShortcutEntry] = &[
     },
     ShortcutEntry {
         key: "Esc",
-        desc: "Clear the search and show all chats",
+        desc: "Clear search and show all chats",
     },
     ShortcutEntry {
         key: "Alt+A",
@@ -1242,12 +1242,16 @@ const CHATS_SHORTCUTS: &[ShortcutEntry] = &[
         desc: "Undo last archive",
     },
     ShortcutEntry {
-        key: "Ctrl+A in the chat list or empty message box",
-        desc: "Select all chats; Ctrl+E archives, Esc cancels",
+        key: "Ctrl+A",
+        desc: "Select all chats (in list or empty composer); Ctrl+E archives, Esc cancels",
     },
     ShortcutEntry {
         key: "R",
         desc: "Refresh",
+    },
+    ShortcutEntry {
+        key: "S",
+        desc: "Restart live sync",
     },
     ShortcutEntry {
         key: "Q",
@@ -1258,15 +1262,15 @@ const CHATS_SHORTCUTS: &[ShortcutEntry] = &[
 const MESSAGES_SHORTCUTS: &[ShortcutEntry] = &[
     ShortcutEntry {
         key: "Alt+J / Alt+K",
-        desc: "Select the next / previous message",
+        desc: "Select next / previous message",
     },
     ShortcutEntry {
         key: "Up / Down",
-        desc: "Walk the message highlight (composer empty)",
+        desc: "Walk message highlight (composer empty)",
     },
     ShortcutEntry {
         key: "Ctrl+Up / Ctrl+Down",
-        desc: "Walk the message highlight",
+        desc: "Walk message highlight",
     },
     ShortcutEntry {
         key: "Page Up / Page Down",
@@ -1289,12 +1293,12 @@ const MESSAGES_SHORTCUTS: &[ShortcutEntry] = &[
         desc: "Reply to the selected message",
     },
     ShortcutEntry {
-        key: "Enter or R on a focused message",
-        desc: "Start a reply to it",
+        key: "Enter or R",
+        desc: "Reply to focused message, open image, or resend failed message",
     },
     ShortcutEntry {
         key: "Ctrl+C or Ctrl+Shift+C",
-        desc: "Copy the selected message text",
+        desc: "Copy selected text or message",
     },
     ShortcutEntry {
         key: "Ctrl+P",
@@ -1302,62 +1306,74 @@ const MESSAGES_SHORTCUTS: &[ShortcutEntry] = &[
     },
     ShortcutEntry {
         key: "Ctrl+T",
-        desc: "Show or hide the transcript",
+        desc: "Show or hide the voice transcript",
     },
     ShortcutEntry {
-        key: "Enter or R on a failed message",
-        desc: "Resend it",
+        key: "Enter / Esc (thread)",
+        desc: "Send thread reply or close thread panel",
+    },
+    ShortcutEntry {
+        key: "Tab / Space (thread)",
+        desc: "Focus broadcast toggle / send reply to channel",
     },
 ];
 
 const COMPOSER_SHORTCUTS: &[ShortcutEntry] = &[
     ShortcutEntry {
         key: "Enter",
-        desc: "Send the message, or focus the composer if it isn't focused",
+        desc: "Send message, or focus composer from chat list",
     },
     ShortcutEntry {
         key: "Shift+Enter",
         desc: "Insert a new line",
     },
     ShortcutEntry {
-        key: "Ctrl+A",
-        desc: "Select all text, or all visible chats if the message box is empty",
-    },
-    ShortcutEntry {
         key: "C",
         desc: "Focus the composer",
     },
     ShortcutEntry {
-        key: "Ctrl+V",
-        desc: "Paste a copied image to send",
+        key: "Ctrl+Backspace",
+        desc: "Delete word before caret",
+    },
+    ShortcutEntry {
+        key: "Ctrl+A",
+        desc: "Select all text in composer",
+    },
+    ShortcutEntry {
+        key: "Ctrl+V / Ctrl+Shift+V",
+        desc: "Paste a copied image to send (also Shift+Insert)",
     },
     ShortcutEntry {
         key: "Ctrl+Shift+M",
-        desc: "Start or finish a voice note",
+        desc: "Start or finish recording a voice note",
+    },
+    ShortcutEntry {
+        key: "Enter / Esc (recording)",
+        desc: "Finish and send or cancel voice recording",
+    },
+    ShortcutEntry {
+        key: "Ctrl+D",
+        desc: "Start or stop live dictation",
+    },
+    ShortcutEntry {
+        key: "Ctrl+Enter / Esc",
+        desc: "Finish and send or cancel live dictation",
     },
     ShortcutEntry {
         key: "Esc",
-        desc: "Cancel the reply or discard a pasted image",
+        desc: "Cancel reply or discard pasted image",
     },
     ShortcutEntry {
-        key: "Arrows / Enter / Esc, emoji picker open",
-        desc: "Move, insert or close the emoji picker",
+        key: "Up / Down / Tab / Enter",
+        desc: "Pick or accept :emoji: shortcode suggestion",
+    },
+    ShortcutEntry {
+        key: "Arrows / Enter / Esc",
+        desc: "Move, insert, or close emoji / GIF picker",
     },
 ];
 
 const MESSENGERS_SHORTCUTS: &[ShortcutEntry] = &[
-    ShortcutEntry {
-        key: "Ctrl+K > Connect Slack workspace",
-        desc: "Sign in with Slack in the browser",
-    },
-    ShortcutEntry {
-        key: "Ctrl+K > Slack sign-in settings",
-        desc: "Change the Slack Client ID and Socket Mode token",
-    },
-    ShortcutEntry {
-        key: "Ctrl+K > Disconnect Slack workspace",
-        desc: "Remove a workspace and its saved credentials",
-    },
     ShortcutEntry {
         key: "Alt+1 / Alt+I / G then I",
         desc: "Combined inbox",
@@ -1365,6 +1381,22 @@ const MESSENGERS_SHORTCUTS: &[ShortcutEntry] = &[
     ShortcutEntry {
         key: "Alt+2..9",
         desc: "Accounts in saved view order",
+    },
+    ShortcutEntry {
+        key: "Ctrl+Up / Ctrl+Down",
+        desc: "Reorder account views (Sort views palette)",
+    },
+    ShortcutEntry {
+        key: "Ctrl+K > Connect Slack",
+        desc: "Sign in with Slack in the browser",
+    },
+    ShortcutEntry {
+        key: "Ctrl+K > Slack settings",
+        desc: "Change Slack Client ID and Socket Mode token",
+    },
+    ShortcutEntry {
+        key: "Ctrl+K > Disconnect Slack",
+        desc: "Remove a Slack workspace and saved credentials",
     },
 ];
 
@@ -1374,16 +1406,48 @@ const OPEN_AND_VIEW_SHORTCUTS: &[ShortcutEntry] = &[
         desc: "Open links and attachments in the chat",
     },
     ShortcutEntry {
+        key: "Left / Right",
+        desc: "Previous / next image in image viewer",
+    },
+    ShortcutEntry {
+        key: "+ / - / 0",
+        desc: "Zoom in, zoom out, or fit image (also Ctrl++/Ctrl+-/Ctrl+0)",
+    },
+    ShortcutEntry {
+        key: "Ctrl+C (image viewer)",
+        desc: "Copy open image to clipboard",
+    },
+    ShortcutEntry {
+        key: "S / Ctrl+S",
+        desc: "Save open image to Downloads",
+    },
+    ShortcutEntry {
+        key: "O",
+        desc: "Open image in external viewer",
+    },
+    ShortcutEntry {
+        key: "Esc / Space / Enter",
+        desc: "Close the image viewer (or click)",
+    },
+    ShortcutEntry {
         key: "Double-click a video",
-        desc: "Play it inline",
+        desc: "Play video inline",
     },
     ShortcutEntry {
-        key: "F11",
-        desc: "Toggle fullscreen for the inline video player",
+        key: "Space / M (video)",
+        desc: "Play/pause or mute inline video",
     },
     ShortcutEntry {
-        key: "Esc, Space, Enter or a click",
-        desc: "Close the image viewer",
+        key: "F / F11",
+        desc: "Toggle fullscreen for inline video",
+    },
+    ShortcutEntry {
+        key: "+ / - / 0 (video)",
+        desc: "Resize inline video player",
+    },
+    ShortcutEntry {
+        key: "Esc (video)",
+        desc: "Exit fullscreen or close inline video",
     },
 ];
 
@@ -1394,19 +1458,15 @@ const APP_SHORTCUTS: &[ShortcutEntry] = &[
     },
     ShortcutEntry {
         key: "F1",
-        desc: "Show this keyboard shortcuts overlay",
+        desc: "Show or close this keyboard shortcuts overlay",
     },
     ShortcutEntry {
-        key: "Up / Down / J / K, palette open",
-        desc: "Move the palette selection",
+        key: "Up / Down / J / K",
+        desc: "Move palette selection (also Ctrl+N / Ctrl+P)",
     },
     ShortcutEntry {
-        key: "Enter / Esc, palette open",
-        desc: "Run the selected item, or close the palette",
-    },
-    ShortcutEntry {
-        key: "Ctrl+D",
-        desc: "Toggle dictation",
+        key: "Enter / Esc (palette)",
+        desc: "Run selected palette item or close palette",
     },
     ShortcutEntry {
         key: "Ctrl+- / Ctrl++ / Ctrl+0",
@@ -2143,6 +2203,114 @@ mod tests {
                     group.name
                 );
             }
+        }
+    }
+
+    #[test]
+    fn f1_shortcut_groups_cover_every_default_keymap_action() {
+        let groups = f1_shortcut_groups();
+        let mut catalog_keys = BTreeSet::new();
+        for group in groups {
+            for item in group.items {
+                assert!(
+                    item.key.chars().count() <= 28,
+                    "F1 key '{}' in group '{}' is longer than 28 chars",
+                    item.key,
+                    group.name
+                );
+                catalog_keys.insert(item.key);
+            }
+        }
+
+        let map = Keymap::postbox_defaults();
+        for binding in map.bindings() {
+            let expected = expected_f1_key(binding.action);
+            assert!(
+                catalog_keys.contains(expected),
+                "F1 shortcuts missing key '{}' for action {:?}",
+                expected,
+                binding.action
+            );
+        }
+        for action in [Action::OpenThread, Action::ResendFailedMessage] {
+            let expected = expected_f1_key(action);
+            assert!(
+                catalog_keys.contains(expected),
+                "F1 shortcuts missing key '{}' for action {:?}",
+                expected,
+                action
+            );
+        }
+    }
+
+    fn expected_f1_key(action: Action) -> &'static str {
+        match action {
+            Action::OpenPalette => "Ctrl+K",
+            Action::ShowShortcutsHelp => "F1",
+            Action::SearchChats => "Ctrl+F or /",
+            Action::ClearSearchOrBack | Action::CloseShortcodePopup => "Esc",
+            Action::ToggleUnread => "U",
+            Action::ToggleArchived => "Alt+A",
+            Action::ArchiveSelected => "Ctrl+E or E",
+            Action::KeepArchivedSelected => "Ctrl+Shift+E",
+            Action::UndoArchive => "Ctrl+Z / Z",
+            Action::SelectAllChats => "Ctrl+A",
+            Action::Refresh => "R",
+            Action::RestartLiveSync => "S",
+            Action::Quit => "Q",
+            Action::NextChat | Action::PrevChat => "Ctrl+Tab / Ctrl+Shift+Tab",
+            Action::FirstChat => "Ctrl+Shift+Home",
+            Action::LastChat => "Ctrl+Shift+End",
+            Action::PageUpChats | Action::PageDownChats => "Ctrl+Page Up / Page Down",
+            Action::OpenChatSlot(_) => "Ctrl+1 to Ctrl+9",
+            Action::SwitchCombinedInbox => "Alt+1 / Alt+I / G then I",
+            Action::SwitchAccountView(_) => "Alt+2..9",
+            Action::NextMessage | Action::PrevMessage => "Alt+J / Alt+K",
+            Action::PageUpMessages | Action::PageDownMessages => "Page Up / Page Down",
+            Action::JumpLatest => "Ctrl+End",
+            Action::ReactToMessage => "Ctrl+R",
+            Action::ReplyToMessage => "Ctrl+Shift+R",
+            Action::OpenThread
+            | Action::ResendFailedMessage
+            | Action::OpenImageLightbox => "Enter or R",
+            Action::CopyMessageText | Action::SmartCopy => "Ctrl+C or Ctrl+Shift+C",
+            Action::PlayPauseVoice => "Ctrl+P",
+            Action::ToggleTranscript => "Ctrl+T",
+            Action::OpenLinksAndMedia => "Ctrl+O",
+            Action::FocusComposer => "C",
+            Action::SendMessage => "Enter",
+            Action::InsertNewline => "Shift+Enter",
+            Action::DeleteWordBackward => "Ctrl+Backspace",
+            Action::PasteImage => "Ctrl+V / Ctrl+Shift+V",
+            Action::ToggleVoiceRecord => "Ctrl+Shift+M",
+            Action::ToggleDictation => "Ctrl+D",
+            Action::FontSmaller
+            | Action::FontLarger
+            | Action::FontReset => "Ctrl+- / Ctrl++ / Ctrl+0",
+            Action::ToggleVideoFullscreen => "F / F11",
+            Action::CloseVideoPlayer => "Esc (video)",
+            Action::CloseLightbox => "Esc / Space / Enter",
+            Action::PrevLightboxImage | Action::NextLightboxImage => "Left / Right",
+            Action::ZoomInLightbox
+            | Action::ZoomOutLightbox
+            | Action::ResetLightboxZoom => "+ / - / 0",
+            Action::DownloadLightboxImage => "S / Ctrl+S",
+            Action::PaletteNext | Action::PalettePrev => "Up / Down / J / K",
+            Action::PaletteActivate | Action::ClosePalette => "Enter / Esc (palette)",
+            Action::MoveViewUp | Action::MoveViewDown => "Ctrl+Up / Ctrl+Down",
+            Action::EmojiMoveUp
+            | Action::EmojiMoveDown
+            | Action::EmojiMoveLeft
+            | Action::EmojiMoveRight
+            | Action::EmojiActivate
+            | Action::CloseEmojiPicker => "Arrows / Enter / Esc",
+            Action::SendThreadReply | Action::CloseThreadPanel => "Enter / Esc (thread)",
+            Action::CycleThreadFocus | Action::ToggleThreadBroadcast => "Tab / Space (thread)",
+            Action::FinishDictation | Action::CancelDictation => "Ctrl+Enter / Esc",
+            Action::FinishVoiceRecord | Action::CancelVoiceRecord => "Enter / Esc (recording)",
+            Action::ShortcodePrev
+            | Action::ShortcodeNext
+            | Action::ShortcodeAccept => "Up / Down / Tab / Enter",
         }
     }
 }

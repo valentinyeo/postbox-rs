@@ -770,6 +770,7 @@ pub struct PostboxShell {
     pub(crate) lightbox_wheel_px: f32,
     emoji_picker_focus: FocusHandle,
     pub(crate) emoji_picker_scroll: gpui_kit::ScrollHandle,
+    shortcuts_scroll: gpui_kit::ScrollHandle,
     /// The picker state the emoji grid last scrolled for, so a wheel scroll is never undone.
     pub(crate) emoji_picker_scrolled_to: std::cell::Cell<Option<EmojiScrollKey>>,
     giphy_picker_focus: FocusHandle,
@@ -1182,6 +1183,7 @@ impl PostboxShell {
             lightbox_wheel_px: 0.0,
             emoji_picker_focus,
             emoji_picker_scroll: gpui_kit::ScrollHandle::new(),
+            shortcuts_scroll: gpui_kit::ScrollHandle::new(),
             emoji_picker_scrolled_to: std::cell::Cell::new(None),
             giphy_picker_focus,
             voice_record_focus,
@@ -4579,15 +4581,23 @@ impl PostboxShell {
         })
     }
 
-    fn render_shortcuts_overlay(&self, p: &ShadcnPalette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_shortcuts_overlay(
+        &self,
+        p: &ShadcnPalette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let groups = f1_shortcut_groups();
-        let left_groups = &groups[..3];
-        let right_groups = &groups[3..];
+        let viewport = window.viewport_size();
+        let modal_w = (f32::from(viewport.width) - 48.0).clamp(320.0, 960.0);
+        let modal_h = (f32::from(viewport.height) - 48.0).clamp(280.0, 740.0);
+        let two_col = modal_w >= 680.0;
 
-        let render_column = |col_groups: &[postbox_keymap::ShortcutGroup]| {
-            let mut col = div().flex_1().flex().flex_col().gap_4();
-            for group in col_groups {
-                let mut card = div().flex().flex_col().gap_1p5().child(
+        let render_column = |col_groups: &[postbox_keymap::ShortcutGroup], start_ix: usize| {
+            let mut col = div().flex_1().min_w_0().flex().flex_col().gap_4();
+            for (local_ix, group) in col_groups.iter().enumerate() {
+                let group_ix = start_ix + local_ix;
+                let mut card = div().w_full().min_w_0().flex().flex_col().gap_1p5().child(
                     div()
                         .text_size(px(TYPE_CHAT_NAME_PX))
                         .text_color(rgb(p.foreground))
@@ -4596,22 +4606,35 @@ impl PostboxShell {
                         .border_color(rgb(p.border))
                         .child(group.name),
                 );
-                for item in group.items {
+                for (item_ix, item) in group.items.iter().enumerate() {
                     card = card.child(
                         div()
+                            .id(SharedString::from(format!(
+                                "f1-shortcut-row-{group_ix}-{item_ix}"
+                            )))
+                            .test_support()
+                            .w_full()
+                            .min_w_0()
                             .flex()
-                            .items_center()
+                            .items_start()
                             .justify_between()
                             .gap_3()
                             .py_0p5()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_size(px(TYPE_TIME_PX))
                                     .text_color(rgb(p.muted_foreground))
                                     .child(item.desc),
                             )
                             .child(
                                 div()
+                                    .id(SharedString::from(format!(
+                                        "f1-shortcut-key-{group_ix}-{item_ix}"
+                                    )))
+                                    .test_support()
+                                    .flex_shrink_0()
                                     .px_1p5()
                                     .py_0p5()
                                     .rounded(px(RADIUS_CHIP_PX))
@@ -4621,6 +4644,7 @@ impl PostboxShell {
                                     .font_family(FONT_MONO)
                                     .text_size(px(TYPE_LABEL_PX))
                                     .text_color(rgb(p.foreground))
+                                    .whitespace_nowrap()
                                     .child(item.key),
                             ),
                     );
@@ -4629,6 +4653,31 @@ impl PostboxShell {
             }
             col
         };
+
+        let mut body = div()
+            .id("f1-shortcuts-scroll")
+            .test_support()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.shortcuts_scroll)
+            .pr_2();
+        if two_col {
+            body = body
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap_6()
+                .child(render_column(&groups[..2], 0))
+                .child(render_column(&groups[2..], 2));
+        } else {
+            body = body
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(render_column(groups, 0));
+        }
 
         div()
             .id("f1-shortcuts-backdrop")
@@ -4648,8 +4697,9 @@ impl PostboxShell {
                 div()
                     .id("f1-shortcuts-modal")
                     .test_support()
-                    .w(px(860.0))
-                    .max_h(px(640.0))
+                    .w(px(modal_w))
+                    .h(px(modal_h))
+                    .overflow_hidden()
                     .rounded(px(RADIUS_MODAL_PX))
                     .bg(rgb(p.popover))
                     .border_1()
@@ -4663,6 +4713,7 @@ impl PostboxShell {
                     })
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .justify_between()
@@ -4679,14 +4730,7 @@ impl PostboxShell {
                                     .child("Press Esc or F1 to close"),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap_6()
-                            .child(render_column(left_groups))
-                            .child(render_column(right_groups)),
-                    ),
+                    .child(body),
             )
             .into_any_element()
     }
@@ -5652,7 +5696,7 @@ impl Render for PostboxShell {
         } else if self.vm.palette_open() {
             root = root.child(self.render_palette_overlay(&p, cx));
         } else if self.vm.shortcuts_open() {
-            root = root.child(self.render_shortcuts_overlay(&p, cx));
+            root = root.child(self.render_shortcuts_overlay(&p, window, cx));
         }
 
         // Drawn last so the menu always wins the pointer over the rows it opened from.
@@ -7429,6 +7473,61 @@ mod desktop_tests {
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find("f1-shortcuts-modal").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn f1_shortcuts_modal_clips_to_viewport_and_keeps_all_chips_inside_modal(
+        cx: &mut TestAppContext,
+    ) {
+        let (handle, _shell) = open_shell(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("f1", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let viewport = window.viewport_size();
+            let modal = window.find("f1-shortcuts-modal").bounds();
+            let scroll = window.find("f1-shortcuts-scroll").bounds();
+            assert!(modal.size.height <= viewport.height);
+            assert!(modal.size.width <= viewport.width);
+            let modal_left: f32 = modal.left().into();
+            let modal_right: f32 = modal.right().into();
+            let modal_bottom: f32 = modal.bottom().into();
+            let scroll_right: f32 = scroll.right().into();
+            let scroll_bottom: f32 = scroll.bottom().into();
+            assert!(scroll_bottom <= modal_bottom + 1.0);
+            assert!(scroll_right <= modal_right + 1.0);
+
+            for (group_ix, group) in f1_shortcut_groups().iter().enumerate() {
+                for item_ix in 0..group.items.len() {
+                    let chip = window
+                        .find(SharedString::from(format!(
+                            "f1-shortcut-key-{group_ix}-{item_ix}"
+                        )))
+                        .bounds();
+                    let chip_left: f32 = chip.left().into();
+                    let chip_right: f32 = chip.right().into();
+                    assert!(
+                        chip_left >= modal_left - 1.0,
+                        "chip {group_ix}-{item_ix} starts left of the modal"
+                    );
+                    assert!(
+                        chip_right <= modal_right + 1.0,
+                        "chip {group_ix}-{item_ix} overflows the modal"
+                    );
+                }
+            }
+
+            let has_voice_note = f1_shortcut_groups()
+                .iter()
+                .any(|group| group.items.iter().any(|item| item.key == "Ctrl+Shift+M"));
+            assert!(has_voice_note, "voice note shortcut is listed");
         })
         .unwrap();
     }

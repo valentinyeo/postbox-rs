@@ -4654,7 +4654,24 @@ impl PostboxShell {
             col
         };
 
-        let mut body = div()
+        let content = if two_col {
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap_6()
+                .child(render_column(&groups[..2], 0))
+                .child(render_column(&groups[2..], 2))
+        } else {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(render_column(groups, 0))
+        };
+        let body = div()
             .id("f1-shortcuts-scroll")
             .test_support()
             .flex_1()
@@ -4662,22 +4679,10 @@ impl PostboxShell {
             .w_full()
             .overflow_y_scroll()
             .track_scroll(&self.shortcuts_scroll)
-            .pr_2();
-        if two_col {
-            body = body
-                .flex()
-                .flex_row()
-                .items_start()
-                .gap_6()
-                .child(render_column(&groups[..2], 0))
-                .child(render_column(&groups[2..], 2));
-        } else {
-            body = body
-                .flex()
-                .flex_col()
-                .gap_4()
-                .child(render_column(groups, 0));
-        }
+            .flex()
+            .flex_col()
+            .pr_2()
+            .child(content);
 
         div()
             .id("f1-shortcuts-backdrop")
@@ -7507,9 +7512,7 @@ mod desktop_tests {
             for (group_ix, group) in f1_shortcut_groups().iter().enumerate() {
                 for item_ix in 0..group.items.len() {
                     let chip = window
-                        .find(SharedString::from(format!(
-                            "f1-shortcut-key-{group_ix}-{item_ix}"
-                        )))
+                        .find(format!("f1-shortcut-key-{group_ix}-{item_ix}"))
                         .bounds();
                     let chip_left: f32 = chip.left().into();
                     let chip_right: f32 = chip.right().into();

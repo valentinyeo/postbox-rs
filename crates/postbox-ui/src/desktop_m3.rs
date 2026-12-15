@@ -1,8 +1,8 @@
 //! GPUI rendering & Intel Arc `<= 16 MB` VRAM texture LRU for Milestone 3 features (#18–#26).
 
 use crate::desktop::{
-    PostboxShell, RADIUS_BUBBLE_PX, RADIUS_CHIP_PX, RADIUS_MODAL_PX, RADIUS_ROW_PX,
-    SLACK_AVATAR_GUTTER_PX,
+    ATTACHMENT_RADIUS_PX, INLINE_IMAGE_RADIUS_PX, PostboxShell, RADIUS_BUBBLE_PX,
+    RADIUS_CHIP_PX, RADIUS_MODAL_PX, RADIUS_ROW_PX, SLACK_AVATAR_GUTTER_PX,
 };
 use crate::desktop_m6::ExternalMedia;
 use crate::geometry::{EMOJI_INLINE_PX, EMOJI_PICKER_GLYPH_PX, TYPE_LABEL_PX, TYPE_TIME_PX};
@@ -1297,7 +1297,7 @@ impl PostboxShell {
                     .max_w_full()
                     .flex_shrink_0()
                     .cursor_pointer()
-                    .rounded(px(RADIUS_BUBBLE_PX))
+                    .rounded(px(INLINE_IMAGE_RADIUS_PX))
                     .overflow_hidden()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
@@ -1315,7 +1315,7 @@ impl PostboxShell {
                             .w(px(media_w))
                             .h(px(media_h))
                             .object_fit(ObjectFit::Contain)
-                            .rounded(px(RADIUS_BUBBLE_PX)),
+                            .rounded(px(INLINE_IMAGE_RADIUS_PX)),
                     )
                     .into_any_element();
             }
@@ -1337,7 +1337,7 @@ impl PostboxShell {
             .test_support()
             .px_2p5()
             .py_1p5()
-            .rounded(px(RADIUS_BUBBLE_PX))
+            .rounded(px(ATTACHMENT_RADIUS_PX))
             .bg(rgb(p.secondary))
             .border_1()
             .border_color(rgb(p.border))
@@ -1371,11 +1371,25 @@ impl PostboxShell {
             })
             .child(
                 div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
                     .min_w_0()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .child(label),
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(rgb(p.muted_foreground))
+                            .child(sized_icon(IconName::Paperclip, 13.0)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(label),
+                    ),
             )
             .into_any_element()
     }
@@ -1764,7 +1778,7 @@ impl PostboxShell {
                 .id(SharedString::from(format!("staged-chip-{idx}")))
                 .test_support()
                 .relative()
-                .rounded(px(12.0))
+                .rounded(px(ATTACHMENT_RADIUS_PX))
                 .bg(rgb(p.secondary))
                 .border_1()
                 .border_color(rgb(p.border))
@@ -1774,16 +1788,16 @@ impl PostboxShell {
                 .overflow_hidden();
 
             if item.is_image {
-                chip = chip.w(px(52.0)).h(px(52.0)).justify_center();
+                chip = chip.w(px(56.0)).h(px(56.0)).p_0().justify_center();
                 if let Some(entry) = self.gpu_textures.peek(&key)
                     && let Some(frame) = entry.frame_at(0)
                 {
                     chip = chip.child(
                         img(frame)
-                            .w(px(44.0))
-                            .h(px(44.0))
-                            .object_fit(ObjectFit::Contain)
-                            .rounded(px(RADIUS_BUBBLE_PX)),
+                            .w(px(56.0))
+                            .h(px(56.0))
+                            .object_fit(ObjectFit::Cover)
+                            .rounded(px(ATTACHMENT_RADIUS_PX)),
                     );
                 }
             } else {
@@ -1853,8 +1867,8 @@ impl PostboxShell {
                     .hover(|style| style.bg(rgb(p.accent)).text_color(rgb(p.foreground)))
                     .when(item.is_image, |el| {
                         el.absolute()
-                            .top(px(2.0))
-                            .right(px(2.0))
+                            .top(px(3.0))
+                            .right(px(3.0))
                             .w(px(14.0))
                             .h(px(14.0))
                             .bg(rgb(p.destructive))

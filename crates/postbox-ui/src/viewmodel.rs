@@ -194,10 +194,64 @@ pub(crate) fn new_client_id_public(seq: &mut u64) -> String {
 /// Longest quoted snippet, in chars, the reply preview shows before it adds an ellipsis.
 const REPLY_SNIPPET_MAX_CHARS: usize = 80;
 
+/// Strips a bridge's account prefix (`business:3A9DD...`) from a message id so a reply's
+/// unprefixed `quoted_msg_id` still resolves the loaded message. Bare ids and Slack
+/// timestamps stay untouched.
+fn strip_msg_account_prefix(id: &str) -> &str {
+    let Some((prefix, suffix)) = id.split_once(':') else {
+        return id;
+    };
+    let valid_prefix = !prefix.is_empty()
+        && prefix
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if valid_prefix && !suffix.is_empty() {
+        suffix
+    } else {
+        id
+    }
+}
+
+/// Drops a leading `> quoted` block from a reply body, so a nested reply's snippet starts
+/// with what was actually said rather than the previous quote lines.
+fn strip_leading_quote_block(body: &str) -> &str {
+    let mut cursor = body;
+    loop {
+        let Some((line, rest)) = cursor.split_once('\n') else {
+            break;
+        };
+        let trimmed = line.trim_start();
+        if trimmed == ">" || trimmed.starts_with("> ") {
+            cursor = rest;
+        } else {
+            break;
+        }
+    }
+    if cursor == body {
+        return body;
+    }
+    if let Some((line, rest)) = cursor.split_once('\n')
+        && line.trim().is_empty()
+    {
+        return rest;
+    }
+    cursor
+}
+
 /// One line of a quoted message: whitespace runs collapse to single spaces and long text
 /// ends in an ellipsis. A message with no text shows its filename, or `[Media]`.
 fn reply_snippet(msg: &Message) -> String {
-    let collapsed = msg.body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let body = if msg.reply_to_id.is_some() {
+        let stripped = strip_leading_quote_block(&msg.body);
+        if stripped.trim().is_empty() {
+            msg.body.as_str()
+        } else {
+            stripped
+        }
+    } else {
+        msg.body.as_str()
+    };
+    let collapsed = body.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
         return msg
             .filename
@@ -2307,7 +2361,17 @@ impl PostboxViewModel {
             .messages
             .iter()
             .chain(self.thread_panel.iter().flat_map(|p| p.messages.iter()))
-            .find(|m| m.msg_id == msg_id)?;
+            .find(|m| m.msg_id == msg_id)
+            .or_else(|| {
+                let target = strip_msg_account_prefix(msg_id);
+                if target.is_empty() {
+                    return None;
+                }
+                self.messages
+                    .iter()
+                    .chain(self.thread_panel.iter().flat_map(|p| p.messages.iter()))
+                    .find(|m| strip_msg_account_prefix(&m.msg_id) == target)
+            })?;
         let sender = if msg.from_me {
             "You".to_owned()
         } else {
@@ -2322,10 +2386,10 @@ impl PostboxViewModel {
     }
 
     /// `(sender, snippet)` for the composer's reply target. A target outside the loaded slice
-    /// falls back to `("message", id)`.
+    /// falls back to a neutral label rather than leaking the raw message id.
     pub fn reply_preview_target(&self) -> Option<(String, String)> {
         let reply_id = self.reply_to_msg_id.as_deref()?;
-        let fallback = || ("message".to_owned(), reply_id.to_owned());
+        let fallback = || ("Original message".to_owned(), String::new());
         Some(self.reply_preview_for(reply_id).unwrap_or_else(fallback))
     }
 
@@ -5379,7 +5443,7 @@ mod tests {
         let (sender, snippet) = vm.reply_preview_target().unwrap();
         assert_eq!(
             (sender.as_str(), snippet.as_str()),
-            ("message", "not-loaded")
+            ("Original message", "")
         );
 
         vm.cancel_reply();
@@ -5412,6 +5476,42 @@ mod tests {
         assert_eq!(reply_snippet(&msg), "[Media]");
         msg.filename = Some("report.pdf".into());
         assert_eq!(reply_snippet(&msg), "report.pdf");
+
+        msg.filename = None;
+        msg.body = "> old quote\nactual reply".into();
+        msg.reply_to_id = None;
+        assert_eq!(reply_snippet(&msg), "> old quote actual reply");
+        msg.reply_to_id = Some("parent".into());
+        assert_eq!(reply_snippet(&msg), "actual reply");
+    }
+
+    #[test]
+    fn reply_preview_for_matches_whatsapp_account_prefixed_ids() {
+        let mut vm = PostboxViewModel::new(seeded_store(), Keymap::postbox_defaults(), "0.1.0");
+        let whatsapp_ix = vm
+            .chats
+            .iter()
+            .position(|c| c.key.provider == Provider::Whatsapp)
+            .unwrap();
+        vm.select_chat_index(whatsapp_ix);
+        let chat = vm.messages[0].chat.clone();
+        let mut msg = incoming(&chat, "2026-01-15T12:05:00Z");
+        msg.msg_id = "business:3A9DD2049F13D55954E6".into();
+        msg.sender_name = "Matt".into();
+        msg.body = "yeah not hard".into();
+        vm.messages.push(msg);
+
+        let (sender, snippet) = vm
+            .reply_preview_for("3A9DD2049F13D55954E6")
+            .expect("the prefixed message id must resolve");
+        assert_eq!(sender, "Matt");
+        assert_eq!(snippet, "yeah not hard");
+        assert_eq!(
+            strip_msg_account_prefix("business:3A9DD2049F13D55954E6"),
+            "3A9DD2049F13D55954E6"
+        );
+        assert_eq!(strip_msg_account_prefix("1700.1"), "1700.1");
+        assert_eq!(strip_msg_account_prefix("bare-id"), "bare-id");
     }
 
     /// Friday 2026-12-04 15:00 UTC.

@@ -3057,6 +3057,7 @@ impl PostboxShell {
                         div()
                             .id(SharedString::from(format!("{id_prefix}-body-{ix}")))
                             .test_support()
+                            .aria_label(SharedString::from(body_text.clone()))
                             .w_full()
                             .min_w_0()
                             .flex()
@@ -9150,17 +9151,18 @@ mod desktop_tests {
             assert!(quoted.bounds().left() >= quote.left());
             assert!(quoted.bounds().right() <= quote.right());
 
-            let texts = gpui_kit::base::test_support::texts(window);
-            assert!(
-                texts.iter().any(|text| text.text() == "yeah not hard"),
+            let plain_ix = row_ix(shell.read(cx).vm.timeline_items(), "plain-1");
+            assert_eq!(
+                window.find(format!("msg-body-{ix}")).label(),
+                Some("yeah not hard"),
                 "the reply body must render without its leading `> ` quote"
             );
-            assert!(
-                texts
-                    .iter()
-                    .any(|text| text.text() == "> literal quote line"),
+            assert_eq!(
+                window.find(format!("msg-body-{plain_ix}")).label(),
+                Some("> literal quote line"),
                 "a normal non-reply message keeps a leading `> ` line"
             );
+            let texts = gpui_kit::base::test_support::texts(window);
             for text in &texts {
                 assert!(
                     !text.text().contains("3A9DD2049F13D55954E6"),

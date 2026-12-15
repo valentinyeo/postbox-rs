@@ -88,7 +88,12 @@ pub fn split_leading_reply_quote(body: &str) -> (Option<String>, String) {
         .split('\n')
         .map(|line| line.strip_suffix('\r').unwrap_or(line))
         .collect();
-    if lines.first().copied().and_then(reply_quote_line_text).is_none() {
+    if lines
+        .first()
+        .copied()
+        .and_then(reply_quote_line_text)
+        .is_none()
+    {
         return (None, body.to_owned());
     }
     let mut quote_parts = Vec::new();

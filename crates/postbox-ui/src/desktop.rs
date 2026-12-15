@@ -2986,12 +2986,7 @@ impl PostboxShell {
                         inline_quote,
                         message.reply_broadcast,
                     );
-                    let mut text_stack = div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap_0p5();
+                    let mut text_stack = div().flex_1().min_w_0().flex().flex_col().gap_0p5();
                     let header = match (quote.broadcast, quote.sender.as_deref()) {
                         (true, Some(sender)) => Some(format!("Broadcast reply · {sender}")),
                         (true, None) => Some("Broadcast reply".to_owned()),

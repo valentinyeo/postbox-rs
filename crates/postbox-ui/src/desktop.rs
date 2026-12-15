@@ -13,7 +13,7 @@ use crate::sync_bridge::{HubConnectionStatus, SyncBridge, SyncCommand, SyncEvent
 use crate::theme::{ShadcnPalette, archived_row_color, archived_text_color};
 use crate::timeline::{
     OutboxBadge, ReadTickDisplay, TimelineItem, failed_send_label, format_time_hm,
-    should_hide_media_placeholder_body,
+    resolve_reply_quote, should_hide_media_placeholder_body, split_leading_reply_quote,
 };
 use crate::viewmodel::{FocusTarget, PostboxLaunchContext, PostboxViewModel, SidebarChatRow};
 use crate::{BASE_FONT_PX, FONT_MONO, FONT_SANS, scaled_px};
@@ -105,6 +105,23 @@ pub const THREAD_MEDIA_MAX_WIDTH_PX: f32 =
     THREAD_PANEL_WIDTH_PX - TIMELINE_PADDING_PX * 2.0 - SLACK_AVATAR_GUTTER_PX - 1.0;
 /// Corner radius of the floating composer card, matching the approved wireframe pill.
 pub const COMPOSER_CARD_RADIUS_PX: f32 = 24.0;
+/// Crisp card corners for attachments and inline reply quote cards, never bubble pills.
+pub const ATTACHMENT_RADIUS_PX: f32 = 8.0;
+/// Corner radius of the floating composer once it grows past a single-line pill.
+pub const COMPOSER_EXPANDED_RADIUS_PX: f32 = 14.0;
+/// Photo corners for inline image previews, slightly softer than attachment cards.
+pub const INLINE_IMAGE_RADIUS_PX: f32 = 10.0;
+
+/// Picks the composer card corner radius: a tall card collapses to clean rounded-rectangle
+/// corners whenever staged attachments, a reply preview or multi-line text expand it.
+pub fn composer_card_radius_px(has_attachments: bool, has_reply: bool, composer_text: &str) -> f32 {
+    if has_attachments || has_reply || composer_text.contains('\n') {
+        COMPOSER_EXPANDED_RADIUS_PX
+    } else {
+        COMPOSER_CARD_RADIUS_PX
+    }
+}
+
 /// Gap between the floating composer card and the bottom edge of the chat column.
 pub const COMPOSER_FLOAT_GAP_PX: f32 = 14.0;
 /// Diameter of the circular composer action buttons (`+`, dictate, voice, send).
@@ -2926,11 +2943,24 @@ impl PostboxShell {
                 }
 
                 // The thread panel pins its root at the top, so a reply to that root needs no
-                // quote strip; a broadcast reply keeps only a muted note.
+                // quote card; a broadcast reply keeps only a muted note.
                 let thread_root = self.vm.thread_panel().map(|p| p.root_msg_id.as_str());
                 let replies_to_pinned_root = narrow
                     && message.reply_to_id.is_some()
                     && message.reply_to_id.as_deref() == thread_root;
+
+                let unfurl_match = self.vm.unfurl_card_for_message(message);
+                let mut body_text = if message.deleted {
+                    "Message deleted".to_owned()
+                } else {
+                    let base = self.vm.render_message_text_with_slack_emoji(message);
+                    if let Some((_, ref cls)) = unfurl_match {
+                        omit_unfurled_url_from_body(&base, cls)
+                    } else {
+                        base
+                    }
+                };
+
                 if replies_to_pinned_root {
                     if message.reply_broadcast {
                         content_children.push(
@@ -2944,46 +2974,76 @@ impl PostboxShell {
                         );
                     }
                 } else if let Some(reply_id) = &message.reply_to_id {
-                    // Name the quoted message when it is loaded; fall back to its id.
-                    let quoted = self
-                        .vm
-                        .reply_preview_for(reply_id)
-                        .map(|(sender, snippet)| format!("{sender}: {snippet}"))
-                        .unwrap_or_else(|| reply_id.clone());
-                    let quote_label = if message.reply_broadcast {
-                        format!("Broadcast reply to {quoted}")
+                    let inline_quote = if !slack_style && !message.deleted {
+                        let (inline_quote, stripped_body) = split_leading_reply_quote(&body_text);
+                        body_text = stripped_body;
+                        inline_quote
                     } else {
-                        format!("Replying to {quoted}")
+                        None
                     };
+                    let quote = resolve_reply_quote(
+                        self.vm.reply_preview_for(reply_id),
+                        inline_quote,
+                        message.reply_broadcast,
+                    );
+                    let mut text_stack = div().flex_1().min_w_0().flex().flex_col().gap_0p5();
+                    let header = match (quote.broadcast, quote.sender.as_deref()) {
+                        (true, Some(sender)) => Some(format!("Broadcast reply · {sender}")),
+                        (true, None) => Some("Broadcast reply".to_owned()),
+                        (false, Some(sender)) => Some(sender.to_owned()),
+                        (false, None) => None,
+                    };
+                    if let Some(header) = header {
+                        text_stack = text_stack.child(
+                            div()
+                                .text_size(px(TYPE_LABEL_PX))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(rgb(p.foreground))
+                                .truncate()
+                                .child(header),
+                        );
+                    }
+                    let text_stack = text_stack.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "{id_prefix}-quote-snippet-{ix}"
+                            )))
+                            .test_support()
+                            .aria_label(SharedString::from(quote.snippet.clone()))
+                            .text_size(px(TYPE_TIME_PX))
+                            .text_color(rgb(p.muted_foreground))
+                            .child(quote.snippet),
+                    );
                     content_children.push(
                         div()
                             .id(SharedString::from(format!("{id_prefix}-quote-{ix}")))
                             .test_support()
-                            .px_2()
-                            .py_0p5()
-                            .rounded(px(REPLY_PREVIEW_RADIUS_PX))
+                            .w_full()
+                            .min_w_0()
+                            .px_2p5()
+                            .py_1p5()
+                            .mb_1()
+                            .rounded(px(ATTACHMENT_RADIUS_PX))
                             .bg(rgb(p.secondary))
-                            .when(narrow, |el| el.w_full().max_w_full().min_w_0())
-                            .text_size(px(label_px))
-                            .text_color(rgb(p.muted_foreground))
-                            // The strip already sits inside the text column, so it must not
-                            // indent again.
-                            .child(quote_label)
+                            .border_1()
+                            .border_color(rgb(p.border))
+                            .flex()
+                            .flex_row()
+                            .items_stretch()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("{id_prefix}-quote-bar-{ix}")))
+                                    .test_support()
+                                    .w(px(3.0))
+                                    .rounded_full()
+                                    .flex_shrink_0()
+                                    .bg(rgb(p.link)),
+                            )
+                            .child(text_stack)
                             .into_any_element(),
                     );
                 }
-
-                let unfurl_match = self.vm.unfurl_card_for_message(message);
-                let body_text = if message.deleted {
-                    "Message deleted".to_owned()
-                } else {
-                    let base = self.vm.render_message_text_with_slack_emoji(message);
-                    if let Some((_, ref cls)) = unfurl_match {
-                        omit_unfurled_url_from_body(&base, cls)
-                    } else {
-                        base
-                    }
-                };
 
                 if let Some(media_el) =
                     self.render_inline_media_element(message, &p, ix, id_prefix, &shell)
@@ -2997,6 +3057,7 @@ impl PostboxShell {
                         div()
                             .id(SharedString::from(format!("{id_prefix}-body-{ix}")))
                             .test_support()
+                            .aria_label(SharedString::from(body_text.clone()))
                             .w_full()
                             .min_w_0()
                             .flex()
@@ -4952,10 +5013,15 @@ impl Render for PostboxShell {
         // popups and the `+` menu anchor directly above it.
         let drop_accent = p.primary;
         let drop_background = p.accent;
+        let composer_radius = composer_card_radius_px(
+            !self.vm.staged_attachments().is_empty(),
+            self.vm.reply_preview_target().is_some(),
+            self.vm.composer_text(),
+        );
         let mut composer_section = div()
             .id("composer-container")
             .test_support()
-            .rounded(px(COMPOSER_CARD_RADIUS_PX))
+            .rounded(px(composer_radius))
             .key_context(
                 match (
                     self.vm.composer_text().is_empty(),
@@ -5823,6 +5889,29 @@ mod radius_tests {
     fn reply_preview_quotes_are_rows_not_pills() {
         assert_eq!(REPLY_PREVIEW_RADIUS_PX, RADIUS_ROW_PX);
         assert!(REPLY_PREVIEW_RADIUS_PX < RADIUS_BUBBLE_PX);
+    }
+
+    #[test]
+    fn attachment_and_expanded_composer_radii_are_cards_not_pills() {
+        assert_eq!(ATTACHMENT_RADIUS_PX, 8.0);
+        assert!(ATTACHMENT_RADIUS_PX < RADIUS_ROW_PX);
+        assert!(INLINE_IMAGE_RADIUS_PX < RADIUS_BUBBLE_PX);
+        assert_eq!(
+            composer_card_radius_px(false, false, "hi"),
+            COMPOSER_CARD_RADIUS_PX
+        );
+        assert_eq!(
+            composer_card_radius_px(true, false, ""),
+            COMPOSER_EXPANDED_RADIUS_PX
+        );
+        assert_eq!(
+            composer_card_radius_px(false, true, ""),
+            COMPOSER_EXPANDED_RADIUS_PX
+        );
+        assert_eq!(
+            composer_card_radius_px(false, false, "a\nb"),
+            COMPOSER_EXPANDED_RADIUS_PX
+        );
     }
 
     #[test]
@@ -8995,6 +9084,94 @@ mod desktop_tests {
                 }
             }
         }
+    }
+
+    #[gpui_kit::test]
+    fn whatsapp_reply_renders_standard_quote_card_without_raw_id(cx: &mut TestAppContext) {
+        let mut ctx = seeded_launch_ctx();
+        let chat = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
+        ctx.store
+            .upsert_message(&Message {
+                chat: chat.clone(),
+                msg_id: "reply-1".into(),
+                sender_id: "alice".into(),
+                sender_name: "Alice".into(),
+                from_me: false,
+                ts: "2025-01-15T12:05:00Z".into(),
+                body: "> Quoted question\nyeah not hard".into(),
+                reply_to_id: Some("3A9DD2049F13D55954E6".into()),
+                reply_broadcast: false,
+                media_kind: None,
+                mime_type: None,
+                filename: None,
+                file_size: None,
+                reactions: vec![],
+                read_status: ReadStatus::Read,
+                deleted: false,
+            })
+            .unwrap();
+        ctx.store
+            .upsert_message(&Message {
+                chat: chat.clone(),
+                msg_id: "plain-1".into(),
+                sender_id: "alice".into(),
+                sender_name: "Alice".into(),
+                from_me: false,
+                ts: "2025-01-15T12:06:00Z".into(),
+                body: "> literal quote line".into(),
+                reply_to_id: None,
+                reply_broadcast: false,
+                media_kind: None,
+                mime_type: None,
+                filename: None,
+                file_size: None,
+                reactions: vec![],
+                read_status: ReadStatus::Read,
+                deleted: false,
+            })
+            .unwrap();
+        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                this.vm.select_chat_key(&chat);
+                this.sync_after_vm_change(window, cx);
+            });
+            window.render_frame(cx);
+            let ix = row_ix(shell.read(cx).vm.timeline_items(), "reply-1");
+            assert!(window.try_find(format!("msg-quote-{ix}")).is_some());
+            let quote = window.find(format!("msg-quote-{ix}")).bounds();
+            let bar = window.find(format!("msg-quote-bar-{ix}")).bounds();
+            assert!(bar.left() >= quote.left());
+            assert!(bar.left() < quote.right());
+            assert!(bar.size.width <= px(3.0));
+            assert!(bar.size.height > px(0.0));
+
+            let quoted = window.find(format!("msg-quote-snippet-{ix}"));
+            assert_eq!(quoted.label(), Some("Quoted question"));
+            assert!(quoted.bounds().left() >= quote.left());
+            assert!(quoted.bounds().right() <= quote.right());
+
+            let plain_ix = row_ix(shell.read(cx).vm.timeline_items(), "plain-1");
+            assert_eq!(
+                window.find(format!("msg-body-{ix}")).label(),
+                Some("yeah not hard"),
+                "the reply body must render without its leading `> ` quote"
+            );
+            assert_eq!(
+                window.find(format!("msg-body-{plain_ix}")).label(),
+                Some("> literal quote line"),
+                "a normal non-reply message keeps a leading `> ` line"
+            );
+            let texts = gpui_kit::base::test_support::texts(window);
+            for text in &texts {
+                assert!(
+                    !text.text().contains("3A9DD2049F13D55954E6"),
+                    "a raw message id leaked: {}",
+                    text.text()
+                );
+            }
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

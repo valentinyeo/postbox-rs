@@ -58,6 +58,102 @@ pub struct TimelineOptions<'a> {
     pub now_unix: i64,
 }
 
+/// A reply quote resolved for display, never the raw replied-to message id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedReplyQuote {
+    pub sender: Option<String>,
+    pub snippet: String,
+    pub broadcast: bool,
+}
+
+/// Longest quoted snippet a quote card shows, in chars.
+const REPLY_QUOTE_MAX_CHARS: usize = 160;
+
+fn reply_quote_line_text(line: &str) -> Option<&str> {
+    let trimmed_start = line.trim_start();
+    if trimmed_start == ">" {
+        Some("")
+    } else if let Some(rest) = line.strip_prefix("> ") {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+/// Splits a WhatsApp-style leading `> quoted` block off a reply body, returning the quote
+/// text and the reply that follows it. A body that does not start with a quote line comes
+/// back untouched.
+pub fn split_leading_reply_quote(body: &str) -> (Option<String>, String) {
+    let lines: Vec<&str> = body
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect();
+    if lines
+        .first()
+        .copied()
+        .and_then(reply_quote_line_text)
+        .is_none()
+    {
+        return (None, body.to_owned());
+    }
+    let mut quote_parts = Vec::new();
+    let mut idx = 0;
+    while idx < lines.len() {
+        let Some(text) = reply_quote_line_text(lines[idx]) else {
+            break;
+        };
+        let text = text.trim();
+        if !text.is_empty() {
+            quote_parts.push(text.to_owned());
+        }
+        idx += 1;
+    }
+    if idx < lines.len() && lines[idx].trim().is_empty() {
+        idx += 1;
+    }
+    let remaining = lines[idx..].join("\n");
+    (Some(quote_parts.join(" ")), remaining)
+}
+
+fn truncate_reply_quote(snippet: &str) -> String {
+    if snippet.chars().count() <= REPLY_QUOTE_MAX_CHARS {
+        return snippet.to_owned();
+    }
+    let cut = snippet
+        .char_indices()
+        .nth(REPLY_QUOTE_MAX_CHARS - 1)
+        .map(|(ix, _)| ix)
+        .unwrap_or(snippet.len());
+    format!("{}…", snippet[..cut].trim_end())
+}
+
+/// Resolves the sender and snippet a reply quote card shows. Prefers the inline `> quote`
+/// text when the parent is not loaded, and never falls back to a raw message id.
+pub fn resolve_reply_quote(
+    parent: Option<(String, String)>,
+    inline_quote: Option<String>,
+    broadcast: bool,
+) -> ResolvedReplyQuote {
+    let sender = parent
+        .as_ref()
+        .map(|(sender, _)| sender.clone())
+        .filter(|sender| !sender.trim().is_empty() && sender != "message");
+    let inline = inline_quote
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty());
+    let parent_snippet = parent
+        .map(|(_, snippet)| snippet.trim().to_owned())
+        .filter(|text| !text.is_empty());
+    let snippet = inline
+        .or(parent_snippet)
+        .unwrap_or_else(|| "Original message".to_owned());
+    ResolvedReplyQuote {
+        sender,
+        snippet: truncate_reply_quote(&snippet),
+        broadcast,
+    }
+}
+
 /// Extracts the `YYYY-MM-DD` date prefix from an ISO-8601/RFC3339 timestamp string.
 pub fn date_prefix(ts: &str) -> &str {
     if ts.len() >= 10 && ts.is_char_boundary(10) {
@@ -1075,5 +1171,64 @@ mod tests {
             unescape_slack_entities("&amp;lt;stay&amp;gt;"),
             "&lt;stay&gt;"
         );
+    }
+
+    #[test]
+    fn split_leading_reply_quote_strips_whatsapp_quote_block() {
+        let (quote, body) = split_leading_reply_quote("> Is it easy to push?\nyeah not hard");
+        assert_eq!(quote.as_deref(), Some("Is it easy to push?"));
+        assert_eq!(body, "yeah not hard");
+
+        let (quote, body) = split_leading_reply_quote("> line one\n> line two\n\nyeah not hard");
+        assert_eq!(quote.as_deref(), Some("line one line two"));
+        assert_eq!(body, "yeah not hard");
+
+        assert_eq!(
+            split_leading_reply_quote("> Is it easy?\n"),
+            (Some("Is it easy?".to_owned()), String::new())
+        );
+        assert_eq!(
+            split_leading_reply_quote("plain body\n> late quote"),
+            (None, "plain body\n> late quote".to_owned())
+        );
+    }
+
+    #[test]
+    fn resolve_reply_quote_prefers_inline_quote_and_never_shows_raw_ids() {
+        let (inline, body) = split_leading_reply_quote("> Is it easy to push...\nyeah not hard");
+        assert_eq!(body, "yeah not hard");
+        let quote = resolve_reply_quote(None, inline, false);
+        assert_eq!(quote.sender, None);
+        assert_eq!(quote.snippet, "Is it easy to push...");
+        assert!(!quote.snippet.contains("3AD2CF1727C2C4290799"));
+        assert!(!quote.broadcast);
+
+        let (inline, body) = split_leading_reply_quote("> Is it easy...\nyeah not hard");
+        assert_eq!(body, "yeah not hard");
+        let quote = resolve_reply_quote(
+            Some(("Matt".to_owned(), "Parent text".to_owned())),
+            inline,
+            false,
+        );
+        assert_eq!(quote.sender.as_deref(), Some("Matt"));
+        assert_eq!(quote.snippet, "Is it easy...");
+
+        let quote = resolve_reply_quote(
+            Some(("message".to_owned(), "Parent text".to_owned())),
+            None,
+            false,
+        );
+        assert_eq!(quote.sender, None);
+        assert_eq!(quote.snippet, "Parent text");
+
+        let quote = resolve_reply_quote(None, None, false);
+        assert_eq!(quote.sender, None);
+        assert_eq!(quote.snippet, "Original message");
+
+        let long = "x".repeat(200);
+        let quote = resolve_reply_quote(Some(("Matt".to_owned(), long)), None, true);
+        assert_eq!(quote.snippet.chars().count(), 160);
+        assert!(quote.snippet.ends_with('…'));
+        assert!(quote.broadcast);
     }
 }

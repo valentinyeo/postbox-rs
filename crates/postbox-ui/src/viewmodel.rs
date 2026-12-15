@@ -216,10 +216,7 @@ fn strip_msg_account_prefix(id: &str) -> &str {
 /// with what was actually said rather than the previous quote lines.
 fn strip_leading_quote_block(body: &str) -> &str {
     let mut cursor = body;
-    loop {
-        let Some((line, rest)) = cursor.split_once('\n') else {
-            break;
-        };
+    while let Some((line, rest)) = cursor.split_once('\n') {
         let trimmed = line.trim_start();
         if trimmed == ">" || trimmed.starts_with("> ") {
             cursor = rest;

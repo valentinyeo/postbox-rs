@@ -3005,6 +3005,9 @@ impl PostboxShell {
                     }
                     let text_stack = text_stack.child(
                         div()
+                            .id(SharedString::from(format!("{id_prefix}-quote-snippet-{ix}")))
+                            .test_support()
+                            .aria_label(SharedString::from(quote.snippet.clone()))
                             .text_size(px(TYPE_TIME_PX))
                             .text_color(rgb(p.muted_foreground))
                             .child(quote.snippet),
@@ -9140,13 +9143,12 @@ mod desktop_tests {
             assert!(bar.size.width <= px(3.0));
             assert!(bar.size.height > px(0.0));
 
-            let texts = gpui_kit::base::test_support::texts(window);
-            let quoted = texts
-                .iter()
-                .find(|text| text.text() == "Quoted question")
-                .expect("the quote card must display the quoted text");
+            let quoted = window.find(format!("msg-quote-snippet-{ix}"));
+            assert_eq!(quoted.label(), Some("Quoted question"));
             assert!(quoted.bounds().left() >= quote.left());
             assert!(quoted.bounds().right() <= quote.right());
+
+            let texts = gpui_kit::base::test_support::texts(window);
             assert!(
                 texts.iter().any(|text| text.text() == "yeah not hard"),
                 "the reply body must render without its leading `> ` quote"

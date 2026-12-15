@@ -3005,7 +3005,9 @@ impl PostboxShell {
                     }
                     let text_stack = text_stack.child(
                         div()
-                            .id(SharedString::from(format!("{id_prefix}-quote-snippet-{ix}")))
+                            .id(SharedString::from(format!(
+                                "{id_prefix}-quote-snippet-{ix}"
+                            )))
                             .test_support()
                             .aria_label(SharedString::from(quote.snippet.clone()))
                             .text_size(px(TYPE_TIME_PX))

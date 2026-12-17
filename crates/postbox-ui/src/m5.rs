@@ -1,5 +1,5 @@
 //! Milestone 5 headless state & controller for Feature #32:
-//! Deepgram Nova-3 live streaming dictation, anchored interim-span replacement,
+//! Cohere Transcribe 2 live dictation, anchored interim-span replacement,
 //! readback tamper guard (`live_detached`), origin `ChatKey` draft isolation,
 //! `CloseStream` final single replacement, `Ctrl+Enter` finish+auto-send, `Esc` cancel+restore,
 //! and 8-bar `micPill` waveform history.
@@ -282,7 +282,7 @@ impl PostboxViewModel {
         }
     }
 
-    /// `Ctrl+D`: toggles live Deepgram Nova-3 streaming dictation.
+    /// `Ctrl+D`: toggles live Cohere Transcribe 2 dictation.
     pub fn toggle_dictation(&mut self, window_active: bool) -> bool {
         if !window_active {
             return false;
@@ -306,7 +306,7 @@ impl PostboxViewModel {
             return false;
         };
         if !self.m4.deepgram_key_available {
-            self.status_notice = Some("Set DEEPGRAM_API_KEY to enable dictation".to_owned());
+            self.status_notice = Some("Set COHERE_API_KEY to enable dictation".to_owned());
             return false;
         }
 

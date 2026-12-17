@@ -3,7 +3,7 @@ use crate::audio_service::{
     persist_microphone_pref, persist_transcript_to_store, spawn_format_task,
     spawn_transcription_task,
 };
-use postbox_audio::{DeepgramRestClient, TranscriptFormatter};
+use postbox_audio::{CohereTranscribeClient, TranscriptFormatter, VoiceTranscribeTarget};
 use postbox_core::archive::{IncomingProbeMessage, PendingArchiveIntent, unix_seconds};
 use postbox_core::deep_link::normalize_slack_workspace_url;
 use postbox_core::outbox::{
@@ -288,7 +288,7 @@ pub fn spawn_sync_engine(
     store_loc: StoreLocation,
     data_dir: PathBuf,
     giphy_api_key: Option<String>,
-    deepgram_api_key: Option<String>,
+    voice_target: Option<VoiceTranscribeTarget>,
     format_provider: Option<FormatProviderConfig>,
     audio_backend: Arc<dyn AudioBackend>,
     worker: SyncWorkerHandle,
@@ -366,7 +366,7 @@ pub fn spawn_sync_engine(
                     worker,
                     data_dir,
                     giphy_api_key,
-                    deepgram_api_key,
+                    voice_target,
                     format_provider,
                     audio_backend,
                 );
@@ -507,8 +507,8 @@ struct SyncEngine {
     bg_burst_started_ms: u64,
     bg_burst_files_started: usize,
     bg_drain_pending: bool,
-    deepgram_api_key: Arc<std::sync::Mutex<Option<String>>>,
-    deepgram_client: DeepgramRestClient,
+    voice_target: Arc<std::sync::Mutex<Option<VoiceTranscribeTarget>>>,
+    cohere_client: CohereTranscribeClient,
     format_provider: Option<FormatProviderConfig>,
     formatter: TranscriptFormatter,
     audio_worker: AudioWorkerHandle,
@@ -561,7 +561,7 @@ impl SyncEngine {
         worker: SyncWorkerHandle,
         data_dir: PathBuf,
         giphy_api_key: Option<String>,
-        deepgram_api_key: Option<String>,
+        voice_target: Option<VoiceTranscribeTarget>,
         format_provider: Option<FormatProviderConfig>,
         audio_backend: Arc<dyn AudioBackend>,
     ) -> Self {
@@ -574,10 +574,10 @@ impl SyncEngine {
         let (bg_tx, bg_rx) = mpsc::unbounded_channel();
         let audio_worker =
             AudioWorkerHandle::spawn(Arc::clone(&audio_backend), worker.event_tx.clone());
-        let deepgram_api_key = Arc::new(std::sync::Mutex::new(deepgram_api_key));
+        let voice_target = Arc::new(std::sync::Mutex::new(voice_target));
         let dictation_controller = LiveDictationController::new(
             audio_backend,
-            Arc::clone(&deepgram_api_key),
+            Arc::clone(&voice_target),
             worker.event_tx.clone(),
         );
         let now = Instant::now();
@@ -629,8 +629,8 @@ impl SyncEngine {
             bg_burst_started_ms: 0,
             bg_burst_files_started: 0,
             bg_drain_pending: false,
-            deepgram_api_key,
-            deepgram_client: DeepgramRestClient::new(),
+            voice_target,
+            cohere_client: CohereTranscribeClient::new(),
             format_provider,
             formatter: TranscriptFormatter::new(),
             audio_worker,
@@ -1408,8 +1408,8 @@ impl SyncEngine {
                     });
                 } else {
                     spawn_transcription_task(
-                        self.deepgram_client.clone(),
-                        Arc::clone(&self.deepgram_api_key),
+                        self.cohere_client.clone(),
+                        Arc::clone(&self.voice_target),
                         chat,
                         msg_id,
                         path,

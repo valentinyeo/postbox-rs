@@ -1754,7 +1754,7 @@ impl PostboxShell {
         if !self.vm.deepgram_key_available() {
             let plat = NativePlatform::default();
             if let postbox_platform::ApiKeyOutcome::Ready(_) =
-                postbox_platform::discover_deepgram_api_key_from_system(&plat, &plat)
+                postbox_platform::discover_cohere_api_key_from_system(&plat, &plat)
             {
                 self.vm.set_deepgram_key_available(true);
             }

@@ -8781,7 +8781,8 @@ mod desktop_tests {
                         .iter()
                         .any(|cmd| matches!(
                             cmd,
-                            SyncCommand::FetchAvatar { .. } | SyncCommand::FetchWorkspaceIcon { .. }
+                            SyncCommand::FetchAvatar { .. }
+                                | SyncCommand::FetchWorkspaceIcon { .. }
                         ))
                 );
             });

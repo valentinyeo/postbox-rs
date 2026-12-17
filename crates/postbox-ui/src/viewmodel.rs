@@ -272,7 +272,7 @@ pub struct PostboxViewModel {
     version: String,
 
     hub_status: HubConnectionStatus,
-    sync_cmd_tx: Option<async_channel::Sender<SyncCommand>>,
+    pub(crate) sync_cmd_tx: Option<async_channel::Sender<SyncCommand>>,
     emitted_sync_commands: Vec<SyncCommand>,
 
     theme: ThemeChoice,
@@ -4921,8 +4921,9 @@ mod tests {
         .unwrap()
         .unwrap();
 
-        let mut vm = PostboxViewModel::new_uninitialized(store, Keymap::postbox_defaults(), "0.1.0")
-            .with_data_dir(data_dir.clone());
+        let mut vm =
+            PostboxViewModel::new_uninitialized(store, Keymap::postbox_defaults(), "0.1.0")
+                .with_data_dir(data_dir.clone());
         vm.initialize();
 
         let target_idx = vm
@@ -4968,8 +4969,9 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let mut vm = PostboxViewModel::new_uninitialized(store, Keymap::postbox_defaults(), "0.1.0")
-            .with_data_dir(cached_dir.clone());
+        let mut vm =
+            PostboxViewModel::new_uninitialized(store, Keymap::postbox_defaults(), "0.1.0")
+                .with_data_dir(cached_dir.clone());
         let (tx, rx) = async_channel::bounded(16);
         vm.attach_sync_sender(tx);
         vm.refresh_accounts();
@@ -4981,9 +4983,12 @@ mod tests {
         );
         assert!(rx.try_recv().is_err());
 
-        let mut uncached_vm =
-            PostboxViewModel::new_uninitialized(seeded_store(), Keymap::postbox_defaults(), "0.1.0")
-                .with_data_dir(uncached_dir.clone());
+        let mut uncached_vm = PostboxViewModel::new_uninitialized(
+            seeded_store(),
+            Keymap::postbox_defaults(),
+            "0.1.0",
+        )
+        .with_data_dir(uncached_dir.clone());
         uncached_vm.refresh_accounts();
         assert!(uncached_vm.workspace_icon_path_for("T1").is_none());
         assert!(!uncached_vm.m3().workspace_icon_requested.contains("T1"));

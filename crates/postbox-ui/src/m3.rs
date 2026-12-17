@@ -618,7 +618,9 @@ impl PostboxViewModel {
         let avatar_dir = self.m3.data_dir.join("avatars");
         match resolve_workspace_icon_cache(&self.store, &avatar_dir, team, now_unix) {
             Ok(AvatarCacheLookup::Ready(path)) => {
-                self.m3.workspace_icon_paths.insert(team.to_owned(), Some(path));
+                self.m3
+                    .workspace_icon_paths
+                    .insert(team.to_owned(), Some(path));
                 false
             }
             Ok(AvatarCacheLookup::Missing) => {
@@ -627,7 +629,9 @@ impl PostboxViewModel {
             }
             Ok(AvatarCacheLookup::NeedsFetch { fallback_path }) => {
                 if let Some(path) = fallback_path {
-                    self.m3.workspace_icon_paths.insert(team.to_owned(), Some(path));
+                    self.m3
+                        .workspace_icon_paths
+                        .insert(team.to_owned(), Some(path));
                 }
                 true
             }

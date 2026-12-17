@@ -8722,6 +8722,75 @@ mod desktop_tests {
     }
 
     #[gpui_kit::test]
+    fn startup_decodes_precached_disk_avatar_and_workspace_icon_without_sync_events(
+        cx: &mut TestAppContext,
+    ) {
+        let data_dir = unique_desktop_test_dir("startup_cache");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let png_bytes =
+            postbox_media::paste::encode_png(32, 32, &vec![180u8; 32 * 32 * 4]).unwrap();
+        let mut ctx = seeded_launch_ctx();
+        ctx.data_dir = data_dir.clone();
+        let alice_key = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
+        let avatar_dir = data_dir.join("avatars");
+        let now = crate::viewmodel::now_epoch_secs_public();
+        let avatar_path = postbox_media::avatar::commit_avatar_fetch_result(
+            &ctx.store,
+            &avatar_dir,
+            &alice_key,
+            now,
+            Ok(postbox_hub::AvatarFetchState::Ready(png_bytes.clone())),
+        )
+        .unwrap()
+        .unwrap();
+        let ws_path = postbox_media::avatar::commit_workspace_icon_fetch_result(
+            &ctx.store,
+            &avatar_dir,
+            "T1",
+            now,
+            Ok(Some(png_bytes)),
+        )
+        .unwrap()
+        .unwrap();
+
+        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("chat-avatar-img-0").is_some(),
+                "expected cached avatar decoded and rendered on startup"
+            );
+            assert!(window.try_find("view-tab-3").is_some());
+            shell.update(cx, |this, _| {
+                let keys = this.gpu_textures.resident_keys();
+                assert!(
+                    keys.iter().any(|key| key.starts_with("avatar:")),
+                    "expected cached avatar texture resident on startup, got {keys:?}"
+                );
+                assert!(
+                    keys.iter().any(|key| key.starts_with("wsicon:T1:")),
+                    "expected cached workspace icon texture resident on startup, got {keys:?}"
+                );
+                assert_eq!(this.vm.avatar_path_for(&alice_key), Some(&avatar_path));
+                assert_eq!(this.vm.workspace_icon_path_for("T1"), Some(&ws_path));
+                assert!(
+                    !this
+                        .vm
+                        .take_emitted_sync_commands()
+                        .iter()
+                        .any(|cmd| matches!(
+                            cmd,
+                            SyncCommand::FetchAvatar { .. } | SyncCommand::FetchWorkspaceIcon { .. }
+                        ))
+                );
+            });
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[gpui_kit::test]
     fn off_ui_thread_decode_loads_inline_media_avatar_workspace_icon_slack_emoji_and_unfurl_thumb(
         cx: &mut TestAppContext,
     ) {

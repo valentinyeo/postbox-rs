@@ -1397,9 +1397,14 @@ impl PostboxViewModel {
             .filter(|a| a.provider == Provider::Slack)
             .map(|a| a.account_id.clone())
             .collect();
+        let now = now_epoch_secs();
         for team in slack_teams {
-            if self.m3.workspace_icon_requested.insert(team.clone()) {
-                self.emit_sync_command(SyncCommand::FetchWorkspaceIcon { team });
+            if self.preload_cached_workspace_icon(&team, now)
+                && !self.m3.workspace_icon_requested.contains(&team)
+                && self.sync_cmd_tx.is_some()
+                && self.emit_sync_command(SyncCommand::FetchWorkspaceIcon { team: team.clone() })
+            {
+                self.m3.workspace_icon_requested.insert(team);
             }
         }
     }
@@ -1495,19 +1500,27 @@ impl PostboxViewModel {
         }
         self.refresh_messages();
 
-        let avatar_targets: Vec<ChatKey> = self
+        let now = now_epoch_secs();
+        let avatar_keys: Vec<ChatKey> = self
             .chats
             .iter()
             .filter(|c| postbox_media::avatar::chat_avatar_enabled(c.key.provider))
-            .filter(|c| !self.m3.avatar_requested.contains(&c.key))
-            .take(32)
             .map(|c| c.key.clone())
             .collect();
+        let mut avatar_targets = Vec::new();
+        for key in avatar_keys {
+            if self.preload_cached_avatar(&key, now) && !self.m3.avatar_requested.contains(&key) {
+                avatar_targets.push(key);
+            }
+        }
+        avatar_targets.truncate(32);
         for chat in avatar_targets {
             if self.sync_cmd_tx.as_ref().is_some_and(|tx| tx.len() >= 128) {
                 break;
             }
-            if self.emit_sync_command(SyncCommand::FetchAvatar { chat: chat.clone() }) {
+            if self.sync_cmd_tx.is_some()
+                && self.emit_sync_command(SyncCommand::FetchAvatar { chat: chat.clone() })
+            {
                 self.m3.avatar_requested.insert(chat);
             }
         }
@@ -4844,6 +4857,146 @@ mod tests {
             .filter(|command| matches!(command, SyncCommand::FetchAvatar { .. }))
             .count();
         assert!((1..=33).contains(&avatars));
+    }
+
+    #[test]
+    fn initialize_preloads_cached_avatar_beyond_first_32_without_sync_bridge() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data_dir = std::env::temp_dir().join(format!(
+            "postbox_vm_avatar_cache_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .upsert_account(&Account {
+                provider: Provider::Whatsapp,
+                account_id: "main".into(),
+                label: "WhatsApp".into(),
+                state: "connected".into(),
+                sort_order: 1,
+                last_event_at: None,
+            })
+            .unwrap();
+        let mut target = None;
+        for index in 0..40 {
+            let key = ChatKey::new(
+                Provider::Whatsapp,
+                "main",
+                format!("contact-{index}@s.whatsapp.net"),
+            );
+            if index == 0 {
+                target = Some(key.clone());
+            }
+            store
+                .upsert_chat(
+                    &Chat {
+                        key,
+                        title: format!("Contact {index}"),
+                        is_group: false,
+                        archived_local: false,
+                        archived_remote: false,
+                        pinned: false,
+                        unread_count: 0,
+                        last_msg_ts: format!("2025-01-15T12:{index:02}:00Z"),
+                        last_msg_preview: "hi".into(),
+                        avatar_hash: None,
+                    },
+                    100,
+                )
+                .unwrap();
+        }
+        let target = target.unwrap();
+        let now = now_epoch_secs();
+        let avatar_path = postbox_media::avatar::commit_avatar_fetch_result(
+            &store,
+            &data_dir.join("avatars"),
+            &target,
+            now,
+            Ok(postbox_hub::AvatarFetchState::Ready(b"AVATAR".to_vec())),
+        )
+        .unwrap()
+        .unwrap();
+
+        let mut vm = PostboxViewModel::new_uninitialized(store, Keymap::postbox_defaults(), "0.1.0")
+            .with_data_dir(data_dir.clone());
+        vm.initialize();
+
+        let target_idx = vm
+            .chats()
+            .iter()
+            .position(|chat| chat.key == target)
+            .unwrap();
+        assert!(target_idx >= 32, "target chat index was {target_idx}");
+        assert_eq!(vm.avatar_path_for(&target), Some(&avatar_path));
+        assert!(
+            !vm.take_emitted_sync_commands()
+                .iter()
+                .any(|cmd| matches!(cmd, SyncCommand::FetchAvatar { chat } if chat == &target))
+        );
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn refresh_accounts_preloads_cached_workspace_icon_and_does_not_poison_uncached() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let cached_dir = std::env::temp_dir().join(format!(
+            "postbox_vm_wsicon_cached_{}_{nanos}",
+            std::process::id()
+        ));
+        let uncached_dir = std::env::temp_dir().join(format!(
+            "postbox_vm_wsicon_uncached_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&cached_dir).unwrap();
+        std::fs::create_dir_all(&uncached_dir).unwrap();
+
+        let store = seeded_store();
+        let now = now_epoch_secs();
+        let icon_path = postbox_media::avatar::commit_workspace_icon_fetch_result(
+            &store,
+            &cached_dir.join("avatars"),
+            "T1",
+            now,
+            Ok(Some(b"ICON".to_vec())),
+        )
+        .unwrap()
+        .unwrap();
+        let mut vm = PostboxViewModel::new_uninitialized(store, Keymap::postbox_defaults(), "0.1.0")
+            .with_data_dir(cached_dir.clone());
+        let (tx, rx) = async_channel::bounded(16);
+        vm.attach_sync_sender(tx);
+        vm.refresh_accounts();
+        assert_eq!(vm.workspace_icon_path_for("T1"), Some(&icon_path));
+        assert!(
+            !vm.take_emitted_sync_commands()
+                .iter()
+                .any(|cmd| matches!(cmd, SyncCommand::FetchWorkspaceIcon { .. }))
+        );
+        assert!(rx.try_recv().is_err());
+
+        let mut uncached_vm =
+            PostboxViewModel::new_uninitialized(seeded_store(), Keymap::postbox_defaults(), "0.1.0")
+                .with_data_dir(uncached_dir.clone());
+        uncached_vm.refresh_accounts();
+        assert!(uncached_vm.workspace_icon_path_for("T1").is_none());
+        assert!(!uncached_vm.m3().workspace_icon_requested.contains("T1"));
+        let (tx, rx) = async_channel::bounded(16);
+        uncached_vm.attach_sync_sender(tx);
+        uncached_vm.refresh_accounts();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            SyncCommand::FetchWorkspaceIcon { team } if team == "T1"
+        ));
+
+        let _ = std::fs::remove_dir_all(&cached_dir);
+        let _ = std::fs::remove_dir_all(&uncached_dir);
     }
 
     #[test]

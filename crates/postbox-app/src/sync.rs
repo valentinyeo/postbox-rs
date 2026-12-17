@@ -1078,16 +1078,18 @@ impl SyncEngine {
                             let avatar_sem = Arc::clone(&self.avatar_sem);
                             let bg_tx = self.bg_tx.clone();
                             tokio::spawn(async move {
-                                let _permit = avatar_sem
-                                    .acquire_owned()
-                                    .await
-                                    .expect("avatar semaphore is never closed");
                                 let mut outcome = Ok(AvatarFetchState::Pending);
                                 for attempt in 0..3 {
                                     if attempt > 0 {
                                         tokio::time::sleep(Duration::from_secs(15)).await;
                                     }
-                                    outcome = client.fetch_avatar_state(&chat.id).await;
+                                    outcome = {
+                                        let _permit = avatar_sem
+                                            .acquire_owned()
+                                            .await
+                                            .expect("avatar semaphore is never closed");
+                                        client.fetch_avatar_state(&chat.id).await
+                                    };
                                     if !matches!(outcome, Ok(AvatarFetchState::Pending)) {
                                         break;
                                     }
@@ -3784,6 +3786,7 @@ mod tests {
         message_fetches: Vec<String>,
         message_statuses: HashMap<String, u16>,
         response_gates: HashMap<String, Arc<tokio::sync::Semaphore>>,
+        avatar_statuses: HashMap<String, u16>,
         request_tx: Option<mpsc::UnboundedSender<String>>,
         events_body: String,
         event_chunks: Option<mpsc::UnboundedReceiver<String>>,
@@ -3879,6 +3882,24 @@ mod tests {
                             .cloned()
                             .unwrap_or_else(|| "[]".to_owned());
                         (*g.message_statuses.get(&chat).unwrap_or(&200), payload)
+                    } else if method == "GET" && target.starts_with("/v1/wazig/avatar/") {
+                        let chat = target
+                            .trim_start_matches("/v1/wazig/avatar/")
+                            .replace("%3A", ":")
+                            .replace("%40", "@");
+                        let status = st
+                            .lock()
+                            .unwrap()
+                            .avatar_statuses
+                            .get(&chat)
+                            .copied()
+                            .unwrap_or(404);
+                        let body = if status == 202 {
+                            r#"{"status":"queued"}"#
+                        } else {
+                            "{}"
+                        };
+                        (status, body.to_owned())
                     } else if method == "GET" && target == "/v1/wazig/events" {
                         (200, st.lock().unwrap().events_body.clone())
                     } else if method == "POST" && target == "/v1/wazig/mark-read" {
@@ -5521,6 +5542,69 @@ mod tests {
         }
         assert!(engine.avatar_in_flight.is_empty());
         assert_eq!(engine.avatar_sem.available_permits(), 4);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn avatar_fetch_releases_semaphore_during_pending_retry_sleep() {
+        let pending_chats: Vec<_> = (0..4)
+            .map(|i| {
+                ChatKey::new(
+                    Provider::Whatsapp,
+                    "personal",
+                    format!("personal:pending-{i}@s.whatsapp.net"),
+                )
+            })
+            .collect();
+        let fast_chat = ChatKey::new(Provider::Telegram, "telegram", "telegram:fast");
+        let (request_tx, mut request_rx) = mpsc::unbounded_channel();
+        let state = Arc::new(Mutex::new(MockState {
+            avatar_statuses: pending_chats
+                .iter()
+                .map(|chat| (chat.id.clone(), 202))
+                .collect(),
+            request_tx: Some(request_tx),
+            ..Default::default()
+        }));
+        let (endpoint, server) = start_mock_server(state).await;
+        let client = HubClient::new(endpoint, "test-token").unwrap();
+        let dir = TestDir::new("sync-avatar-pending-sem");
+        let (_bridge, worker) = create_sync_bridge();
+        let mut engine = SyncEngine::with_m3(
+            client,
+            Store::open_in_memory().unwrap(),
+            worker,
+            dir.path().to_owned(),
+            None,
+        );
+        for chat in &pending_chats {
+            engine.handle_command(SyncCommand::FetchAvatar { chat: chat.clone() });
+        }
+        for _ in 0..pending_chats.len() {
+            tokio::time::timeout(Duration::from_secs(2), request_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while engine.avatar_sem.available_permits() != 4 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("pending retry sleeps must release all avatar permits");
+
+        engine.handle_command(SyncCommand::FetchAvatar {
+            chat: fast_chat.clone(),
+        });
+        let result = tokio::time::timeout(Duration::from_secs(2), engine.bg_rx.recv())
+            .await
+            .expect("fast Telegram avatar must not starve behind pending WhatsApp retries")
+            .unwrap();
+        match result {
+            BackgroundTaskResult::AvatarFetched { chat, .. } => assert_eq!(chat, fast_chat),
+            _ => panic!("expected AvatarFetched for fast chat"),
+        }
         server.abort();
     }
 

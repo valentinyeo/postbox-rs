@@ -709,13 +709,7 @@ async fn run_cohere_dictation_session(
     };
 
     let client = CohereTranscribeClient::new();
-    let fut = client.transcribe_bytes(
-        &wav,
-        "audio/wav",
-        config.language,
-        &config.target,
-        |_| None,
-    );
+    let fut = client.transcribe_bytes(&wav, "audio/wav", config.language, &config.target, |_| None);
     tokio::pin!(fut);
     let result = loop {
         tokio::select! {
@@ -1007,7 +1001,11 @@ mod tests {
         assert_eq!(calls[0].path, "/v2/audio/transcriptions");
         assert_eq!(calls[0].auth, "Bearer old-key");
         assert_eq!(calls[1].auth, "Bearer new-key");
-        assert!(calls[0].content_type.starts_with("multipart/form-data; boundary="));
+        assert!(
+            calls[0]
+                .content_type
+                .starts_with("multipart/form-data; boundary=")
+        );
         assert_eq!(calls[0].accept, "application/json");
         assert_eq!(calls[0].user_agent, "postbox-rs");
         let body = String::from_utf8_lossy(calls[0].body.as_slice());
@@ -1020,8 +1018,8 @@ mod tests {
 
     #[tokio::test]
     async fn direct_cohere_client_does_not_retry_when_key_unchanged() {
-        let (base, reqs) = spawn_cohere_mock(vec![(401, r#"{"message":"unauthorized"}"#.into())])
-            .await;
+        let (base, reqs) =
+            spawn_cohere_mock(vec![(401, r#"{"message":"unauthorized"}"#.into())]).await;
         let client = CohereTranscribeClient::new();
         let target = VoiceTranscribeTarget::DirectCohere {
             base_url: base,

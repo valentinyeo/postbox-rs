@@ -1,19 +1,19 @@
 //! Dedicated M4 audio playback/recording worker thread (0% idle when stopped) and
-//! offline-capable bridge so voice playback, recording, mic enumeration, and Deepgram
+//! offline-capable bridge so voice playback, recording, mic enumeration, and Cohere
 //! transcription work identically whether Hub is connected or unconfigured.
 
 use postbox_audio::{
-    DeepgramRestClient, DictationError, FormatCache, FormatCacheKey, LiveDictationConfig,
-    LiveDictationPhase, LiveDictationSession, PLAYBACK_POLL_INTERVAL, PlayerState,
+    CohereDictationConfig, CohereDictationSession, CohereTranscribeClient, DictationError,
+    FormatCache, FormatCacheKey, LiveDictationPhase, PLAYBACK_POLL_INTERVAL, PlayerState,
     RECORDING_POLL_INTERVAL, RECORDING_TICK_INTERVAL, TranscriptFormatter, VoicePlayer,
-    VoiceRecorder, write_formatted_txt_sidecar, write_transcript_sidecars,
+    VoiceRecorder, VoiceTranscribeTarget, write_formatted_txt_sidecar, write_transcript_sidecars,
 };
 use postbox_core::ChatKey;
 use postbox_core::dictation::DictationLanguage;
 use postbox_core::voice::{PlaybackSpeed, TranscriptError, VoiceSpeakerContext};
 use postbox_platform::{
     ApiKeyOutcome, AudioBackend, FormatProviderConfig, NativePlatform,
-    discover_deepgram_api_key_from_system, refresh_deepgram_api_key_if_changed_from_system,
+    discover_cohere_api_key_from_system, refresh_cohere_api_key_if_changed_from_system,
     save_dictation_language, save_microphone_choice,
 };
 use postbox_store::Store;
@@ -340,10 +340,45 @@ fn run_audio_worker(
     }
 }
 
+fn cohere_dictation_message(err: DictationError) -> &'static str {
+    match err {
+        DictationError::MissingKey => "Set COHERE_API_KEY to enable dictation",
+        DictationError::NetworkFailed
+        | DictationError::ApiFailed
+        | DictationError::TranscriptionFailed => {
+            "Dictation failed; check the microphone and COHERE_API_KEY"
+        }
+        other => other.user_message(),
+    }
+}
+
+fn resolve_voice_target(
+    slot: &Mutex<Option<VoiceTranscribeTarget>>,
+) -> Option<VoiceTranscribeTarget> {
+    let mut guard = slot.lock().ok();
+    let existing = guard
+        .as_deref()
+        .and_then(|opt| opt.clone())
+        .filter(|target| !target.bearer_token().trim().is_empty());
+    if let Some(target) = existing {
+        return Some(target);
+    }
+    let plat = NativePlatform::default();
+    if let ApiKeyOutcome::Ready(found) = discover_cohere_api_key_from_system(&plat, &plat) {
+        let target = VoiceTranscribeTarget::direct_cohere(found);
+        if let Some(g) = guard.as_deref_mut() {
+            *g = Some(target.clone());
+        }
+        Some(target)
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_transcription_task(
-    deepgram_client: DeepgramRestClient,
-    deepgram_api_key: Arc<Mutex<Option<String>>>,
+    cohere_client: CohereTranscribeClient,
+    voice_target: Arc<Mutex<Option<VoiceTranscribeTarget>>>,
     chat: ChatKey,
     msg_id: String,
     path: PathBuf,
@@ -353,12 +388,7 @@ pub fn spawn_transcription_task(
     event_tx: async_channel::Sender<SyncEvent>,
 ) {
     tokio::spawn(async move {
-        let current_key = deepgram_api_key
-            .lock()
-            .ok()
-            .and_then(|guard| guard.clone())
-            .filter(|k| !k.trim().is_empty());
-        let Some(api_key) = current_key else {
+        let Some(target) = resolve_voice_target(&voice_target) else {
             let _ = event_tx.try_send(SyncEvent::TranscriptFailed {
                 chat,
                 msg_id,
@@ -367,15 +397,17 @@ pub fn spawn_transcription_task(
             return;
         };
 
-        let key_slot = Arc::clone(&deepgram_api_key);
-        let result = deepgram_client
-            .transcribe_file(&path, &mime_type, language, &api_key, move |curr| {
+        let target_slot = Arc::clone(&voice_target);
+        let result = cohere_client
+            .transcribe_file(&path, &mime_type, language, &target, move |curr| {
                 let plat = NativePlatform::default();
-                let refreshed = refresh_deepgram_api_key_if_changed_from_system(curr, &plat, &plat);
+                let refreshed = refresh_cohere_api_key_if_changed_from_system(curr, &plat, &plat);
                 if let Some(ref new_key) = refreshed
-                    && let Ok(mut guard) = key_slot.lock()
+                    && let Ok(mut guard) = target_slot.lock()
+                    && let Some(VoiceTranscribeTarget::DirectCohere { api_key, .. }) =
+                        guard.as_mut()
                 {
-                    *guard = Some(new_key.clone());
+                    *api_key = new_key.clone();
                 }
                 refreshed
             })
@@ -460,12 +492,12 @@ enum LiveMgrCmd {
     Cancel,
 }
 
-/// Manages active M5 `LiveDictationSession` lifecycle (shared by both online `SyncEngine` and
-/// offline audio worker), streaming `SyncEvent::Dictation*` and performing a single `401`/
-/// `ApiFailed` key-refresh retry via `refresh_deepgram_api_key_if_changed_from_system`.
+/// Manages active M5 `CohereDictationSession` lifecycle (shared by both online `SyncEngine` and
+/// offline audio worker), streaming `SyncEvent::Dictation*` and performing a single `ApiFailed`
+/// key-refresh retry via `refresh_cohere_api_key_if_changed_from_system`.
 pub struct LiveDictationController {
     backend: Arc<dyn AudioBackend>,
-    deepgram_api_key: Arc<Mutex<Option<String>>>,
+    voice_target: Arc<Mutex<Option<VoiceTranscribeTarget>>>,
     event_tx: async_channel::Sender<SyncEvent>,
     active: Option<(u64, tokio::sync::mpsc::UnboundedSender<LiveMgrCmd>)>,
 }
@@ -473,12 +505,12 @@ pub struct LiveDictationController {
 impl LiveDictationController {
     pub fn new(
         backend: Arc<dyn AudioBackend>,
-        deepgram_api_key: Arc<Mutex<Option<String>>>,
+        voice_target: Arc<Mutex<Option<VoiceTranscribeTarget>>>,
         event_tx: async_channel::Sender<SyncEvent>,
     ) -> Self {
         Self {
             backend,
-            deepgram_api_key,
+            voice_target,
             event_tx,
             active: None,
         }
@@ -492,33 +524,10 @@ impl LiveDictationController {
     ) {
         self.shutdown();
 
-        let initial_key = {
-            let mut guard = self.deepgram_api_key.lock().ok();
-            let existing = guard
-                .as_deref()
-                .and_then(|opt| opt.clone())
-                .filter(|k| !k.trim().is_empty());
-            if let Some(k) = existing {
-                Some(k)
-            } else {
-                let plat = NativePlatform::default();
-                if let ApiKeyOutcome::Ready(found) =
-                    discover_deepgram_api_key_from_system(&plat, &plat)
-                {
-                    if let Some(g) = guard.as_deref_mut() {
-                        *g = Some(found.clone());
-                    }
-                    Some(found)
-                } else {
-                    None
-                }
-            }
-        };
-
-        let Some(initial_key) = initial_key else {
+        let Some(target) = resolve_voice_target(&self.voice_target) else {
             let _ = self.event_tx.try_send(SyncEvent::DictationFailed {
                 generation,
-                message: DictationError::MissingKey.user_message().to_owned(),
+                message: cohere_dictation_message(DictationError::MissingKey).to_owned(),
             });
             return;
         };
@@ -527,18 +536,18 @@ impl LiveDictationController {
         self.active = Some((generation, cmd_tx));
 
         let backend = Arc::clone(&self.backend);
-        let key_slot = Arc::clone(&self.deepgram_api_key);
+        let target_slot = Arc::clone(&self.voice_target);
         let event_tx = self.event_tx.clone();
 
         tokio::spawn(async move {
             run_live_dictation_bridge(
                 backend,
-                key_slot,
+                target_slot,
                 event_tx,
                 generation,
                 language,
                 preferred_mic,
-                initial_key,
+                target,
                 cmd_rx,
             )
             .await;
@@ -579,27 +588,27 @@ impl Drop for LiveDictationController {
 #[allow(clippy::too_many_arguments)]
 async fn run_live_dictation_bridge(
     backend: Arc<dyn AudioBackend>,
-    key_slot: Arc<Mutex<Option<String>>>,
+    target_slot: Arc<Mutex<Option<VoiceTranscribeTarget>>>,
     event_tx: async_channel::Sender<SyncEvent>,
     generation: u64,
     language: DictationLanguage,
     preferred_mic: Option<String>,
-    initial_key: String,
+    initial_target: VoiceTranscribeTarget,
     mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<LiveMgrCmd>,
 ) {
-    let mut active_key = initial_key;
+    let mut active_target = initial_target;
     let mut retried_key_once = false;
 
     loop {
-        let mut cfg = LiveDictationConfig::new(active_key.clone(), language);
+        let mut cfg = CohereDictationConfig::new(active_target.clone(), language);
         cfg.preferred_mic_name = preferred_mic.clone();
 
-        let session = match LiveDictationSession::start(Arc::clone(&backend), cfg) {
+        let session = match CohereDictationSession::start(Arc::clone(&backend), cfg) {
             Ok(s) => s,
             Err(err) => {
                 let _ = event_tx.try_send(SyncEvent::DictationFailed {
                     generation,
-                    message: err.user_message().to_owned(),
+                    message: cohere_dictation_message(err).to_owned(),
                 });
                 return;
             }
@@ -608,7 +617,6 @@ async fn run_live_dictation_bridge(
         let mut rx = session.subscribe();
         let mut saw_connected = false;
         let mut saw_draining = false;
-        let mut last_revision = 0u64;
         let mut last_level = 0u8;
 
         let terminal = loop {
@@ -616,14 +624,6 @@ async fn run_live_dictation_bridge(
             if snap.phase == LiveDictationPhase::Recording && !saw_connected {
                 saw_connected = true;
                 let _ = event_tx.try_send(SyncEvent::DictationConnected { generation });
-            }
-            if snap.revision > last_revision && snap.phase == LiveDictationPhase::Recording {
-                last_revision = snap.revision;
-                let _ = event_tx.try_send(SyncEvent::DictationInterim {
-                    generation,
-                    revision: snap.revision,
-                    text: snap.text.clone(),
-                });
             }
             if snap.phase == LiveDictationPhase::Recording && snap.meter_level != last_level {
                 last_level = snap.meter_level;
@@ -672,22 +672,34 @@ async fn run_live_dictation_bridge(
                 let err = terminal
                     .error
                     .unwrap_or(DictationError::TranscriptionFailed);
-                if err == DictationError::ApiFailed && !saw_connected && !retried_key_once {
-                    retried_key_once = true;
-                    let plat = NativePlatform::default();
-                    if let Some(refreshed) =
-                        refresh_deepgram_api_key_if_changed_from_system(&active_key, &plat, &plat)
-                    {
-                        if let Ok(mut guard) = key_slot.lock() {
-                            *guard = Some(refreshed.clone());
+                if err == DictationError::ApiFailed && !retried_key_once {
+                    let direct = match &active_target {
+                        VoiceTranscribeTarget::DirectCohere { base_url, api_key } => {
+                            Some((base_url.clone(), api_key.clone()))
                         }
-                        active_key = refreshed;
-                        continue;
+                        VoiceTranscribeTarget::HubProxy { .. } => None,
+                    };
+                    if let Some((base_url, api_key)) = direct {
+                        retried_key_once = true;
+                        let plat = NativePlatform::default();
+                        if let Some(refreshed) =
+                            refresh_cohere_api_key_if_changed_from_system(&api_key, &plat, &plat)
+                        {
+                            let next = VoiceTranscribeTarget::DirectCohere {
+                                base_url,
+                                api_key: refreshed,
+                            };
+                            if let Ok(mut guard) = target_slot.lock() {
+                                *guard = Some(next.clone());
+                            }
+                            active_target = next;
+                            continue;
+                        }
                     }
                 }
                 let _ = event_tx.try_send(SyncEvent::DictationFailed {
                     generation,
-                    message: err.user_message().to_owned(),
+                    message: cohere_dictation_message(err).to_owned(),
                 });
                 return;
             }
@@ -723,7 +735,7 @@ pub fn persist_microphone_pref(store: Option<&Store>, mic: Option<&str>) {
 pub fn spawn_offline_audio_worker(
     store_loc: crate::sync::StoreLocation,
     data_dir: PathBuf,
-    deepgram_api_key: Option<String>,
+    voice_target: Option<VoiceTranscribeTarget>,
     format_provider: Option<FormatProviderConfig>,
     backend: Arc<dyn AudioBackend>,
     worker: SyncWorkerHandle,
@@ -741,11 +753,11 @@ pub fn spawn_offline_audio_worker(
                 let store = store_loc.open().ok();
                 let audio_handle =
                     AudioWorkerHandle::spawn(Arc::clone(&backend), worker.event_tx.clone());
-                let dg_client = DeepgramRestClient::new();
-                let deepgram_api_key = Arc::new(Mutex::new(deepgram_api_key));
+                let cohere_client = CohereTranscribeClient::new();
+                let voice_target = Arc::new(Mutex::new(voice_target));
                 let mut dictation = LiveDictationController::new(
                     backend,
-                    Arc::clone(&deepgram_api_key),
+                    Arc::clone(&voice_target),
                     worker.event_tx.clone(),
                 );
                 let formatter = TranscriptFormatter::new();
@@ -836,8 +848,8 @@ pub fn spawn_offline_audio_worker(
                                 continue;
                             }
                             spawn_transcription_task(
-                                dg_client.clone(),
-                                Arc::clone(&deepgram_api_key),
+                                cohere_client.clone(),
+                                Arc::clone(&voice_target),
                                 chat,
                                 msg_id,
                                 path,

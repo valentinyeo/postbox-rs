@@ -1,6 +1,7 @@
 //! Pure-Rust (zero `unsafe`) audio, Ogg Opus voice playback/recording, WSOLA time-stretching,
 //! Deepgram Nova-3 REST transcription & live WebSocket dictation, and optional LLM voice summaries.
 
+pub mod cohere;
 pub mod dictation;
 pub mod format;
 pub mod ogg;
@@ -14,6 +15,13 @@ pub mod voice_note;
 /// long-lived transcript formatter or Deepgram REST client cannot pool TLS buffers.
 pub const MAX_IDLE_CONNECTIONS_PER_HOST: usize = 2;
 
+pub use cohere::{
+    COHERE_MAX_DICTATION_DURATION_SECS, COHERE_MIN_DICTATION_BYTES, COHERE_TRANSCRIBE_MODEL,
+    COHERE_TRANSCRIPT_MODE_CLEAN, CohereDictationConfig, CohereDictationSession,
+    CohereTranscribeClient, DEFAULT_COHERE_BASE_URL, VoiceTranscribeTarget,
+    build_cohere_multipart_body, cohere_filename_and_mime, cohere_language_code, encode_pcm16_wav,
+    parse_cohere_transcript_response,
+};
 pub use dictation::{
     CLOSE_STREAM_DRAIN_TIMEOUT, DEFAULT_DEEPGRAM_WS_BASE_URL, DICTATION_CAPTURE_POLL_INTERVAL,
     DictationError, DictationMeter, LIVE_BYTES_PER_SECOND, LIVE_SAMPLE_RATE,

@@ -3,6 +3,8 @@ use postbox_core::dictation::{DictationLanguage, truncate_mic_name};
 
 pub const ENV_DEEPGRAM_API_KEY: &str = "DEEPGRAM_API_KEY";
 pub const DEEPGRAM_API_KEY_SECRET_NAME: &str = "DeepgramApiKey";
+pub const ENV_COHERE_API_KEY: &str = "COHERE_API_KEY";
+pub const COHERE_API_KEY_SECRET_NAME: &str = "CohereApiKey";
 pub const REG_DICTATION_LANGUAGE: &str = "DictationLanguage";
 pub const REG_MICROPHONE: &str = "Microphone";
 
@@ -279,6 +281,55 @@ pub fn refresh_deepgram_api_key_if_changed_from_system(
     })
 }
 
+/// Discovers and seeds the Cohere API key (`HKCU\Environment\COHERE_API_KEY` -> process env
+/// -> DPAPI `CohereApiKey`, fail-closed on `MigrationFailed`).
+pub fn discover_cohere_api_key(
+    env_reg: &dyn EnvRegistry,
+    secrets: &dyn SecretStore,
+    process_env: impl Fn(&str) -> Option<String>,
+) -> ApiKeyOutcome {
+    discover_seeded_secret(
+        ENV_COHERE_API_KEY,
+        COHERE_API_KEY_SECRET_NAME,
+        env_reg,
+        secrets,
+        &process_env,
+    )
+}
+
+pub fn discover_cohere_api_key_from_system(
+    env_reg: &dyn EnvRegistry,
+    secrets: &dyn SecretStore,
+) -> ApiKeyOutcome {
+    discover_cohere_api_key(env_reg, secrets, |name| std::env::var(name).ok())
+}
+
+/// Single `401`/`403` refresh check: reloads the Cohere key and returns `Some(new_key)`
+/// ONLY when a non-empty key was found AND it differs from `current_key`.
+pub fn refresh_cohere_api_key_if_changed(
+    current_key: &str,
+    env_reg: &dyn EnvRegistry,
+    secrets: &dyn SecretStore,
+    process_env: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    match discover_cohere_api_key(env_reg, secrets, process_env) {
+        ApiKeyOutcome::Ready(new_key) if !new_key.is_empty() && new_key != current_key => {
+            Some(new_key)
+        }
+        _ => None,
+    }
+}
+
+pub fn refresh_cohere_api_key_if_changed_from_system(
+    current_key: &str,
+    env_reg: &dyn EnvRegistry,
+    secrets: &dyn SecretStore,
+) -> Option<String> {
+    refresh_cohere_api_key_if_changed(current_key, env_reg, secrets, |name| {
+        std::env::var(name).ok()
+    })
+}
+
 /// Discovers optional ADHD LLM transcript formatting configuration.
 /// Strictly dormant (returns `None`) unless the user explicitly provides either
 /// `AnthropicApiKey` (takes precedence) or `OpenRouterApiKey`.
@@ -387,6 +438,76 @@ mod tests {
             discover_deepgram_api_key(&broken, &broken, |_| None),
             ApiKeyOutcome::Error(_)
         ));
+    }
+
+    #[test]
+    fn cohere_key_seeds_loads_rotates_and_fails_closed() {
+        let plat = MemoryPlatform::default();
+        plat.set_user_env(ENV_COHERE_API_KEY, "  co-key-1 \r\n");
+
+        // 1. Env seed -> DPAPI save.
+        assert_eq!(
+            discover_cohere_api_key(&plat, &plat, |_| None),
+            ApiKeyOutcome::Ready("co-key-1".into())
+        );
+        assert!(plat.has_encrypted_secret(COHERE_API_KEY_SECRET_NAME));
+
+        // 2. Remove env var -> cached DPAPI load.
+        plat.remove_user_env(ENV_COHERE_API_KEY);
+        assert_eq!(
+            discover_cohere_api_key(&plat, &plat, |_| None),
+            ApiKeyOutcome::Ready("co-key-1".into())
+        );
+
+        // 3. Unchanged -> refresh returns None.
+        assert_eq!(
+            refresh_cohere_api_key_if_changed("co-key-1", &plat, &plat, |_| None),
+            None
+        );
+
+        // 4. Key rotation via env -> refresh returns Some(new_key) and updates DPAPI.
+        plat.set_user_env(ENV_COHERE_API_KEY, "co-key-2");
+        assert_eq!(
+            refresh_cohere_api_key_if_changed("co-key-1", &plat, &plat, |_| None),
+            Some("co-key-2".into())
+        );
+        plat.remove_user_env(ENV_COHERE_API_KEY);
+        assert_eq!(
+            discover_cohere_api_key(&plat, &plat, |_| None),
+            ApiKeyOutcome::Ready("co-key-2".into())
+        );
+
+        // 5. Process env seeds DPAPI too.
+        let proc_plat = MemoryPlatform::default();
+        assert_eq!(
+            discover_cohere_api_key(&proc_plat, &proc_plat, |name| {
+                if name == ENV_COHERE_API_KEY {
+                    Some("proc-co-key".into())
+                } else {
+                    None
+                }
+            }),
+            ApiKeyOutcome::Ready("proc-co-key".into())
+        );
+        assert!(proc_plat.has_encrypted_secret(COHERE_API_KEY_SECRET_NAME));
+
+        // 6. Legacy migration failure fails closed even when env var is present.
+        let broken = MemoryPlatform::default();
+        broken.set_legacy_plaintext_secret(COHERE_API_KEY_SECRET_NAME, "legacy-cohere");
+        broken.set_fail_migration(true);
+        assert!(matches!(
+            discover_cohere_api_key(&broken, &broken, |_| None),
+            ApiKeyOutcome::Error(_)
+        ));
+        broken.set_user_env(ENV_COHERE_API_KEY, "env-cohere");
+        assert!(matches!(
+            discover_cohere_api_key(&broken, &broken, |_| None),
+            ApiKeyOutcome::Error(_)
+        ));
+        assert_eq!(
+            refresh_cohere_api_key_if_changed("env-cohere", &broken, &broken, |_| None),
+            None
+        );
     }
 
     #[test]

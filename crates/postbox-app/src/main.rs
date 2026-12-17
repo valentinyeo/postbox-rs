@@ -11,6 +11,7 @@ mod test_support;
 mod update_source;
 
 use audio_service::spawn_offline_audio_worker;
+use postbox_audio::VoiceTranscribeTarget;
 use postbox_hub::Endpoint;
 use postbox_keymap::Keymap;
 use postbox_media::VideoThumbnailCache;
@@ -20,7 +21,7 @@ use postbox_platform::os_integration::startup_relaunch;
 use postbox_platform::os_integration::{StartupRole, link_from_args};
 use postbox_platform::{
     ApiKeyOutcome, AudioBackend, GiphyKeyOutcome, HubDiscoveryOutcome, NativePlatform, OsRegistry,
-    REG_DICTATION_LANGUAGE, VideoBackend, discover_deepgram_api_key_from_system,
+    REG_DICTATION_LANGUAGE, VideoBackend, discover_cohere_api_key_from_system,
     discover_format_provider_from_system, discover_giphy_api_key_from_system,
     discover_hub_credentials_from_system, load_microphone_choice,
 };
@@ -178,7 +179,7 @@ fn build_launch_context(
 
     // Feature #42: Auto-discover Hub URL & Bearer token on startup (HKCU\Environment -> env -> DPAPI HubToken).
     // Feature #26: Auto-discover GIPHY_API_KEY -> DPAPI GiphyApiKey.
-    // Feature #29: Auto-discover DEEPGRAM_API_KEY -> DPAPI DeepgramApiKey + optional Anthropic/OpenRouter keys.
+    // Feature #29: Auto-discover COHERE_API_KEY -> DPAPI CohereApiKey, falling back to Hub proxy.
     let platform = NativePlatform::default();
     let discovery =
         discover_hub_credentials_from_system(cfg.hub_url.as_deref(), &platform, &platform);
@@ -188,11 +189,23 @@ fn build_launch_context(
     };
     let giphy_key_available = giphy_api_key.is_some();
 
-    let deepgram_api_key = match discover_deepgram_api_key_from_system(&platform, &platform) {
+    let cohere_api_key = match discover_cohere_api_key_from_system(&platform, &platform) {
         ApiKeyOutcome::Ready(key) => Some(key),
         ApiKeyOutcome::Missing | ApiKeyOutcome::Error(_) => None,
     };
-    let deepgram_key_available = deepgram_api_key.is_some();
+    let voice_target = if let Some(key) = cohere_api_key {
+        Some(VoiceTranscribeTarget::direct_cohere(key))
+    } else if let HubDiscoveryOutcome::Configured(discovered) = &discovery {
+        let allow_loopback = cfg.allow_loopback || cfg.hub_url.is_some();
+        Endpoint::parse(&discovered.url, allow_loopback)
+            .ok()
+            .map(|endpoint| {
+                VoiceTranscribeTarget::hub_proxy(endpoint.base_url(), discovered.token.clone())
+            })
+    } else {
+        None
+    };
+    let deepgram_key_available = voice_target.is_some();
 
     let format_provider = discover_format_provider_from_system(&platform, &platform);
     let llm_format_key_available = format_provider.is_some();
@@ -227,7 +240,7 @@ fn build_launch_context(
                             store_loc,
                             data_dir.clone(),
                             giphy_api_key,
-                            deepgram_api_key,
+                            voice_target,
                             format_provider,
                             audio_backend,
                             worker,
@@ -246,7 +259,7 @@ fn build_launch_context(
                         let _ = spawn_offline_audio_worker(
                             store_loc,
                             data_dir.clone(),
-                            deepgram_api_key,
+                            voice_target,
                             format_provider,
                             audio_backend,
                             worker,
@@ -271,7 +284,7 @@ fn build_launch_context(
                 let _ = spawn_offline_audio_worker(
                     store_loc,
                     data_dir.clone(),
-                    deepgram_api_key,
+                    voice_target,
                     format_provider,
                     audio_backend,
                     worker,
@@ -296,7 +309,7 @@ fn build_launch_context(
                 let _ = spawn_offline_audio_worker(
                     store_loc,
                     data_dir.clone(),
-                    deepgram_api_key,
+                    voice_target,
                     format_provider,
                     audio_backend,
                     worker,
@@ -322,7 +335,7 @@ fn build_launch_context(
                 let _ = spawn_offline_audio_worker(
                     store_loc,
                     data_dir.clone(),
-                    deepgram_api_key,
+                    voice_target,
                     format_provider,
                     audio_backend,
                     worker,

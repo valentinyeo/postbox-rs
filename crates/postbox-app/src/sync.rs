@@ -1084,7 +1084,7 @@ impl SyncEngine {
                                         tokio::time::sleep(Duration::from_secs(15)).await;
                                     }
                                     outcome = {
-                                        let _permit = avatar_sem
+                                        let _permit = Arc::clone(&avatar_sem)
                                             .acquire_owned()
                                             .await
                                             .expect("avatar semaphore is never closed");

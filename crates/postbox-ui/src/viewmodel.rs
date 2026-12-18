@@ -4870,7 +4870,7 @@ mod tests {
             std::process::id()
         ));
         std::fs::create_dir_all(&data_dir).unwrap();
-        let mut store = Store::open_in_memory().unwrap();
+        let store = Store::open_in_memory().unwrap();
         store
             .upsert_account(&Account {
                 provider: Provider::Whatsapp,

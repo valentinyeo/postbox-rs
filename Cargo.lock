@@ -5550,6 +5550,7 @@ dependencies = [
  "image",
  "postbox-audio",
  "postbox-core",
+ "postbox-hub",
  "postbox-keymap",
  "postbox-media",
  "postbox-platform",

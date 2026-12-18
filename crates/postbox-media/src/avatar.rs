@@ -8,9 +8,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub const AVATAR_POSITIVE_TTL_SECS: i64 = 7 * 24 * 60 * 60;
+pub const AVATAR_POSITIVE_TTL_SECS: i64 = 30 * 24 * 60 * 60;
 pub const AVATAR_NEGATIVE_TTL_SECS: i64 = 7 * 24 * 60 * 60;
-pub const AVATAR_FAILURE_TTL_SECS: i64 = 24 * 60 * 60;
+pub const AVATAR_FAILURE_TTL_SECS: i64 = 15 * 60;
 pub const SLACK_EMOJI_INDEX_TTL_SECS: i64 = 60 * 60;
 pub const MAX_SLACK_EMOJI_INDEX_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_SLACK_EMOJI_MEDIA_BYTES: usize = 1024 * 1024;
@@ -656,7 +656,7 @@ pub fn commit_avatar_fetch_result(
     }
 }
 
-/// Fetches and caches a chat avatar (`GET /v1/wazig/avatar/{chat}`) honoring the exact 7d/7d/24h
+/// Fetches and caches a chat avatar (`GET /v1/wazig/avatar/{chat}`) honoring the 30d/7d/15m
 /// TTL policy via SQLite `media_fetch_markers` and disk storage.
 pub async fn fetch_or_load_avatar(
     client: &HubClient,
@@ -675,7 +675,8 @@ pub async fn fetch_or_load_avatar(
     }
 }
 
-/// Fetches and caches a Slack workspace icon (`GET /v1/wazig/workspace-icon/{team}`) with 7d/24h TTL.
+/// Fetches and caches a Slack workspace icon (`GET /v1/wazig/workspace-icon/{team}`) with
+/// 30d/7d/15m TTL.
 pub async fn fetch_or_load_workspace_icon(
     client: &HubClient,
     store: &Store,
@@ -984,7 +985,7 @@ mod tests {
                 needs_fetch: false
             }
         );
-        // Stale image (> 7d) triggers refresh
+        // Stale image (> TTL) triggers refresh
         let d2 = classify_avatar_cache(Some(100), true, None, None, 100 + AVATAR_POSITIVE_TTL_SECS);
         assert_eq!(
             d2,

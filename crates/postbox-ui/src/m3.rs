@@ -17,7 +17,10 @@ use crate::viewmodel::{
 };
 use postbox_core::outbox::OutboxRecord;
 use postbox_core::{ChatKey, ExtraMediaItem, MediaKind, Message, Provider, Reaction, ReadStatus};
-use postbox_media::avatar::{SlackEmojiIndex, chat_avatar_enabled, workspace_avatar_key};
+use postbox_media::avatar::{
+    AvatarCacheLookup, SlackEmojiIndex, chat_avatar_enabled, resolve_avatar_cache_or_seed,
+    resolve_workspace_icon_cache, workspace_avatar_key,
+};
 use postbox_media::drain::{
     AttachmentState, MediaItemStatus, attachment_label, is_downloadable_message, is_oversized,
     media_cache_key,
@@ -426,12 +429,16 @@ impl PostboxViewModel {
         };
 
         // 1. Chat avatar (WA / TG) or Slack workspace icon
+        let now = now_epoch_secs_public();
         if chat_avatar_enabled(chat.key.provider)
-            && self.m3.avatar_requested.insert(chat.key.clone())
-        {
-            self.emit_sync_command(SyncCommand::FetchAvatar {
+            && self.preload_cached_avatar(&chat.key, now)
+            && !self.m3.avatar_requested.contains(&chat.key)
+            && self.sync_cmd_tx.is_some()
+            && self.emit_sync_command(SyncCommand::FetchAvatar {
                 chat: chat.key.clone(),
-            });
+            })
+        {
+            self.m3.avatar_requested.insert(chat.key.clone());
         }
         if chat.key.provider == Provider::Slack
             && let Some(ws_key) = workspace_avatar_key(&chat.key.id)
@@ -440,8 +447,12 @@ impl PostboxViewModel {
                 .trim_start_matches("slack:")
                 .trim_end_matches(':')
                 .to_owned();
-            if self.m3.workspace_icon_requested.insert(team.clone()) {
-                self.emit_sync_command(SyncCommand::FetchWorkspaceIcon { team: team.clone() });
+            if self.preload_cached_workspace_icon(&team, now)
+                && !self.m3.workspace_icon_requested.contains(&team)
+                && self.sync_cmd_tx.is_some()
+                && self.emit_sync_command(SyncCommand::FetchWorkspaceIcon { team: team.clone() })
+            {
+                self.m3.workspace_icon_requested.insert(team.clone());
             }
             if self.m3.slack_emoji_index_requested.insert(team.clone()) {
                 self.emit_sync_command(SyncCommand::EnsureSlackEmojiIndex { team: team.clone() });
@@ -600,6 +611,56 @@ impl PostboxViewModel {
     // -------------------------------------------------------------------------
     // #20 Avatars, Workspace Icons & Slack Custom Emoji
     // -------------------------------------------------------------------------
+
+    /// Populates `workspace_icon_paths` from the local disk cache. Returns `true` when a Hub
+    /// fetch is still needed (missing or stale cache).
+    pub(crate) fn preload_cached_workspace_icon(&mut self, team: &str, now_unix: i64) -> bool {
+        let avatar_dir = self.m3.data_dir.join("avatars");
+        match resolve_workspace_icon_cache(&self.store, &avatar_dir, team, now_unix) {
+            Ok(AvatarCacheLookup::Ready(path)) => {
+                self.m3
+                    .workspace_icon_paths
+                    .insert(team.to_owned(), Some(path));
+                false
+            }
+            Ok(AvatarCacheLookup::Missing) => {
+                self.m3.workspace_icon_paths.insert(team.to_owned(), None);
+                false
+            }
+            Ok(AvatarCacheLookup::NeedsFetch { fallback_path }) => {
+                if let Some(path) = fallback_path {
+                    self.m3
+                        .workspace_icon_paths
+                        .insert(team.to_owned(), Some(path));
+                }
+                true
+            }
+            Err(_) => true,
+        }
+    }
+
+    /// Populates `avatar_paths` from the local disk cache. Returns `true` when a Hub fetch is
+    /// still needed (missing or stale cache).
+    pub(crate) fn preload_cached_avatar(&mut self, chat: &ChatKey, now_unix: i64) -> bool {
+        let avatar_dir = self.m3.data_dir.join("avatars");
+        match resolve_avatar_cache_or_seed(&self.store, &avatar_dir, None, chat, now_unix) {
+            Ok(AvatarCacheLookup::Ready(path)) => {
+                self.m3.avatar_paths.insert(chat.clone(), Some(path));
+                false
+            }
+            Ok(AvatarCacheLookup::Missing) => {
+                self.m3.avatar_paths.insert(chat.clone(), None);
+                false
+            }
+            Ok(AvatarCacheLookup::NeedsFetch { fallback_path }) => {
+                if let Some(path) = fallback_path {
+                    self.m3.avatar_paths.insert(chat.clone(), Some(path));
+                }
+                true
+            }
+            Err(_) => true,
+        }
+    }
 
     pub fn avatar_path_for(&self, chat: &ChatKey) -> Option<&PathBuf> {
         self.m3.avatar_paths.get(chat).and_then(Option::as_ref)

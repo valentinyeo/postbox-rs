@@ -413,7 +413,10 @@ mod tests {
             ];
             for (fg, bg) in pairs {
                 let ratio = contrast_ratio(fg, bg);
-                assert!(ratio >= 4.5, "{theme:?}: {fg:06X} on {bg:06X} is {ratio:.2}");
+                assert!(
+                    ratio >= 4.5,
+                    "{theme:?}: {fg:06X} on {bg:06X} is {ratio:.2}"
+                );
             }
             // A bubble with its own foreground keeps it for body and bold text.
             let bubble = RichTextColors::for_theme(theme, p.bubble_outgoing, 0x123456);

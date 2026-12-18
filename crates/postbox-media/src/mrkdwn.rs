@@ -79,7 +79,9 @@ pub enum MrkdwnSpanKind {
     /// A user, group or broadcast mention. The span text carries its `@` prefix.
     Mention,
     /// A link that opens `url`. The span text is the visible label.
-    Link { url: String },
+    Link {
+        url: String,
+    },
 }
 
 /// One styled leaf run inside a line of Slack mrkdwn. Nested markers are flattened into the

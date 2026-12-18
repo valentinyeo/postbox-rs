@@ -1250,8 +1250,8 @@ impl PostboxShell {
         }
         let press_ranges = ranges.clone();
         let text_id = SharedString::from(format!("{id}-text"));
-        let link_text = InteractiveText::new(text_id, styled)
-            .on_click(ranges, move |link_ix, window, cx| {
+        let link_text =
+            InteractiveText::new(text_id, styled).on_click(ranges, move |link_ix, window, cx| {
                 // Only http, https and mailto open, so a message body can never steer the shell.
                 if let Some(url) = urls.get(link_ix)
                     && is_safe_link_target(url)

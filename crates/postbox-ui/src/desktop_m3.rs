@@ -7,6 +7,10 @@ use crate::desktop::{
 use crate::desktop_m6::ExternalMedia;
 use crate::geometry::{EMOJI_INLINE_PX, EMOJI_PICKER_GLYPH_PX, TYPE_LABEL_PX, TYPE_TIME_PX};
 use crate::m3::ComposerTarget;
+use crate::rich_text::{
+    BULLET_INDENT_PX, RichLine, RichTextColors, RunRole, RunStyle, SLACK_BODY_LINE_HEIGHT,
+    SLACK_BODY_MAX_WIDTH_PX, block_gap_px,
+};
 use crate::theme::ShadcnPalette;
 use crate::timeline::{
     TextSegment, is_safe_link_target, split_text_and_links, unescape_slack_entities,
@@ -18,11 +22,12 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, ClickEvent, Context, Div, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement as _,
-    Pixels, Point, RenderImage, ScrollDelta, ScrollEvent, SharedString, Size, Stateful,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div, hsla, img, point,
-    px, relative, rgb,
+    AnyElement, ClickEvent, Context, Div, Entity, FocusHandle, FontStyle, FontWeight,
+    HighlightStyle, InteractiveElement as _, InteractiveText, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement as _, Pixels, Point, RenderImage,
+    ScrollDelta, ScrollEvent, SharedString, Size, Stateful, StatefulInteractiveElement as _,
+    StrikethroughStyle, Styled as _, StyledImage as _, StyledText, UnderlineStyle, Window, div,
+    hsla, img, point, px, relative, rgb,
 };
 use postbox_core::{ChatKey, MediaKind, Message, Provider};
 use postbox_keymap::Action as PbAction;
@@ -33,6 +38,7 @@ use postbox_media::decode::{
 use postbox_media::emoji::{EMOJI_GRID_COLUMNS, EmojiCatalog, EmojiCategory};
 use postbox_media::giphy::{GIPHY_GRID_COLUMNS, GiphyStatus};
 use postbox_media::lightbox::LightboxState;
+use postbox_media::mrkdwn::{MrkdwnBlock, MrkdwnBlockKind, parse_mrkdwn};
 use postbox_media::unfurl::{
     UNFURL_THUMB_MAX_WIDTH_PX, UNFURL_VIDEO_CARD_HEIGHT_PX, UnfurlCard, UnfurlProvider,
     is_page_fetch_allowed,
@@ -40,6 +46,7 @@ use postbox_media::unfurl::{
 use postbox_media::{PREVIEW_MAX_H, PREVIEW_MAX_W, VRAM_TEXTURE_BUDGET_BYTES};
 use smallvec::smallvec;
 use std::collections::{HashSet, VecDeque};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -69,9 +76,63 @@ struct BodyStyle<'a> {
     id_prefix: &'a str,
 }
 
-/// Faint blue behind a mention pill. Link text uses the theme's accessible blue, checked
-/// against the surface it sits on.
-pub(crate) const SLACK_MENTION_BG: u32 = 0x1E293B;
+/// GPUI highlights for every styled range of `rich`, in order and without overlap.
+fn rich_highlights(
+    rich: &RichLine,
+    colors: &RichTextColors,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let mut out = Vec::with_capacity(rich.runs.len());
+    for (range, run) in &rich.runs {
+        out.push((range.clone(), run_highlight(*run, colors)));
+    }
+    out
+}
+
+/// The highlight for one styled range of a Slack line. Nested emphasis combines, and a link or
+/// mention color wins over bold text color.
+fn run_highlight(run: RunStyle, colors: &RichTextColors) -> HighlightStyle {
+    let emphasis = run.emphasis;
+    let mut style = HighlightStyle::default();
+    if emphasis.bold {
+        style.font_weight = Some(FontWeight::BOLD);
+        style.color = Some(rgb(colors.strong).into());
+    }
+    if emphasis.italic {
+        style.font_style = Some(FontStyle::Italic);
+    }
+    if emphasis.strike {
+        style.strikethrough = Some(StrikethroughStyle {
+            thickness: px(1.0),
+            color: None,
+        });
+    }
+    if emphasis.code {
+        style.color = Some(rgb(colors.code_fg).into());
+        style.background_color = Some(rgb(colors.code_bg).into());
+    }
+    match run.role {
+        RunRole::Plain => {}
+        RunRole::Mention => {
+            style.color = Some(rgb(colors.mention_fg).into());
+            style.background_color = Some(rgb(colors.mention_bg).into());
+            style.font_weight = style.font_weight.or(Some(FontWeight::MEDIUM));
+        }
+        RunRole::SelfMention => {
+            style.color = Some(rgb(colors.self_mention_fg).into());
+            style.background_color = Some(rgb(colors.self_mention_bg).into());
+            style.font_weight = style.font_weight.or(Some(FontWeight::SEMIBOLD));
+        }
+        RunRole::Link => {
+            style.color = Some(rgb(colors.link).into());
+            style.underline = Some(UnderlineStyle {
+                thickness: px(1.0),
+                color: None,
+                wavy: false,
+            });
+        }
+    }
+    style
+}
 
 /// Maximum thumbnail width for each image card inside a multi-attachment row in the main timeline
 /// so two screenshots sit cleanly side by side like Slack.
@@ -933,7 +994,7 @@ impl PostboxShell {
         // A long URL gets a break opportunity after each separator, so it wraps instead of
         // running past the right edge of a narrow thread column. The label and the target stay
         // exactly as the message carried them.
-        let label = crate::desktop::wrappable_link_label(display);
+        let label = crate::rich_text::wrappable_link_label(display);
         div()
             .id(id)
             .test_support()
@@ -957,8 +1018,10 @@ impl PostboxShell {
             .into_any_element()
     }
 
-    /// Renders a Slack body: mrkdwn blocks with quotes, bullets, emphasis and mention pills,
-    /// every link clickable, and custom emoji swapped for their texture.
+    /// Renders a Slack body: blocks of single-flow rich text with quotes, bullets, fenced code,
+    /// emphasis, mention pills and clickable links, and custom emoji swapped for their texture.
+    ///
+    /// Lines a single newline joins sit tight in one block. A blank line opens a paragraph gap.
     fn render_slack_body(
         &self,
         msg: &Message,
@@ -966,275 +1029,136 @@ impl PostboxShell {
         ix: usize,
         style: BodyStyle,
     ) -> AnyElement {
-        let BodyStyle {
-            body_px,
-            bubble_fg,
-            id_prefix,
-            ..
-        } = style;
         let p = ShadcnPalette::for_choice(self.vm.theme());
-        let blocks = postbox_media::mrkdwn::parse_mrkdwn(body_text);
+        let colors = self.rich_colors(style);
+        let blocks = parse_mrkdwn(body_text);
+        let body = div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .max_w(px(SLACK_BODY_MAX_WIDTH_PX))
+            .text_size(px(style.body_px))
+            .line_height(relative(SLACK_BODY_LINE_HEIGHT))
+            .text_color(rgb(colors.body));
         if blocks.is_empty() {
             let clean = unescape_slack_entities(body_text);
-            let sel_id = SharedString::from(format!("{id_prefix}-slk-sel-{ix}-{}", msg.msg_id));
-            return div()
-                .text_size(px(body_px))
-                .text_color(rgb(bubble_fg))
-                .child(SelectableText::new(sel_id, clean))
+            let sel_id = format!("{}-slk-sel-{ix}-{}", style.id_prefix, msg.msg_id);
+            return body
+                .child(SelectableText::new(SharedString::from(sel_id), clean))
                 .into_any_element();
         }
+        let owner = self.self_mention_name.as_str();
         let mut rows: Vec<AnyElement> = Vec::new();
         // One running counter per body, so every custom emoji texture gets a unique id.
         let mut emoji_ix = 0usize;
         for (block_ix, block) in blocks.iter().enumerate() {
-            let quote = block.kind == postbox_media::mrkdwn::MrkdwnBlockKind::Quote;
-            let bullet = block.kind == postbox_media::mrkdwn::MrkdwnBlockKind::Bullet;
+            let gap = match block_ix {
+                0 => 0.0,
+                _ => block_gap_px(&blocks[block_ix - 1], block),
+            };
+            let block_id = format!("{}-md-{ix}-{block_ix}", style.id_prefix);
+            if block.kind == MrkdwnBlockKind::CodeBlock {
+                rows.push(self.render_code_block(&block_id, block, style, gap));
+                continue;
+            }
             let mut lines: Vec<AnyElement> = Vec::new();
             for (line_ix, spans) in block.lines.iter().enumerate() {
-                let line = self.render_mrkdwn_line_element(
-                    msg,
-                    spans,
-                    style,
-                    ix,
-                    block_ix,
-                    line_ix,
-                    &mut emoji_ix,
-                );
-                lines.push(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_start()
-                        .min_w_0()
-                        .when(bullet, |el| {
-                            el.gap_1p5().child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(body_px))
-                                    .text_color(rgb(bubble_fg))
-                                    .child("\u{2022}"),
-                            )
-                        })
-                        .child(div().flex_1().min_w_0().child(line))
-                        .into_any_element(),
-                );
+                let rich = RichLine::from_spans(spans, owner);
+                let line_id = format!("{block_id}-{line_ix}");
+                lines.push(self.render_rich_line(msg, ix, &line_id, &rich, style, &mut emoji_ix));
             }
-            // A quote draws one 3px muted bar down its whole run of lines.
+            let quote = block.kind == MrkdwnBlockKind::Quote;
+            let bullet = block.kind == MrkdwnBlockKind::Bullet;
+            // A quote draws one 3px muted bar down its whole run of lines. A bullet hangs its
+            // mark in the indent, so wrapped lines line up with the first.
             rows.push(
                 div()
                     .flex()
                     .flex_col()
                     .min_w_0()
+                    .when(gap > 0.0, |el| el.mt(px(gap)))
                     .when(quote, |el| {
                         el.border_l_3()
                             .border_color(rgb(p.muted_foreground))
                             .pl_2p5()
-                            .my_0p5()
+                    })
+                    .when(bullet, |el| {
+                        el.pl(px(BULLET_INDENT_PX))
+                            .child(div().absolute().left(px(6.0)).top_0().child("\u{2022}"))
                     })
                     .children(lines)
                     .into_any_element(),
             );
         }
+        body.children(rows).into_any_element()
+    }
+
+    /// Theme colors for the rich text of one body.
+    fn rich_colors(&self, style: BodyStyle) -> RichTextColors {
+        RichTextColors::for_theme(self.vm.theme(), style.bubble_bg, style.bubble_fg)
+    }
+
+    /// One fenced code block: its lines verbatim, in a tinted monospace box.
+    fn render_code_block(
+        &self,
+        block_id: &str,
+        block: &MrkdwnBlock,
+        style: BodyStyle,
+        gap: f32,
+    ) -> AnyElement {
+        let p = ShadcnPalette::for_choice(self.vm.theme());
+        let colors = self.rich_colors(style);
+        let code = unescape_slack_entities(&block.plain_text());
+        let sel_id = SharedString::from(format!("{block_id}-0-sel"));
         div()
-            .flex()
-            .flex_col()
-            .gap_0p5()
+            .id(SharedString::from(format!("{block_id}-0")))
+            .test_support()
+            .aria_label(code.clone())
             .min_w_0()
-            .text_size(px(body_px))
-            .text_color(rgb(bubble_fg))
-            .children(rows)
+            .max_w_full()
+            .when(gap > 0.0, |el| el.mt(px(gap)))
+            .px_3()
+            .py_2()
+            .rounded(px(RADIUS_CHIP_PX))
+            .bg(rgb(colors.code_bg))
+            .border_1()
+            .border_color(rgb(p.border))
+            .font_family(crate::FONT_MONO)
+            .child(SelectableText::new(sel_id, code))
             .into_any_element()
     }
 
-    /// Draws one mrkdwn line: text runs, bold and italic, mention pills, and blue links, with any
-    /// custom Slack emoji swapped for its texture.
-    #[allow(clippy::too_many_arguments)]
-    fn render_mrkdwn_line_element(
+    /// Draws one mrkdwn line as a single flowing paragraph.
+    ///
+    /// Only a line that shows a loaded custom emoji texture splits, into rich text pieces
+    /// around each image.
+    fn render_rich_line(
         &self,
         msg: &Message,
-        spans: &[postbox_media::mrkdwn::MrkdwnSpan],
-        style: BodyStyle,
         ix: usize,
-        block_ix: usize,
-        line_ix: usize,
+        line_id: &str,
+        rich: &RichLine,
+        style: BodyStyle,
         emoji_ix: &mut usize,
     ) -> AnyElement {
-        let BodyStyle {
-            body_px,
-            bubble_fg,
-            bubble_bg,
-            id_prefix,
-        } = style;
-        let link_color = ShadcnPalette::for_choice(self.vm.theme()).link_color(bubble_bg);
-        let mut parts: Vec<AnyElement> = Vec::new();
-        for (span_ix, span) in spans.iter().enumerate() {
-            let base_id = format!("{id_prefix}-md-{ix}-{block_ix}-{line_ix}-{span_ix}");
-            match span {
-                postbox_media::mrkdwn::MrkdwnSpan::Text(text) => parts
-                    .extend(self.render_slack_text_run(msg, ix, text, style, emoji_ix, &base_id)),
-                postbox_media::mrkdwn::MrkdwnSpan::Bold(text) => {
-                    let clean = unescape_slack_entities(text);
-                    let sel_id = SharedString::from(format!("{base_id}-bold-sel"));
-                    parts.push(
-                        div()
-                            .min_w_0()
-                            .max_w_full()
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .child(SelectableText::new(sel_id, clean))
-                            .into_any_element(),
-                    );
-                }
-                postbox_media::mrkdwn::MrkdwnSpan::Italic(text) => {
-                    let clean = unescape_slack_entities(text);
-                    let sel_id = SharedString::from(format!("{base_id}-italic-sel"));
-                    parts.push(
-                        div()
-                            .min_w_0()
-                            .max_w_full()
-                            .italic()
-                            .child(SelectableText::new(sel_id, clean))
-                            .into_any_element(),
-                    );
-                }
-                postbox_media::mrkdwn::MrkdwnSpan::Mention(handle) => {
-                    let clean = unescape_slack_entities(handle);
-                    let sel_id = SharedString::from(format!("{base_id}-sel"));
-                    parts.push(
-                        div()
-                            .id(SharedString::from(base_id))
-                            .test_support()
-                            .min_w_0()
-                            .max_w_full()
-                            .px_1p5()
-                            .rounded(px(4.0))
-                            .bg(rgb(SLACK_MENTION_BG))
-                            .text_color(rgb(link_color))
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .child(SelectableText::new(sel_id, clean))
-                            .into_any_element(),
-                    );
-                }
-                postbox_media::mrkdwn::MrkdwnSpan::Link { url, label } => {
-                    let clean_url = unescape_slack_entities(url);
-                    let clean_label = unescape_slack_entities(label);
-                    parts.push(self.render_link_span(
-                        SharedString::from(base_id),
-                        &clean_label,
-                        &clean_url,
-                        link_color,
-                    ));
-                }
-            }
+        let textures = self.custom_emoji_textures(msg, &rich.text);
+        if textures.is_empty() {
+            return self.render_rich_run(SharedString::from(line_id.to_owned()), rich, style);
         }
-        div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .w_full()
-            .min_w_0()
-            .text_size(px(body_px))
-            .text_color(rgb(bubble_fg))
-            .children(parts)
-            .into_any_element()
-    }
-
-    /// Splits one plain mrkdwn run into text and links, so a bare URL inside a Slack message
-    /// opens on click just like a `<https://…|label>` token does.
-    fn render_slack_text_run(
-        &self,
-        msg: &Message,
-        ix: usize,
-        text: &str,
-        style: BodyStyle,
-        emoji_ix: &mut usize,
-        base_id: &str,
-    ) -> Vec<AnyElement> {
-        let link_color = ShadcnPalette::for_choice(self.vm.theme()).link_color(style.bubble_bg);
-        let mut parts: Vec<AnyElement> = Vec::new();
-        for (link_ix, segment) in split_text_and_links(text).into_iter().enumerate() {
-            match segment {
-                TextSegment::Text(chunk) => {
-                    let chunk_id = format!("{base_id}-t{link_ix}");
-                    parts.extend(
-                        self.render_slack_emoji_text_run(
-                            msg, ix, &chunk, style, emoji_ix, &chunk_id,
-                        ),
-                    );
-                }
-                TextSegment::Link { display, target } => {
-                    let clean_display = unescape_slack_entities(&display);
-                    let clean_target = unescape_slack_entities(&target);
-                    parts.push(self.render_link_span(
-                        SharedString::from(format!("{base_id}-lnk{link_ix}")),
-                        &clean_display,
-                        &clean_target,
-                        link_color,
-                    ));
-                }
-            }
-        }
-        parts
-    }
-
-    /// Splits a text run on custom Slack emoji names so a texture replaces only the ones the
-    /// workspace actually has, while standard shortcodes already arrived as Unicode.
-    ///
-    /// Emoji ids stay `{id_prefix}-slack-emoji-{row}-{n}` whatever mrkdwn span they land in, so
-    /// one id shape covers the whole body.
-    fn render_slack_emoji_text_run(
-        &self,
-        msg: &Message,
-        ix: usize,
-        text: &str,
-        style: BodyStyle,
-        emoji_ix: &mut usize,
-        chunk_id: &str,
-    ) -> Vec<AnyElement> {
-        let BodyStyle {
-            body_px,
-            bubble_fg,
-            id_prefix,
-            ..
-        } = style;
-        let team = msg.chat.account.as_str();
         // Custom emoji images match Unicode emoji: 16px at 100%, scaled with the text.
-        let emoji_px = (EMOJI_INLINE_PX * body_px / crate::BASE_FONT_PX).round();
+        let emoji_px = (EMOJI_INLINE_PX * style.body_px / crate::BASE_FONT_PX).round();
         let mut parts: Vec<AnyElement> = Vec::new();
         let mut cursor = 0usize;
-        let mut scan = 0usize;
-        let mut text_ix = 0usize;
-        while let Some(tok) = postbox_media::avatar::next_slack_emoji_token(text, scan) {
-            scan = tok.end;
-            let Some(path) = self.vm.slack_emoji_path_for(team, tok.name) else {
-                continue;
-            };
-            let Some(entry) = self
-                .gpu_textures
-                .peek(&slack_emoji_tex_key(team, tok.name, path))
-            else {
-                continue;
-            };
-            let Some(frame) = entry.frame_at(self.gif_tick) else {
-                continue;
-            };
-            if tok.start > cursor {
-                let clean = unescape_slack_entities(&text[cursor..tok.start]);
-                let sel_id = SharedString::from(format!("{chunk_id}-sel{text_ix}"));
-                text_ix += 1;
-                parts.push(
-                    div()
-                        .min_w_0()
-                        .max_w_full()
-                        .child(SelectableText::new(sel_id, clean))
-                        .into_any_element(),
-                );
+        for (piece_ix, (range, frame)) in textures.into_iter().enumerate() {
+            if range.start > cursor {
+                let id = SharedString::from(format!("{line_id}-p{piece_ix}"));
+                parts.push(self.render_rich_run(id, &rich.slice(cursor..range.start), style));
             }
+            // Emoji ids stay `{id_prefix}-slack-emoji-{row}-{n}` wherever the image lands.
+            let emoji_id = format!("{}-slack-emoji-{ix}-{emoji_ix}", style.id_prefix);
             parts.push(
                 div()
-                    .id(SharedString::from(format!(
-                        "{id_prefix}-slack-emoji-{ix}-{emoji_ix}"
-                    )))
+                    .id(SharedString::from(emoji_id))
                     .test_support()
                     .w(px(emoji_px))
                     .h(px(emoji_px))
@@ -1248,21 +1172,104 @@ impl PostboxShell {
                     .into_any_element(),
             );
             *emoji_ix += 1;
-            cursor = tok.end;
+            cursor = range.end;
         }
-        if cursor < text.len() {
-            let clean = unescape_slack_entities(&text[cursor..]);
-            let sel_id = SharedString::from(format!("{chunk_id}-sel{text_ix}"));
-            parts.push(
-                div()
-                    .min_w_0()
-                    .max_w_full()
-                    .text_color(rgb(bubble_fg))
-                    .child(SelectableText::new(sel_id, clean))
-                    .into_any_element(),
-            );
+        if cursor < rich.text.len() {
+            let id = SharedString::from(format!("{line_id}-tail"));
+            parts.push(self.render_rich_run(id, &rich.slice(cursor..rich.text.len()), style));
         }
-        parts
+        div()
+            .id(SharedString::from(line_id.to_owned()))
+            .test_support()
+            .aria_label(rich.text.clone())
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .w_full()
+            .min_w_0()
+            .children(parts)
+            .into_any_element()
+    }
+
+    /// Custom Slack emoji in `text` whose texture is loaded, in order, with their byte ranges.
+    /// Standard shortcodes already arrived as Unicode.
+    fn custom_emoji_textures(
+        &self,
+        msg: &Message,
+        text: &str,
+    ) -> Vec<(Range<usize>, Arc<RenderImage>)> {
+        let team = msg.chat.account.as_str();
+        let mut found = Vec::new();
+        let mut scan = 0usize;
+        while let Some(tok) = postbox_media::avatar::next_slack_emoji_token(text, scan) {
+            scan = tok.end;
+            let Some(path) = self.vm.slack_emoji_path_for(team, tok.name) else {
+                continue;
+            };
+            let Some(entry) = self
+                .gpu_textures
+                .peek(&slack_emoji_tex_key(team, tok.name, path))
+            else {
+                continue;
+            };
+            if let Some(frame) = entry.frame_at(self.gif_tick) {
+                found.push((tok.start..tok.end, frame));
+            }
+        }
+        found
+    }
+
+    /// One run of rich text that wraps as a single paragraph.
+    ///
+    /// Without links it is selectable text. With links it is interactive text: a press on a
+    /// link opens it and never selects the row, and a press anywhere else reaches the row.
+    fn render_rich_run(&self, id: SharedString, rich: &RichLine, style: BodyStyle) -> AnyElement {
+        let highlights = rich_highlights(rich, &self.rich_colors(style));
+        let text = SharedString::from(rich.text.clone());
+        let wrapper = div()
+            .id(id.clone())
+            .test_support()
+            .aria_label(text.clone())
+            .min_w_0()
+            .max_w_full();
+        if rich.links.is_empty() {
+            let sel_id = SharedString::from(format!("{id}-sel"));
+            return wrapper
+                .child(SelectableText::new(sel_id, text).highlights(highlights))
+                .into_any_element();
+        }
+        let styled = StyledText::new(text).with_highlights(highlights);
+        // The layout is shared with the element that paints it, so a press can be hit-tested.
+        let layout = styled.layout().clone();
+        let mut ranges = Vec::with_capacity(rich.links.len());
+        let mut urls = Vec::with_capacity(rich.links.len());
+        for (range, url) in &rich.links {
+            ranges.push(range.clone());
+            urls.push(url.clone());
+        }
+        let press_ranges = ranges.clone();
+        let text_id = SharedString::from(format!("{id}-text"));
+        let link_text =
+            InteractiveText::new(text_id, styled).on_click(ranges, move |link_ix, window, cx| {
+                // Only http, https and mailto open, so a message body can never steer the shell.
+                if let Some(url) = urls.get(link_ix)
+                    && is_safe_link_target(url)
+                {
+                    cx.open_url(url);
+                }
+                window.refresh();
+            });
+        wrapper
+            .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, cx| {
+                if let Ok(ix) = layout.index_for_position(event.position)
+                    && press_ranges.iter().any(|range| range.contains(&ix))
+                {
+                    cx.stop_propagation();
+                }
+            })
+            .child(link_text)
+            .into_any_element()
     }
 
     fn render_inline_media_card(

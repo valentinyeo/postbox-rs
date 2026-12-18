@@ -6,6 +6,7 @@ pub mod m5;
 pub mod m6;
 pub mod m7;
 pub mod palette;
+pub mod rich_text;
 pub mod sync_bridge;
 pub mod theme;
 pub mod timeline;

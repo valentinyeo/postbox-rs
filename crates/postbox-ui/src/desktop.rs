@@ -313,25 +313,6 @@ pub(crate) fn media_width_cap(id_prefix: &str, natural_px: f32) -> f32 {
     }
 }
 
-/// A link label with a break opportunity after every `/`, `?`, `&` and `-`.
-///
-/// GPUI wraps on ICU line breaks only, and a URL is one unbreakable word, so a long one would run
-/// past the right edge of a narrow thread column. A zero-width space after each separator lets the
-/// label wrap there while the visible text and the click target stay the same.
-pub(crate) fn wrappable_link_label(label: &str) -> String {
-    if label.chars().count() < 32 {
-        return label.to_owned();
-    }
-    let mut out = String::with_capacity(label.len() + 8);
-    for ch in label.chars() {
-        out.push(ch);
-        if matches!(ch, '/' | '?' | '&' | '=' | '-' | '_' | '.') {
-            out.push('\u{200B}');
-        }
-    }
-    out
-}
-
 /// True when a message came from a Slack app or bot, which a small `APP` badge marks.
 ///
 /// A bot id (`B…`/`U…` with a `.bot` suffix) or a person-shaped name ending in `bot` is the only
@@ -848,6 +829,9 @@ pub struct PostboxShell {
     composer_dirty_for_undo: bool,
     /// Open chat and archive undo depth `composer_dirty_for_undo` was last reset for.
     composer_undo_scope: (Option<ChatKey>, usize),
+    /// The owner name Slack bodies highlight as a self-mention. Resolving it can query the
+    /// store, so it is read once here and refreshed when the open chat changes.
+    pub(crate) self_mention_name: String,
     pub(crate) hibernation_wake_task: Option<Task<()>>,
     hibernation_wake_at: Option<i64>,
     pub(crate) reaction_retry_task: Option<Task<()>>,
@@ -1185,6 +1169,7 @@ impl PostboxShell {
         window.set_window_title(&initial_title);
         let init_elapsed_ms = started_at.elapsed().as_millis();
         let initial_reply_style = vm.chat_replies_fold();
+        let self_mention_name = vm.resolved_owner_name();
 
         let mut shell = Self {
             vm,
@@ -1242,6 +1227,7 @@ impl PostboxShell {
             applying_dictation_sync: false,
             composer_dirty_for_undo: false,
             composer_undo_scope: (None, 0),
+            self_mention_name,
             hibernation_wake_task: None,
             hibernation_wake_at: None,
             reaction_retry_task: None,
@@ -1489,6 +1475,7 @@ impl PostboxShell {
         if undo_scope != self.composer_undo_scope {
             self.composer_undo_scope = undo_scope;
             self.composer_dirty_for_undo = false;
+            self.self_mention_name = self.vm.resolved_owner_name();
         }
         // A message menu acts on one loaded message: switching chats or losing the row closes it.
         if let Some(menu) = &self.message_menu
@@ -2843,16 +2830,15 @@ impl PostboxShell {
                 } else {
                     message.sender_id.clone()
                 };
-                // Slack header line: bold sender, a subtle `APP` badge, then the time pinned to
-                // the trailing edge on the same 28px band.
+                // Slack header line: bold sender, a subtle `APP` badge, then the muted time right
+                // beside them on the same 28px band.
+                let sender_name_id = SharedString::from(format!("{id_prefix}-sender-name-{ix}"));
+                let time_id = SharedString::from(format!("{id_prefix}-time-{ix}"));
                 let meta_row = div()
                     .flex()
                     .items_center()
                     .when(slack_style, |el| {
-                        el.h(px(SLACK_HEADER_LINE_PX))
-                            .w_full()
-                            .min_w_0()
-                            .justify_between()
+                        el.h(px(SLACK_HEADER_LINE_PX)).w_full().min_w_0()
                     })
                     .when(!slack_style, |el| el.justify_end())
                     .gap_2()
@@ -2867,9 +2853,11 @@ impl PostboxShell {
                                 .min_w_0()
                                 .child(
                                     div()
+                                        .id(sender_name_id)
+                                        .test_support()
                                         .flex_shrink_1()
                                         .truncate()
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .font_weight(gpui_kit::FontWeight::BOLD)
                                         .text_size(px(TYPE_PREVIEW_PX))
                                         .text_color(rgb(p.foreground))
                                         .child(sender_label.clone()),
@@ -2893,6 +2881,8 @@ impl PostboxShell {
                         )
                         .child(
                             div()
+                                .id(time_id)
+                                .test_support()
                                 .flex_shrink_0()
                                 .text_size(px(label_px))
                                 .text_color(rgb(p.muted_foreground))
@@ -6179,23 +6169,6 @@ mod message_group_tests {
         assert!((media_width_cap("thread", 120.0) - 120.0).abs() < 0.01);
         assert!((media_width_cap("msg", 420.0) - 420.0).abs() < 0.01);
     }
-    #[test]
-    fn a_long_link_label_gains_break_opportunities_without_changing_its_text() {
-        let url = "https://example.com/very/long/path/with/many/segments/and/a/file";
-        let wrapped = wrappable_link_label(url);
-        assert!(
-            wrapped.contains('\u{200B}'),
-            "no break opportunity was added"
-        );
-        assert_eq!(
-            wrapped.replace('\u{200B}', ""),
-            url,
-            "the visible label changed"
-        );
-        // A short label is left exactly as it was.
-        assert_eq!(wrappable_link_label("short"), "short");
-    }
-
     #[test]
     fn spacing_distinguishes_single_and_burst_positions() {
         for (position, grouped_with_prev, grouped_with_next, expected) in [
@@ -13634,9 +13607,13 @@ mod desktop_tests {
             });
             window.render_frame(cx);
             let ix = row_ix(shell.read(cx).vm.timeline_items(), msg_id);
-            let link_id = format!("msg-md-{ix}-0-0-0");
-            assert_eq!(window.find(link_id.clone()).label(), Some(expected_url));
-            window.click(link_id, cx);
+            // The link flows inside its paragraph line, which shows only the clean label.
+            let line_id = format!("msg-md-{ix}-0-0");
+            let shown = line_text(window, &line_id);
+            assert!(shown.starts_with("figma.com/design/"), "{shown}");
+            assert!(!shown.contains('<') && !shown.contains("&amp;"), "{shown}");
+            // A press on the first glyph lands on the link.
+            window.click_at(line_id, gpui_kit::point(px(4.0), px(4.0)), cx);
         })
         .unwrap();
         cx.run_until_parked();
@@ -14519,6 +14496,12 @@ mod desktop_tests {
         (ctx, channel_key, dm_key)
     }
 
+    /// The text a rendered mrkdwn line reports, without its zero-width wrap hints.
+    fn line_text(window: &gpui_kit::Window, id: &str) -> String {
+        let line = window.find(id.to_owned());
+        line.label().unwrap_or_default().replace('\u{200B}', "")
+    }
+
     /// Left edge, right edge and height of a rendered element, in window pixels.
     fn edges(window: &mut gpui_kit::Window, id: impl Into<gpui_kit::ElementId>) -> (f32, f32, f32) {
         let bounds = window.find(id).bounds();
@@ -14603,10 +14586,22 @@ mod desktop_tests {
                 "the message column should run wide, row ends at {row_right}px"
             );
             // The body sits on the text column beside the avatar, never under it.
-            let (mention_left, _, _) = edges(window, "msg-md-1-0-0-2");
+            let (body_left, _, _) = edges(window, "msg-md-1-0-0");
             assert!(
-                mention_left > avatar_right,
-                "body text starts at {mention_left}px, inside the avatar column"
+                body_left > avatar_right,
+                "body text starts at {body_left}px, inside the avatar column"
+            );
+            // The time sits right beside the sender name and badge, never out at the far edge.
+            let (_, name_right, _) = edges(window, "msg-sender-name-1");
+            let (time_left, time_right, _) = edges(window, "msg-time-1");
+            assert!(
+                time_left > name_right && time_left - name_right < 80.0,
+                "the time starts {}px after the name",
+                time_left - name_right
+            );
+            assert!(
+                time_right < row_right - 200.0,
+                "the time ends at {time_right}px, near the {row_right}px row edge"
             );
         })
         .unwrap();
@@ -14623,16 +14618,18 @@ mod desktop_tests {
             });
             window.render_frame(cx);
 
-            // The here-mention is its own pill rather than a `< !here>` token.
-            assert!(
-                window.try_find("msg-md-1-0-0-2").is_some(),
-                "the here-mention should render as a styled pill"
-            );
-            // The mailto link keeps its label and drops the brackets.
-            assert!(
-                window.try_find("msg-md-1-3-0-1").is_some(),
-                "the mailto link should render as styled link text"
-            );
+            // Each line is one flowing run: the here-mention, the bold heading and the mailto
+            // label sit inside their line's text, with no raw token or marker left.
+            for (id, expected) in [
+                ("msg-md-1-0-0", "Key points: GATE Weekly @here FYI 🚀"),
+                ("msg-md-1-1-0", "TRAFFIC 1,287 sessions"),
+                ("msg-md-1-2-0", "22 creators on TikTok"),
+                ("msg-md-1-3-0", "see eirini@inne.io"),
+            ] {
+                assert_eq!(line_text(window, id), expected);
+            }
+            // No span renders as a separate element that could wrap onto its own line.
+            assert!(window.try_find("msg-md-1-0-0-2").is_none());
             // The rocket reaction is a chip with its Unicode emoji.
             assert!(
                 window.try_find("msg-react-1-0").is_some(),
@@ -14946,11 +14943,9 @@ mod desktop_tests {
                 panel_right - panel_left
             );
 
-            // The unbroken URL is still its own clickable run inside the thread.
-            assert!(
-                window.try_find("thread-md-1-0-0-0-lnk0").is_some(),
-                "the thread root URL should render as its own link span"
-            );
+            // The unbroken URL renders as the root's one link line inside the thread.
+            let url_line = line_text(window, "thread-md-1-0-0");
+            assert!(url_line.starts_with("https://"), "{url_line}");
 
             let (react_left, react_right, _) = edges(window, "thread-react-bar-1");
             let (_, bubble_right, _) = edges(window, "thread-bubble-1");

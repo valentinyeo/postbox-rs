@@ -1874,16 +1874,13 @@ impl PostboxShell {
                             }
                         })
                         .child(
-                            div()
-                                .id(SharedString::from(thumb_id))
-                                .test_support()
-                                .child(
-                                    img(frame)
-                                        .w(px(media_w))
-                                        .h(px(media_h))
-                                        .object_fit(ObjectFit::Contain)
-                                        .rounded(px(INLINE_IMAGE_RADIUS_PX)),
-                                ),
+                            div().id(SharedString::from(thumb_id)).test_support().child(
+                                img(frame)
+                                    .w(px(media_w))
+                                    .h(px(media_h))
+                                    .object_fit(ObjectFit::Contain)
+                                    .rounded(px(INLINE_IMAGE_RADIUS_PX)),
+                            ),
                         )
                         .into_any_element();
                 }

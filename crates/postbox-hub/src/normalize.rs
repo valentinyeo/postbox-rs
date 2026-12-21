@@ -918,11 +918,8 @@ mod tests {
             msgs[0].effective_text,
             "<https://screencast2.com/VXSby.png|screencast2.com/VXSby.png>"
         );
-        let chat = postbox_core::ChatKey::new(
-            Provider::Slack,
-            "T41T937Q9",
-            "slack:T41T937Q9:D081C01MQGK",
-        );
+        let chat =
+            postbox_core::ChatKey::new(Provider::Slack, "T41T937Q9", "slack:T41T937Q9:D081C01MQGK");
         assert_eq!(msgs[0].to_core_message(&chat, true).media_kind, None);
 
         // Slack-hosted `files.slack.com` attachments still synthesize media as before.

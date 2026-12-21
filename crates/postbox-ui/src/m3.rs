@@ -920,8 +920,13 @@ impl PostboxViewModel {
             enqueued += 1;
         }
         if enqueued > 0 {
+            if let Ok(Some(mut chat)) = self.store.get_chat(chat_key)
+                && self.auto_unarchive_chat_on_send(&mut chat, now_ms)
+            {
+                let _ = self.store.upsert_chat(&chat, now_s);
+            }
             self.emit_sync_command(SyncCommand::WakeOutbox);
-            self.refresh_chats();
+            self.refresh_chats_after_send(chat_key);
             self.scroll_to_latest_pending = true;
             true
         } else {

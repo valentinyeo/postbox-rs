@@ -1233,3 +1233,40 @@ fn owner_name_is_inferred_and_overridden_for_voice_summaries() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn voice_note_from_the_archived_view_follows_the_chat_into_the_inbox() {
+    let dir = std::env::temp_dir().join(format!("postbox_m4_archived_{}", std::process::id()));
+    let (mut vm, chat1, chat2) = seeded_voice_vm(&dir);
+    for key in [&chat1, &chat2] {
+        let mut chat = vm.store().get_chat(key).unwrap().unwrap();
+        chat.archived_local = true;
+        vm.store_mut().upsert_chat(&chat, 1_764_237_900).unwrap();
+    }
+    vm.toggle_archived_only();
+    assert!(vm.show_archived_only());
+    let archived: Vec<&ChatKey> = vm.chats().iter().map(|c| &c.key).collect();
+    assert_eq!(archived, [&chat1, &chat2]);
+    // Bob sits below Alice, so a lost selection would fall back to Alice.
+    assert!(vm.select_chat_key(&chat2));
+
+    assert!(vm.toggle_voice_recording(true));
+    let gen_id = vm.active_record_generation();
+    assert!(vm.finish_voice_recording());
+    vm.apply_sync_event(SyncEvent::VoiceRecordFinished {
+        generation: gen_id,
+        origin_chat: chat2.clone(),
+        ogg_bytes: sample_ogg_bytes(),
+        duration_secs: 2,
+        waveform: vec![60; 64],
+    });
+
+    assert_eq!(vm.store().list_outbox_for_chat(&chat2).unwrap().len(), 1);
+    let stored = |key: &ChatKey| vm.store().get_chat(key).unwrap().unwrap();
+    assert!(!stored(&chat2).is_archived());
+    assert!(stored(&chat1).is_archived(), "Alice stays archived");
+    assert!(!vm.show_archived_only(), "the list follows Bob into the Inbox");
+    assert_eq!(vm.selected_chat().map(|c| &c.key), Some(&chat2));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

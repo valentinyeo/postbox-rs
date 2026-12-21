@@ -14,7 +14,7 @@ use postbox_audio::{
     FormatRequests, MarkedVoiceExportInput, WAVEFORM_BARS, export_marked_raw_transcripts,
     load_cached_transcript, parse_ogg_opus, write_transcript_sidecars,
 };
-use postbox_core::archive::{ArchiveStatus, PendingArchiveIntent, unix_seconds};
+use postbox_core::archive::unix_seconds;
 use postbox_core::dictation::DictationLanguage;
 use postbox_core::outbox::{OutboxRecord, sha256_bytes};
 use postbox_core::threads::channel_message_visible;
@@ -831,26 +831,7 @@ impl PostboxViewModel {
                 self.m4.waveforms.insert(pair, wf_arr.to_vec());
 
                 if let Ok(Some(mut chat)) = self.store.get_chat(&origin_chat) {
-                    // Auto-unarchive on send for `.archived` (NOT `.kept_archived`, per main.zig:5925-5931).
-                    if self.chat_archive_status(&chat) == ArchiveStatus::Archived {
-                        chat.archived_local = false;
-                        chat.archived_remote = false;
-                        if chat.key.provider == Provider::Whatsapp {
-                            self.archive_table.return_to_inbox(&chat.key);
-                            if let Some(entry) = self.archive_table.get(&chat.key) {
-                                let _ = self.store.upsert_archive_entry(entry);
-                            }
-                            let _ = self.store.enqueue_pending_archive(
-                                &chat.key,
-                                PendingArchiveIntent::UnarchivePending,
-                                now_ms,
-                            );
-                            self.emit_sync_command(SyncCommand::WakeArchive);
-                        } else {
-                            self.archive_table.remove(&chat.key);
-                            let _ = self.store.delete_archive_entry(&chat.key);
-                        }
-                    }
+                    self.auto_unarchive_chat_on_send(&mut chat, now_ms);
                     chat.last_msg_ts = ts;
                     chat.last_msg_preview = label;
                     let _ = self.store.upsert_chat(&chat, now_secs);
@@ -864,7 +845,7 @@ impl PostboxViewModel {
                 self.m4.recording_reply_to = None;
                 self.scroll_to_latest_pending = true;
                 self.emit_sync_command(SyncCommand::WakeOutbox);
-                self.refresh_chats();
+                self.refresh_chats_after_send(&origin_chat);
                 self.status_notice = Some("Voice note saved".to_owned());
                 true
             }

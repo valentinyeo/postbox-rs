@@ -130,7 +130,7 @@ fn valid_link_id(s: &str, min_len: usize) -> bool {
 
 fn trim_url_token(raw: &str) -> &str {
     raw.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
-        .trim_start_matches(|c| matches!(c, '(' | '[' | '{' | '<' | '"' | '\''))
+        .trim_start_matches(['(', '[', '{', '<', '"', '\''])
         .trim_end_matches(|c| {
             matches!(
                 c,

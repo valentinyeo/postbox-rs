@@ -101,7 +101,7 @@ mod tests {
     /// Alice sits in the Inbox with `alice_unread` unread messages. "Once were warriors" (newer)
     /// and Eoghan (older) are archived, so the Archived view lists them in that order.
     fn vm_with(alice_unread: u32) -> PostboxViewModel {
-        let mut store = Store::open_in_memory().unwrap();
+        let store = Store::open_in_memory().unwrap();
         for (provider, account_id, label) in [
             (Provider::Whatsapp, "main", "WhatsApp"),
             (Provider::Slack, "T1", "Acme Slack"),

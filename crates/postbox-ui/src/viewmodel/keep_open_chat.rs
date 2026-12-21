@@ -180,14 +180,20 @@ mod tests {
 
         send(&mut vm, "first");
         assert!(!is_archived(&vm, "Eoghan"));
-        assert!(!vm.show_archived_only(), "the list follows Eoghan into the Inbox");
+        assert!(
+            !vm.show_archived_only(),
+            "the list follows Eoghan into the Inbox"
+        );
         assert_eq!(open_title(&vm), "Eoghan", "never the first archived row");
         assert_eq!(titles(&vm), ["Eoghan", "Alice"]);
 
         send(&mut vm, "second");
         assert_eq!(open_title(&vm), "Eoghan");
         assert_eq!(sent_texts(&vm, "Eoghan").len(), 2);
-        assert!(sent_texts(&vm, WARRIORS).is_empty(), "nothing lands in the neighbour");
+        assert!(
+            sent_texts(&vm, WARRIORS).is_empty(),
+            "nothing lands in the neighbour"
+        );
         assert!(is_archived(&vm, WARRIORS));
     }
 
@@ -285,10 +291,17 @@ mod tests {
         vm.toggle_unread_only();
         assert_eq!(titles(&vm), ["Alice"]);
         assert!(vm.select_chat_key(&key("Alice")));
-        assert_eq!(stored(&vm, "Alice").unread_count, 0, "opening the chat read it");
+        assert_eq!(
+            stored(&vm, "Alice").unread_count,
+            0,
+            "opening the chat read it"
+        );
 
         send(&mut vm, "on it");
-        assert!(!vm.unread_only(), "the Unread filter would have hidden the open chat");
+        assert!(
+            !vm.unread_only(),
+            "the Unread filter would have hidden the open chat"
+        );
         assert_eq!(open_title(&vm), "Alice");
         send(&mut vm, "and again");
         assert_eq!(sent_texts(&vm, "Alice").len(), 2);

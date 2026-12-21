@@ -1265,7 +1265,10 @@ fn voice_note_from_the_archived_view_follows_the_chat_into_the_inbox() {
     let stored = |key: &ChatKey| vm.store().get_chat(key).unwrap().unwrap();
     assert!(!stored(&chat2).is_archived());
     assert!(stored(&chat1).is_archived(), "Alice stays archived");
-    assert!(!vm.show_archived_only(), "the list follows Bob into the Inbox");
+    assert!(
+        !vm.show_archived_only(),
+        "the list follows Bob into the Inbox"
+    );
     assert_eq!(vm.selected_chat().map(|c| &c.key), Some(&chat2));
 
     let _ = std::fs::remove_dir_all(&dir);

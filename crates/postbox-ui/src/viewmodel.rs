@@ -1,5 +1,6 @@
 mod archive_undo;
 mod hibernate;
+mod keep_open_chat;
 
 use crate::geometry::RowGeometry;
 use crate::m3::{ComposerTarget, M3State};
@@ -1429,6 +1430,7 @@ impl PostboxViewModel {
     }
 
     pub fn refresh_chats(&mut self) {
+        self.follow_open_chat_out_of_archived();
         self.refresh_chats_preferring(None);
     }
 
@@ -2080,7 +2082,8 @@ impl PostboxViewModel {
         chat.archived_remote = false;
 
         let _ = self.store.upsert_chat(&chat, now_epoch_secs());
-        self.refresh_chats();
+        // An explicit Unarchive keeps the Archived view; the chat leaves its list.
+        self.refresh_chats_preferring(None);
         self.status_notice = Some(format!("Unarchived {}", chat.title));
     }
 
@@ -2686,32 +2689,12 @@ impl PostboxViewModel {
         };
         let _ = self.store.upsert_message(&msg);
 
-        // Auto-unarchive on send for `.archived` (NOT `.kept_archived`, per main.zig:5925-5931).
-        if self.chat_archive_status(&chat) == ArchiveStatus::Archived {
-            chat.archived_local = false;
-            chat.archived_remote = false;
-            if chat.key.provider == Provider::Whatsapp {
-                self.archive_table.return_to_inbox(&chat.key);
-                if let Some(entry) = self.archive_table.get(&chat.key) {
-                    let _ = self.store.upsert_archive_entry(entry);
-                }
-                let _ = self.store.enqueue_pending_archive(
-                    &chat.key,
-                    PendingArchiveIntent::UnarchivePending,
-                    now_ms,
-                );
-                self.emit_sync_command(SyncCommand::WakeArchive);
-            } else {
-                self.archive_table.remove(&chat.key);
-                let _ = self.store.delete_archive_entry(&chat.key);
-            }
-        }
-
+        self.auto_unarchive_chat_on_send(&mut chat, now_ms);
         chat.last_msg_ts = ts;
         chat.last_msg_preview = trimmed.to_owned();
         let _ = self.store.upsert_chat(&chat, now_s);
         self.emit_sync_command(SyncCommand::WakeOutbox);
-        self.refresh_chats();
+        self.refresh_chats_after_send(chat_key);
         self.scroll_to_latest_pending = true;
         true
     }

@@ -8751,6 +8751,7 @@ mod desktop_tests {
                         thumb_path: Some(img_path.clone()),
                     }),
                 });
+                this.sync_after_vm_change(window, cx);
                 let key = crate::desktop_m3::unfurl_tex_key(
                     postbox_media::unfurl::UnfurlProvider::Image,
                     &cls.id,
@@ -8761,7 +8762,7 @@ mod desktop_tests {
                         .ensure_decoded_inserted(&key, &decoded, window, cx)
                         .is_some()
                 );
-                this.sync_after_vm_change(window, cx);
+                cx.notify();
                 row_ix = this.vm.timeline_items().iter().position(|item| {
                     matches!(
                         item,

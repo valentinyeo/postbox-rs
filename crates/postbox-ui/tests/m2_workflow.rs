@@ -116,9 +116,9 @@ fn combined_inbox_vs_account_views_saved_order_preserves_absent_slots() {
     assert_eq!(vm.accounts()[1].view_key(), "slack:T_DRAINED");
     assert_eq!(vm.accounts()[2].view_key(), "telegram:telegram");
 
-    // Combined Inbox ignores pins -> Unpinned New first.
-    assert_eq!(vm.chats()[0].title, "Unpinned New");
-    assert_eq!(vm.chats()[1].title, "Pinned Old");
+    // Combined Inbox sorts pinned first too -> Pinned Old first.
+    assert_eq!(vm.chats()[0].title, "Pinned Old");
+    assert_eq!(vm.chats()[1].title, "Unpinned New");
 
     // Account view (Alt+2) sorts pinned first!
     assert!(vm.switch_to_account_slot(2));

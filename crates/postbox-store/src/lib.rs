@@ -970,8 +970,8 @@ impl Store {
     }
 
     /// Lists chats honoring exact Postbox view/archive/sort semantics:
-    /// - Combined Inbox sorts strictly by recency (`last_msg_ts DESC`), ignoring pins.
-    /// - Account views sort pinned-first (`pinned DESC, last_msg_ts DESC`).
+    /// - Combined Inbox and account views both sort pinned-first
+    ///   (`pinned DESC, last_msg_ts DESC, title ASC, chat_id ASC`).
     /// - Combined Inbox with `include_archived && !archived_only` (`Alt+A`) filters to unread chats only.
     pub fn list_chats_filtered(
         &self,
@@ -1013,7 +1013,7 @@ impl Store {
                            last_msg_ts, last_msg_preview, avatar_hash
                     FROM chats
                     {where_sql}
-                    ORDER BY REPLACE(RTRIM(last_msg_ts, 'Z'), ' ', 'T') DESC, title ASC, chat_id ASC
+                    ORDER BY pinned DESC, REPLACE(RTRIM(last_msg_ts, 'Z'), ' ', 'T') DESC, title ASC, chat_id ASC
                     LIMIT ?1
                     "#
                 );
@@ -2627,8 +2627,16 @@ mod tests {
             .unwrap();
         assert_eq!(
             inbox.iter().map(|c| c.key.id.as_str()).collect::<Vec<_>>(),
-            vec!["c2", "c1"]
+            vec!["c1", "c2"]
         );
+
+        // Pinned chats sort ahead of newer unpinned chats before SQL LIMIT trims the list.
+        let inbox_limited = store
+            .list_chats_filtered(&ViewTab::CombinedInbox, false, false, false, 1)
+            .unwrap();
+        assert_eq!(inbox_limited.len(), 1);
+        assert_eq!(inbox_limited[0].key.id, "c1");
+        assert!(inbox_limited[0].pinned);
 
         let inbox_alt_a = store
             .list_chats_filtered(&ViewTab::CombinedInbox, true, false, false, 20)

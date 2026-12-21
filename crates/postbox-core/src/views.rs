@@ -227,10 +227,15 @@ fn compare_chat_ts_desc(left: &str, right: &str) -> Ordering {
     }
 }
 
-/// Combined Inbox comparator (`messenger_view.zig:145-147, 214-225`):
-/// strictly recency-only (IGNORES `pinned`), tie-breaking by `ChatKey` ASC.
+/// Combined Inbox comparator:
+/// pinned-first, then recency DESC, then title ASC, then chat ID ASC
+/// (same ordering as per-account views).
 pub fn compare_combined_inbox(a: &Chat, b: &Chat) -> Ordering {
-    compare_chat_ts_desc(&a.last_msg_ts, &b.last_msg_ts).then_with(|| a.key.cmp(&b.key))
+    b.pinned
+        .cmp(&a.pinned)
+        .then_with(|| compare_chat_ts_desc(&a.last_msg_ts, &b.last_msg_ts))
+        .then_with(|| a.title.cmp(&b.title))
+        .then_with(|| a.key.id.cmp(&b.key.id))
 }
 
 /// Per-account view comparator (`chat_order.zig:66-98`):
@@ -413,16 +418,37 @@ mod tests {
     }
 
     #[test]
-    fn combined_inbox_ignores_pins_while_account_view_sorts_pinned_first() {
+    fn combined_inbox_and_account_views_sort_pinned_first() {
         let older_pinned = sample_chat(Provider::Whatsapp, "p", "a", true, "2026-11-26T09:00:00Z");
         let newer_unpinned =
             sample_chat(Provider::Whatsapp, "p", "b", false, "2026-11-26T10:00:00Z");
         assert_eq!(
-            compare_combined_inbox(&newer_unpinned, &older_pinned),
+            compare_combined_inbox(&older_pinned, &newer_unpinned),
             Ordering::Less
         );
         assert_eq!(
+            compare_combined_inbox(&newer_unpinned, &older_pinned),
+            Ordering::Greater
+        );
+        assert_eq!(
             compare_account_view(&older_pinned, &newer_unpinned),
+            Ordering::Less
+        );
+
+        // Unpinned same-timestamp chats fall back to title, then chat ID.
+        let same_ts_a = sample_chat(Provider::Whatsapp, "p", "a", false, "2026-11-26T10:00:00Z");
+        let same_ts_b = sample_chat(Provider::Whatsapp, "p", "b", false, "2026-11-26T10:00:00Z");
+        assert_eq!(
+            compare_combined_inbox(&same_ts_a, &same_ts_b),
+            Ordering::Less
+        );
+        assert_eq!(compare_account_view(&same_ts_a, &same_ts_b), Ordering::Less);
+
+        // Same timestamp and title fall back to chat ID.
+        let mut same_title_b = same_ts_b.clone();
+        same_title_b.title = "a".into();
+        assert_eq!(
+            compare_combined_inbox(&same_ts_a, &same_title_b),
             Ordering::Less
         );
 

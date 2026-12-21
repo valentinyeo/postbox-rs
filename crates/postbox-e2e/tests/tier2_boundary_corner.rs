@@ -993,7 +993,7 @@ fn t2_a04_window_title_empty_label_fallback_invariant() {
 }
 
 #[test]
-fn t2_a04_combined_inbox_ignores_pins_vs_account_honors_pins() {
+fn t2_a04_combined_inbox_honors_pins_like_account_views() {
     let mut ws = E2eWorkspace::new("t2_a04_pins");
     let old_pin = mk_chat(
         Provider::Whatsapp,
@@ -1021,14 +1021,31 @@ fn t2_a04_combined_inbox_ignores_pins_vs_account_honors_pins() {
     assert!(!per_account[1].pinned);
     assert!(per_account[1].last_msg_ts > per_account[0].last_msg_ts);
 
-    // Unpinning `old_pin` restores strict recency order in Store
+    // Combined Inbox sorts pinned chats first too.
+    let combined = ws
+        .store
+        .list_chats_filtered(&ViewTab::CombinedInbox, false, false, false, 10)
+        .unwrap();
+    assert_eq!(combined.len(), 2);
+    assert_eq!(combined[0].key, old_pin.key);
+    assert_eq!(combined[1].key, new_unpinned.key);
+    assert!(combined[0].pinned);
+    assert!(!combined[1].pinned);
+
+    // Unpinning `old_pin` restores strict recency order in both views.
     ws.store.unpin_chat(&old_pin.key).unwrap();
     let recency = ws.store.list_inbox_chats(false, 10).unwrap();
     assert_eq!(recency.len(), 2);
     assert_eq!(recency[0].key, new_unpinned.key);
     assert_eq!(recency[1].key, old_pin.key);
+    let combined_recency = ws
+        .store
+        .list_chats_filtered(&ViewTab::CombinedInbox, false, false, false, 10)
+        .unwrap();
+    assert_eq!(combined_recency[0].key, new_unpinned.key);
+    assert_eq!(combined_recency[1].key, old_pin.key);
 
-    // M8 seam (`m2_hub_sync`): wire Combined Inbox recency-only sort ignoring pinned status.
+    // M8 seam (`m2_hub_sync`): wire Combined Inbox pinned-first sort matching account views.
     let _hooks = M8HookRegistry::current();
 }
 

@@ -265,6 +265,76 @@ pub fn strip_placeholder(text: &str) -> &str {
     if text == "(message)" { "" } else { text }
 }
 
+/// Generic placeholders bridges put in `DisplayText` on media messages even when a real caption
+/// lives in `MediaCaption` or `Text` (e.g. `wacli` sending `"Sent image"` on captioned photos).
+const MEDIA_DISPLAY_PLACEHOLDERS: &[&str] = &[
+    "sent image",
+    "received image",
+    "sent photo",
+    "received photo",
+    "sent video",
+    "received video",
+    "sent audio",
+    "received audio",
+    "sent voice",
+    "received voice",
+    "sent voice note",
+    "received voice note",
+    "sent voice message",
+    "received voice message",
+    "sent document",
+    "received document",
+    "sent file",
+    "received file",
+    "sent sticker",
+    "received sticker",
+    "sent gif",
+    "received gif",
+    "sent media",
+    "received media",
+    "sent attachment",
+    "received attachment",
+    "[image]",
+    "[photo]",
+    "[video]",
+    "[audio]",
+    "[voice]",
+    "[document]",
+    "[file]",
+    "[sticker]",
+    "[gif]",
+    "image",
+    "photo",
+    "video",
+    "audio",
+    "voice",
+    "voice note",
+    "voice message",
+    "document",
+    "file",
+    "sticker",
+    "gif",
+    "attachment",
+];
+
+fn is_media_display_placeholder(text: &str) -> bool {
+    let trimmed = text.trim();
+    MEDIA_DISPLAY_PLACEHOLDERS
+        .iter()
+        .any(|placeholder| trimmed.eq_ignore_ascii_case(placeholder))
+}
+
+fn replace_quoted_media_placeholder(display: &str, caption: &str) -> Option<String> {
+    if !display.starts_with("> ") {
+        return None;
+    }
+    let (prefix, tail) = display.rsplit_once('\n')?;
+    if !is_media_display_placeholder(tail) {
+        return None;
+    }
+    Some(format!("{prefix}\n{caption}"))
+}
+
 /// Exact port of `message_filter.zig:28-31`: filters out empty protocol stubs.
 pub fn is_real_message(msg: &HubMessage) -> bool {
     !msg.msg_id.is_empty()
@@ -468,16 +538,38 @@ pub fn normalize_messages(raw: &str, expected_chat: &str) -> Result<Vec<HubMessa
             thread_ts = reply_to_id.clone();
         }
 
+        let media_type = str_field(&obj, &["MediaType", "media_type"]);
         let display_text = str_field(&obj, &["DisplayText", "display_text"]);
         let text = str_field(&obj, &["Text", "text"]);
+        let media_caption = str_field(&obj, &["MediaCaption", "media_caption"]);
         let stripped_display = strip_placeholder(&display_text);
         let stripped_text = strip_placeholder(&text);
+        let stripped_caption = strip_placeholder(&media_caption).trim();
+        let real_media_caption = if !media_type.is_empty() {
+            if !stripped_caption.is_empty() && !is_media_display_placeholder(stripped_caption) {
+                Some(stripped_caption)
+            } else if !stripped_text.is_empty() && !is_media_display_placeholder(stripped_text) {
+                Some(stripped_text)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let effective_text = if is_slack
             && thread_ts.as_deref().is_some_and(|t| t != msg_id)
             && !stripped_text.is_empty()
             && stripped_display.starts_with("> ")
         {
             stripped_text.to_owned()
+        } else if let Some(caption) = real_media_caption
+            && (stripped_display.is_empty() || is_media_display_placeholder(stripped_display))
+        {
+            caption.to_owned()
+        } else if let Some(caption) = real_media_caption
+            && let Some(replaced) = replace_quoted_media_placeholder(stripped_display, caption)
+        {
+            replaced
         } else if !stripped_display.is_empty() {
             stripped_display.to_owned()
         } else {
@@ -522,7 +614,7 @@ pub fn normalize_messages(raw: &str, expected_chat: &str) -> Result<Vec<HubMessa
             reply_to_id,
             thread_ts,
             reply_broadcast: bool_field(&obj, &["ReplyBroadcast", "reply_broadcast"]),
-            media_type: str_field(&obj, &["MediaType", "media_type"]),
+            media_type,
             mime_type: opt_nonempty_str(&obj, &["MimeType", "mime_type"]),
             filename: opt_nonempty_str(&obj, &["Filename", "filename"]),
             file_size,
@@ -940,5 +1032,78 @@ mod tests {
             normalize_messages(&slack_hosted.to_string(), "slack:T41T937Q9:D081C01MQGK").unwrap();
         assert_eq!(hosted[0].media_type, "image");
         assert_eq!(hosted[0].mime_type.as_deref(), Some("image/png"));
+    }
+
+    #[test]
+    fn media_caption_overrides_generic_display_text_placeholders() {
+        let caption = "These images here you made, can they be replaced by real wiper images?";
+        let raw = json!([
+            {
+                "MsgID": "business:4AB3D40321F5E0475D37",
+                "ChatJID": "business:61433067908@s.whatsapp.net",
+                "SenderName": "Matt",
+                "FromMe": false,
+                "Timestamp": "2026-12-21T14:14:07Z",
+                "DisplayText": "Sent image",
+                "MediaCaption": caption,
+                "Text": caption,
+                "MediaType": "image",
+                "MimeType": "image/jpeg"
+            },
+            {
+                "MsgID": "business:vid1",
+                "ChatJID": "business:61433067908@s.whatsapp.net",
+                "SenderName": "Matt",
+                "FromMe": false,
+                "Timestamp": "2026-12-21T14:15:00Z",
+                "DisplayText": "Sent video",
+                "MediaCaption": "Check this clip",
+                "Text": "",
+                "MediaType": "video"
+            },
+            {
+                "MsgID": "business:quoted1",
+                "ChatJID": "business:61433067908@s.whatsapp.net",
+                "SenderName": "Matt",
+                "FromMe": false,
+                "Timestamp": "2026-12-21T14:16:00Z",
+                "DisplayText": "> Earlier message\nSent image",
+                "MediaCaption": "See highlighted part",
+                "Text": "",
+                "MediaType": "image"
+            },
+            {
+                "MsgID": "business:uncaptioned",
+                "ChatJID": "business:61433067908@s.whatsapp.net",
+                "SenderName": "Matt",
+                "FromMe": false,
+                "Timestamp": "2026-12-21T13:10:45Z",
+                "DisplayText": "Sent image",
+                "MediaCaption": "",
+                "Text": "",
+                "MediaType": "image"
+            },
+            {
+                "MsgID": "business:audio1",
+                "ChatJID": "business:61433067908@s.whatsapp.net",
+                "SenderName": "Christian",
+                "FromMe": false,
+                "Timestamp": "2026-12-21T13:08:00Z",
+                "DisplayText": "Sent audio",
+                "MediaCaption": "",
+                "Text": "[Audio]",
+                "MediaType": "audio"
+            }
+        ]);
+        let msgs =
+            normalize_messages(&raw.to_string(), "business:61433067908@s.whatsapp.net").unwrap();
+        assert_eq!(msgs[0].effective_text, caption);
+        assert_eq!(msgs[1].effective_text, "Check this clip");
+        assert_eq!(
+            msgs[2].effective_text,
+            "> Earlier message\nSee highlighted part"
+        );
+        assert_eq!(msgs[3].effective_text, "Sent image");
+        assert_eq!(msgs[4].effective_text, "Sent audio");
     }
 }

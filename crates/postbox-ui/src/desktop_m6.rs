@@ -56,6 +56,7 @@ const VIDEO_PANEL_MIN_W_PX: f32 = 600.0;
 pub(crate) enum ExternalMedia {
     Photo,
     Video,
+    Document,
 }
 
 /// Opens a cached file in the OS default app; see `PostboxShell::external_launcher`.
@@ -66,6 +67,7 @@ pub(crate) fn launch_with_os(path: &Path, media: ExternalMedia) -> Result<(), Pl
     match media {
         ExternalMedia::Photo => postbox_platform::open_external_image(path),
         ExternalMedia::Video => postbox_platform::open_external_video(path),
+        ExternalMedia::Document => postbox_platform::open_external_document(path),
     }
 }
 

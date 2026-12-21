@@ -130,6 +130,7 @@ fn valid_link_id(s: &str, min_len: usize) -> bool {
 
 fn trim_url_token(raw: &str) -> &str {
     raw.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+        .trim_start_matches(|c| matches!(c, '(' | '[' | '{' | '<' | '"' | '\''))
         .trim_end_matches(|c| {
             matches!(
                 c,
@@ -1662,5 +1663,28 @@ mod tests {
             omit_unfurled_url_from_body("a < b https://youtu.be/dQw4w9WgXcQ > c", &yt),
             "a < b > c"
         );
+    }
+
+    #[test]
+    fn slack_mrkdwn_external_image_url_classifies_as_direct_image_and_omits_cleanly() {
+        let body = "<https://screencast2.com/VXSby.png|screencast2.com/VXSby.png>";
+        let cls = extract_first_unfurl_url(body, false).expect("direct image url extracted");
+        assert_eq!(cls.provider, UnfurlProvider::Image);
+        assert_eq!(cls.canonical, "https://screencast2.com/VXSby.png");
+        assert_eq!(omit_unfurled_url_from_body(body, &cls), "");
+
+        // When a message already has native media, direct-image URL unfurling is skipped.
+        assert!(extract_first_unfurl_url(body, true).is_none());
+
+        // Wrapped in parentheses or angle brackets without label also classifies cleanly.
+        let bare_angle = "<https://screencast2.com/VXSby.PNG>";
+        let cls_angle = extract_first_unfurl_url(bare_angle, false).unwrap();
+        assert_eq!(cls_angle.provider, UnfurlProvider::Image);
+        assert_eq!(cls_angle.canonical, "https://screencast2.com/VXSby.PNG");
+
+        let parens = "see (https://screencast2.com/VXSby.png) now";
+        let cls_parens = extract_first_unfurl_url(parens, false).unwrap();
+        assert_eq!(cls_parens.provider, UnfurlProvider::Image);
+        assert_eq!(cls_parens.canonical, "https://screencast2.com/VXSby.png");
     }
 }

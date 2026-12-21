@@ -264,6 +264,15 @@ fn reply_snippet(msg: &Message) -> String {
     }
 }
 
+#[derive(Debug, Clone)]
+struct AttachmentTarget {
+    chat: ChatKey,
+    media_id: String,
+    media_kind: postbox_core::MediaKind,
+    filename: Option<String>,
+    file_size: Option<u64>,
+}
+
 /// Pure headless view-model/controller driving Postbox UI state from `Store` and `Keymap`.
 /// Compiles and executes without GPU on both Linux and Windows.
 pub struct PostboxViewModel {
@@ -333,6 +342,7 @@ pub struct PostboxViewModel {
     sync_requested: bool,
     pending_attachment_picker: Option<ChatKey>,
     pending_external_video: Option<(ChatKey, String)>,
+    pending_external_document: Option<(ChatKey, String, String)>,
     pending_external_url: Option<String>,
     pub(crate) scroll_to_latest_pending: bool,
     refresh_count: u64,
@@ -458,6 +468,7 @@ impl PostboxViewModel {
             sync_requested: false,
             pending_attachment_picker: None,
             pending_external_video: None,
+            pending_external_document: None,
             pending_external_url: None,
             scroll_to_latest_pending: false,
             refresh_count: 0,
@@ -646,6 +657,14 @@ impl PostboxViewModel {
                     if self.pending_external_video.as_ref() == Some(&pair) {
                         self.pending_external_video = None;
                         self.status_notice = Some("Could not download the video".into());
+                    }
+                    if self
+                        .pending_external_document
+                        .as_ref()
+                        .is_some_and(|(c, id, _)| c == &chat && id == &msg_id)
+                    {
+                        self.pending_external_document = None;
+                        self.status_notice = Some("Could not download the attachment".into());
                     }
                     if self.m4.pending_auto_advance.as_ref() == Some(&pair) {
                         self.m4.pending_auto_advance = None;
@@ -3001,17 +3020,35 @@ impl PostboxViewModel {
     pub fn chat_links_and_attachments(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         if let Some(msg) = self.selected_message() {
-            push_unique(&mut out, extract_links_and_media(msg));
+            self.collect_links_and_media_for_message(msg, &mut out);
         }
         for msg in self.messages.iter().rev() {
-            push_unique(&mut out, extract_links_and_media(msg));
+            self.collect_links_and_media_for_message(msg, &mut out);
         }
         if let Some(panel) = self.thread_panel.as_ref() {
             for msg in panel.messages.iter().rev() {
-                push_unique(&mut out, extract_links_and_media(msg));
+                self.collect_links_and_media_for_message(msg, &mut out);
             }
         }
         out
+    }
+
+    fn collect_links_and_media_for_message(&self, msg: &Message, out: &mut Vec<String>) {
+        push_unique(out, extract_links_and_media(msg));
+        if !msg.deleted {
+            let extra_names: Vec<String> = self
+                .extra_media_for(&msg.chat, &msg.msg_id)
+                .iter()
+                .filter_map(|extra| {
+                    extra
+                        .filename
+                        .as_deref()
+                        .filter(|f| !f.is_empty())
+                        .map(str::to_owned)
+                })
+                .collect();
+            push_unique(out, extra_names);
+        }
     }
 
     fn open_palette_with_mode(&mut self, mode: PaletteMode) {
@@ -3629,6 +3666,13 @@ impl PostboxViewModel {
         Some(path)
     }
 
+    pub fn take_pending_external_document(&mut self) -> Option<(PathBuf, String)> {
+        let (chat, msg_id, _) = self.pending_external_document.as_ref()?;
+        let path = self.media_path_for(chat, msg_id)?.clone();
+        let (_, _, label) = self.pending_external_document.take()?;
+        Some((path, label))
+    }
+
     /// Opens one entry from the `Ctrl+O` `Open` palette.
     ///
     /// A safe URL is queued on `pending_external_url`, which the desktop shell drains into
@@ -3644,62 +3688,144 @@ impl PostboxViewModel {
             self.pending_external_url = Some(target.to_owned());
             return true;
         }
-        let Some(msg) = self.attachment_for_target(target).cloned() else {
+        let Some(attachment) = self.attachment_for_target(target) else {
             self.status_notice = Some(format!("Cannot open {target}"));
             return false;
         };
-        self.open_attachment_of_message(&msg)
+        let now = now_epoch_millis() as u64;
+        self.open_attachment_item(
+            &attachment.chat,
+            &attachment.media_id,
+            attachment.media_kind,
+            attachment.filename.as_deref(),
+            attachment.file_size,
+            now,
+            false,
+        )
     }
 
-    /// The message in the open chat (or its open thread) whose attachment `target` names.
-    fn attachment_for_target(&self, target: &str) -> Option<&Message> {
+    /// The primary or extra attachment in the open chat (or its open thread) named by `target`.
+    fn attachment_for_target(&self, target: &str) -> Option<AttachmentTarget> {
         let in_thread = self
             .thread_panel
             .as_ref()
             .map(|panel| panel.messages.as_slice())
             .unwrap_or_default();
-        self.messages.iter().chain(in_thread.iter()).find(|msg| {
-            msg.filename.as_deref() == Some(target)
+        for msg in self.messages.iter().chain(in_thread.iter()) {
+            if msg.filename.as_deref() == Some(target)
                 || (!msg.msg_id.is_empty() && msg.msg_id == target)
-        })
+            {
+                return Some(AttachmentTarget {
+                    chat: msg.chat.clone(),
+                    media_id: msg.msg_id.clone(),
+                    media_kind: msg.media_kind.unwrap_or(postbox_core::MediaKind::Document),
+                    filename: msg.filename.clone(),
+                    file_size: msg.file_size,
+                });
+            }
+            if !msg.deleted {
+                for extra in self.extra_media_for(&msg.chat, &msg.msg_id) {
+                    if extra.filename.as_deref() == Some(target)
+                        || (!extra.media_id.is_empty() && extra.media_id == target)
+                    {
+                        return Some(AttachmentTarget {
+                            chat: msg.chat.clone(),
+                            media_id: extra.media_id.clone(),
+                            media_kind: extra.media_kind,
+                            filename: extra.filename.clone(),
+                            file_size: extra.file_size,
+                        });
+                    }
+                }
+            }
+        }
+        None
     }
 
-    /// Opens a message's attachment: images and GIFs in the lightbox, the rest via the shell.
-    fn open_attachment_of_message(&mut self, msg: &Message) -> bool {
-        let now = now_epoch_millis() as u64;
-        let label = self.attachment_display_label(msg);
-        let is_image_like = matches!(
-            msg.media_kind,
-            Some(
-                postbox_core::MediaKind::Image
-                    | postbox_core::MediaKind::Gif
-                    | postbox_core::MediaKind::Sticker
+    /// Opens an attachment card or `Ctrl+O` entry: images in the lightbox, videos via the OS
+    /// video launcher, and documents via the OS document launcher. Downloads first if uncached.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_attachment_item(
+        &mut self,
+        chat: &ChatKey,
+        media_id: &str,
+        kind: postbox_core::MediaKind,
+        filename: Option<&str>,
+        file_size: Option<u64>,
+        now_ms: u64,
+        force_explicit_download: bool,
+    ) -> bool {
+        let display_name = filename
+            .filter(|s| !s.is_empty())
+            .unwrap_or(match kind {
+                postbox_core::MediaKind::Voice => "Voice message",
+                postbox_core::MediaKind::Audio => "Audio",
+                postbox_core::MediaKind::Image => "Image",
+                postbox_core::MediaKind::Gif => "GIF",
+                postbox_core::MediaKind::Sticker => "Sticker",
+                postbox_core::MediaKind::Video => "Video",
+                postbox_core::MediaKind::Document => "Attachment",
+            })
+            .to_owned();
+        let label =
+            self.attachment_display_label_for_item(chat, media_id, kind, filename, file_size);
+        let is_cached = self
+            .media_path_for(chat, media_id)
+            .is_some_and(|path| path.is_file());
+
+        if kind.is_viewer_image() {
+            if is_cached && self.open_lightbox_for_message(media_id, now_ms) {
+                self.status_notice = Some(format!("Opened {label}"));
+                return true;
+            }
+            if force_explicit_download
+                || !matches!(
+                    self.media_status_for(chat, media_id),
+                    MediaItemStatus::Downloading
+                )
+            {
+                self.request_explicit_media_download(media_id);
+            }
+            self.status_notice = Some(format!("Downloading {label}"));
+            return true;
+        }
+
+        let pair = (chat.clone(), media_id.to_owned());
+        if kind == postbox_core::MediaKind::Video {
+            self.pending_external_video = Some(pair.clone());
+            if is_cached {
+                self.status_notice = Some(format!("Opening {display_name}"));
+                return true;
+            }
+            self.m3.media_paths.remove(&pair);
+            if force_explicit_download
+                || !matches!(
+                    self.media_status_for(chat, media_id),
+                    MediaItemStatus::Downloading
+                )
+            {
+                self.request_explicit_media_download(media_id);
+            }
+            self.status_notice = Some(format!("Downloading {display_name}"));
+            return true;
+        }
+
+        self.pending_external_document =
+            Some((chat.clone(), media_id.to_owned(), display_name.clone()));
+        if is_cached {
+            self.status_notice = Some(format!("Opening {display_name}"));
+            return true;
+        }
+        self.m3.media_paths.remove(&pair);
+        if force_explicit_download
+            || !matches!(
+                self.media_status_for(chat, media_id),
+                MediaItemStatus::Downloading
             )
-        );
-        if is_image_like
-            && self
-                .media_path_for(&msg.chat, &msg.msg_id)
-                .is_some_and(|path| path.is_file())
-            && self.open_lightbox_for_message(&msg.msg_id, now)
         {
-            self.status_notice = Some(format!("Opened {label}"));
-            return true;
+            self.request_explicit_media_download(media_id);
         }
-        if self
-            .media_path_for(&msg.chat, &msg.msg_id)
-            .is_some_and(|path| path.is_file())
-        {
-            self.pending_external_video = Some((msg.chat.clone(), msg.msg_id.clone()));
-            self.status_notice = Some(format!("Opening {label}"));
-            return true;
-        }
-        if !matches!(
-            self.media_status_for(&msg.chat, &msg.msg_id),
-            MediaItemStatus::Downloading
-        ) {
-            self.request_explicit_media_download(&msg.msg_id);
-        }
-        self.status_notice = Some(format!("Downloading {label}"));
+        self.status_notice = Some(format!("Downloading {display_name}"));
         true
     }
 
@@ -4592,6 +4718,216 @@ mod tests {
             status: MediaItemStatus::Ready(PathBuf::from("late.mp4")),
         });
         assert!(vm.take_pending_external_video_path().is_none());
+    }
+
+    #[test]
+    fn ctrl_o_opens_single_and_extra_documents_as_document_not_video() {
+        let mut store = seeded_store();
+        let chat = ChatKey::new(Provider::Slack, "T1", "C-eng");
+        let extra_id = postbox_core::extra_media_id("1700.55", 1);
+        store
+            .upsert_message(&Message {
+                chat: chat.clone(),
+                msg_id: "1700.55".into(),
+                sender_id: "mohsin".into(),
+                sender_name: "Mohsin".into(),
+                from_me: false,
+                ts: "2026-12-21T09:00:00Z".into(),
+                body: String::new(),
+                reply_to_id: None,
+                reply_broadcast: false,
+                media_kind: Some(postbox_core::MediaKind::Document),
+                mime_type: Some("application/pdf".into()),
+                filename: Some("growth-q1.pdf".into()),
+                file_size: Some(167 * 1024),
+                reactions: vec![],
+                read_status: ReadStatus::Read,
+                deleted: false,
+            })
+            .unwrap();
+        store
+            .upsert_message_extra_media(
+                &chat,
+                "1700.55",
+                &[postbox_core::ExtraMediaItem {
+                    media_id: extra_id.clone(),
+                    file_index: 1,
+                    media_kind: postbox_core::MediaKind::Document,
+                    mime_type: Some("application/pdf".into()),
+                    filename: Some("growth-q2.pdf".into()),
+                    file_size: Some(98 * 1024),
+                }],
+            )
+            .unwrap();
+
+        let id1 = generate_client_id().unwrap();
+        let id2 = generate_client_id().unwrap();
+        let pdf_one = std::env::temp_dir().join(format!("postbox-doc-{id1}.pdf"));
+        let pdf_two = std::env::temp_dir().join(format!("postbox-doc-{id2}.pdf"));
+        std::fs::write(&pdf_one, b"%PDF-1.4 one").unwrap();
+        std::fs::write(&pdf_two, b"%PDF-1.4 two").unwrap();
+
+        let mut vm = PostboxViewModel::new(store, Keymap::postbox_defaults(), "0.1.0");
+        assert!(vm.select_chat_key(&chat));
+
+        // Both primary and extra PDF filenames appear in `Ctrl+O`.
+        let entries = vm.chat_links_and_attachments();
+        assert!(entries.contains(&"growth-q1.pdf".to_owned()));
+        assert!(entries.contains(&"growth-q2.pdf".to_owned()));
+
+        // Cached primary PDF routes to pending_external_document, never video, with no download.
+        vm.m3
+            .media_paths
+            .insert((chat.clone(), "1700.55".into()), pdf_one.clone());
+        vm.take_emitted_sync_commands();
+        assert!(vm.open_link_target("growth-q1.pdf"));
+        assert!(vm.take_pending_external_video_path().is_none());
+        assert_eq!(
+            vm.take_pending_external_document(),
+            Some((pdf_one.clone(), "growth-q1.pdf".to_owned()))
+        );
+        assert!(vm.take_pending_external_document().is_none());
+        assert!(vm.take_emitted_sync_commands().is_empty());
+
+        // Cached second PDF (`extra_media` ?file=1) also opens as Document via `Ctrl+O`.
+        vm.m3
+            .media_paths
+            .insert((chat.clone(), extra_id.clone()), pdf_two.clone());
+        assert!(vm.open_link_target("growth-q2.pdf"));
+        assert!(vm.take_pending_external_video_path().is_none());
+        assert_eq!(
+            vm.take_pending_external_document(),
+            Some((pdf_two.clone(), "growth-q2.pdf".to_owned()))
+        );
+        assert!(vm.take_emitted_sync_commands().is_empty());
+
+        // Uncached document requests explicit download and opens when `MediaDownloaded` arrives.
+        vm.m3.media_paths.remove(&(chat.clone(), extra_id.clone()));
+        vm.m3
+            .media_statuses
+            .insert((chat.clone(), extra_id.clone()), MediaItemStatus::Idle);
+        vm.take_emitted_sync_commands();
+        assert!(vm.open_link_target("growth-q2.pdf"));
+        assert!(vm.take_pending_external_document().is_none());
+        let cmds = vm.take_emitted_sync_commands();
+        assert_eq!(cmds.len(), 1);
+        match &cmds[0] {
+            SyncCommand::DownloadMediaExplicit {
+                chat: dl_chat,
+                target,
+            } => {
+                assert_eq!(dl_chat, &chat);
+                assert_eq!(target.msg_id, extra_id);
+            }
+            other => panic!("expected DownloadMediaExplicit, got {other:?}"),
+        }
+        vm.apply_sync_event(SyncEvent::MediaDownloaded {
+            chat: chat.clone(),
+            msg_id: extra_id.clone(),
+            path: pdf_two.clone(),
+            mime_type: "application/pdf".into(),
+            sha256: "sha-pdf2".into(),
+        });
+        assert_eq!(
+            vm.take_pending_external_document(),
+            Some((pdf_two.clone(), "growth-q2.pdf".to_owned()))
+        );
+
+        // Failed download clears pending document open so a later unrelated ready event is ignored.
+        vm.m3.media_paths.remove(&(chat.clone(), extra_id.clone()));
+        vm.m3
+            .media_statuses
+            .insert((chat.clone(), extra_id.clone()), MediaItemStatus::Idle);
+        assert!(vm.open_link_target("growth-q2.pdf"));
+        vm.apply_sync_event(SyncEvent::MediaStatusChanged {
+            chat: chat.clone(),
+            msg_id: extra_id.clone(),
+            status: MediaItemStatus::Gone,
+        });
+        let notice = vm.status_notice();
+        assert_eq!(notice, Some("Could not download the attachment"));
+        vm.apply_sync_event(SyncEvent::MediaStatusChanged {
+            chat,
+            msg_id: extra_id,
+            status: MediaItemStatus::Ready(pdf_two.clone()),
+        });
+        assert!(vm.take_pending_external_document().is_none());
+
+        let _ = std::fs::remove_file(pdf_one);
+        let _ = std::fs::remove_file(pdf_two);
+    }
+
+    #[test]
+    fn unfurl_card_for_message_exposes_direct_image_only_when_cached() {
+        let mut store = seeded_store();
+        let chat = ChatKey::new(Provider::Slack, "T1", "C-eng");
+        let url_body = "<https://screencast2.com/VXSby.png|screencast2.com/VXSby.png>";
+        store
+            .upsert_message(&Message {
+                chat: chat.clone(),
+                msg_id: "1796383609.395659".into(),
+                sender_id: "valentin".into(),
+                sender_name: "Valentin".into(),
+                from_me: false,
+                ts: "2026-12-21T10:00:00Z".into(),
+                body: url_body.into(),
+                reply_to_id: None,
+                reply_broadcast: false,
+                media_kind: None,
+                mime_type: None,
+                filename: None,
+                file_size: None,
+                reactions: vec![],
+                read_status: ReadStatus::Read,
+                deleted: false,
+            })
+            .unwrap();
+        let mut vm = PostboxViewModel::new(store, Keymap::postbox_defaults(), "0.1.0");
+        assert!(vm.select_chat_key(&chat));
+        let msg = vm
+            .messages()
+            .iter()
+            .find(|m| m.msg_id == "1796383609.395659")
+            .cloned()
+            .unwrap();
+        let cls = postbox_media::unfurl::extract_first_unfurl_url(&msg.body, false).unwrap();
+        assert_eq!(cls.provider, postbox_media::unfurl::UnfurlProvider::Image);
+
+        // Card without thumb_path stays hidden so the clickable URL remains visible.
+        vm.apply_sync_event(SyncEvent::UnfurlReady {
+            target: cls.clone(),
+            card: Some(postbox_media::unfurl::UnfurlCard {
+                provider: postbox_media::unfurl::UnfurlProvider::Image,
+                id: cls.id.clone(),
+                canonical: cls.canonical.clone(),
+                site: "screencast2.com".into(),
+                title: String::new(),
+                author: String::new(),
+                description: String::new(),
+                play_url: None,
+                thumb_path: None,
+            }),
+        });
+        assert!(vm.unfurl_card_for_message(&msg).is_none());
+
+        // Card with thumb_path is returned for inline rendering.
+        vm.apply_sync_event(SyncEvent::UnfurlReady {
+            target: cls.clone(),
+            card: Some(postbox_media::unfurl::UnfurlCard {
+                provider: postbox_media::unfurl::UnfurlProvider::Image,
+                id: cls.id.clone(),
+                canonical: cls.canonical.clone(),
+                site: "screencast2.com".into(),
+                title: String::new(),
+                author: String::new(),
+                description: String::new(),
+                play_url: None,
+                thumb_path: Some(PathBuf::from("cache/VXSby.img")),
+            }),
+        });
+        let (card, matched) = vm.unfurl_card_for_message(&msg).unwrap();
+        assert_eq!(card.provider, postbox_media::unfurl::UnfurlProvider::Image);
+        assert_eq!(matched.canonical, "https://screencast2.com/VXSby.png");
     }
 
     #[test]

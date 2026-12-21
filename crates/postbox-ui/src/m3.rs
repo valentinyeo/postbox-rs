@@ -418,6 +418,22 @@ impl PostboxViewModel {
                 items: download_targets,
             });
         }
+        let mut unfurl_targets = Vec::new();
+        for msg in thread_msgs.iter().rev() {
+            if !msg.deleted
+                && let Some(cls) = extract_first_unfurl_url(&msg.body, msg.media_kind.is_some())
+            {
+                let key = (cls.provider, cls.id.clone());
+                if self.m3.unfurl_ring.get(cls.provider, &cls.id).is_none()
+                    && self.m3.unfurl_in_flight.insert(key)
+                {
+                    unfurl_targets.push(cls);
+                }
+            }
+        }
+        for target in unfurl_targets {
+            self.emit_sync_command(SyncCommand::UnfurlUrl { target });
+        }
     }
 
     /// Product invariant (#18): immediately triggers auto-download newest-first for all
@@ -1891,10 +1907,10 @@ impl PostboxViewModel {
             return None;
         }
         let cls = extract_first_unfurl_url(&msg.body, msg.media_kind.is_some())?;
-        if cls.provider == UnfurlProvider::Image {
+        let card = self.m3.unfurl_ring.get(cls.provider, &cls.id)?;
+        if cls.provider == UnfurlProvider::Image && card.thumb_path.is_none() {
             return None;
         }
-        let card = self.m3.unfurl_ring.get(cls.provider, &cls.id)?;
         Some((card, cls))
     }
 

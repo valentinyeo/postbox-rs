@@ -1632,6 +1632,17 @@ impl PostboxShell {
             };
             self.vm.set_status_notice(notice);
         }
+        if let Some((path, name)) = self.vm.take_pending_external_document() {
+            let doc = crate::desktop_m6::ExternalMedia::Document;
+            let notice = match (self.external_launcher)(&path, doc) {
+                Ok(()) => format!("Opened {name}"),
+                Err(postbox_platform::PlatformError::InvalidPath) => {
+                    format!("This file type cannot open outside Postbox: {name}")
+                }
+                Err(_) => format!("Could not open {name}"),
+            };
+            self.vm.set_status_notice(notice);
+        }
         if let Some(url) = self.vm.take_pending_external_url() {
             cx.open_url(&url);
         }
@@ -8528,6 +8539,244 @@ mod desktop_tests {
                 Some(extra_id.as_str())
             );
         });
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[gpui_kit::test]
+    fn slack_document_cards_open_externally_for_single_extra_and_deferred_downloads(
+        cx: &mut TestAppContext,
+    ) {
+        let mut ctx = seeded_launch_ctx();
+        let bob_key = ChatKey::new(Provider::Slack, "T1", "slack:T1:C-bob");
+        ctx.store
+            .upsert_message(&Message {
+                chat: bob_key.clone(),
+                msg_id: "1700.200".into(),
+                sender_id: "mohsin".into(),
+                sender_name: "Mohsin".into(),
+                from_me: false,
+                ts: "2025-01-15T12:40:00Z".into(),
+                body: String::new(),
+                reply_to_id: None,
+                reply_broadcast: false,
+                media_kind: Some(postbox_core::MediaKind::Document),
+                mime_type: Some("application/pdf".into()),
+                filename: Some("inne-q1.pdf".into()),
+                file_size: Some(167 * 1024),
+                reactions: vec![],
+                read_status: ReadStatus::Read,
+                deleted: false,
+            })
+            .unwrap();
+        let extra_id = postbox_core::extra_media_id("1700.200", 1);
+        ctx.store
+            .upsert_message_extra_media(
+                &bob_key,
+                "1700.200",
+                &[postbox_core::ExtraMediaItem {
+                    media_id: extra_id.clone(),
+                    file_index: 1,
+                    media_kind: postbox_core::MediaKind::Document,
+                    mime_type: Some("application/pdf".into()),
+                    filename: Some("inne-q2.pdf".into()),
+                    file_size: Some(98 * 1024),
+                }],
+            )
+            .unwrap();
+
+        let data_dir = unique_desktop_test_dir("slack_doc_open");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let pdf_one = data_dir.join("doc-1.bin.pdf");
+        let pdf_two = data_dir.join("doc-2.bin.pdf");
+        std::fs::write(&pdf_one, b"%PDF-1.4 one").unwrap();
+        std::fs::write(&pdf_two, b"%PDF-1.4 two").unwrap();
+
+        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+        let _ = crate::desktop_m6::test_launcher::take();
+        let mut row_ix = None;
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                this.external_launcher = crate::desktop_m6::test_launcher::record;
+                assert!(this.vm.select_chat_key(&bob_key));
+                this.vm.apply_sync_event(SyncEvent::MediaDownloaded {
+                    chat: bob_key.clone(),
+                    msg_id: "1700.200".into(),
+                    path: pdf_one.clone(),
+                    mime_type: "application/pdf".into(),
+                    sha256: "sha-doc-1".into(),
+                });
+                this.vm.take_emitted_sync_commands();
+                this.sync_after_vm_change(window, cx);
+                row_ix = this.vm.timeline_items().iter().position(|item| {
+                    matches!(
+                        item,
+                        TimelineItem::MessageRow { message, .. } if message.msg_id == "1700.200"
+                    )
+                });
+            });
+            window.render_frame(cx);
+            let ix = row_ix.expect("document row rendered");
+            assert!(window.try_find(format!("msg-attach-{ix}")).is_some());
+            assert!(window.try_find(format!("msg-attach-{ix}-file-1")).is_some());
+            // Clicking downloaded first PDF opens it externally with zero re-download.
+            window.click(format!("msg-attach-{ix}"), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let ix = row_ix.expect("document row index");
+        let doc_media = crate::desktop_m6::ExternalMedia::Document;
+        let launched = crate::desktop_m6::test_launcher::take();
+        assert_eq!(launched, [(pdf_one.clone(), doc_media)]);
+        cx.update(|cx| {
+            shell.update(cx, |this, _| {
+                assert!(this.vm.take_emitted_sync_commands().is_empty());
+                assert_eq!(this.vm.status_notice(), Some("Opened inne-q1.pdf"));
+            });
+        });
+
+        // Clicking NOT-yet-downloaded second PDF (?file=1) requests download and opens on arrival.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(format!("msg-attach-{ix}-file-1"), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(crate::desktop_m6::test_launcher::take().is_empty());
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                let cmds = this.vm.take_emitted_sync_commands();
+                let has_dl = cmds.iter().any(|cmd| {
+                    let SyncCommand::DownloadMediaExplicit { chat, target } = cmd else {
+                        return false;
+                    };
+                    chat == &bob_key && target.msg_id == extra_id
+                });
+                assert!(has_dl);
+                this.vm.apply_sync_event(SyncEvent::MediaDownloaded {
+                    chat: bob_key.clone(),
+                    msg_id: extra_id.clone(),
+                    path: pdf_two.clone(),
+                    mime_type: "application/pdf".into(),
+                    sha256: "sha-doc-2".into(),
+                });
+                this.sync_after_vm_change(window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let launched = crate::desktop_m6::test_launcher::take();
+        assert_eq!(launched, [(pdf_two.clone(), doc_media)]);
+        cx.update(|cx| {
+            let notice = shell.read(cx).vm.status_notice();
+            assert_eq!(notice, Some("Opened inne-q2.pdf"));
+        });
+
+        // Clicking the now-cached second PDF again opens immediately with no re-download.
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, _| {
+                this.vm.take_emitted_sync_commands();
+            });
+            window.render_frame(cx);
+            window.click(format!("msg-attach-{ix}-file-1"), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let launched = crate::desktop_m6::test_launcher::take();
+        assert_eq!(launched, [(pdf_two.clone(), doc_media)]);
+        cx.update(|cx| {
+            shell.update(cx, |this, _| {
+                assert!(this.vm.take_emitted_sync_commands().is_empty());
+            });
+        });
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[gpui_kit::test]
+    fn slack_external_image_unfurl_renders_inline_image_without_hub_download(
+        cx: &mut TestAppContext,
+    ) {
+        let mut ctx = seeded_launch_ctx();
+        let bob_key = ChatKey::new(Provider::Slack, "T1", "slack:T1:C-bob");
+        let url_body = "<https://screencast2.com/VXSby.png|screencast2.com/VXSby.png>";
+        ctx.store
+            .upsert_message(&Message {
+                chat: bob_key.clone(),
+                msg_id: "1796383609.395659".into(),
+                sender_id: "valentin".into(),
+                sender_name: "Valentin".into(),
+                from_me: false,
+                ts: "2025-01-15T12:45:00Z".into(),
+                body: url_body.into(),
+                reply_to_id: None,
+                reply_broadcast: false,
+                media_kind: None,
+                mime_type: None,
+                filename: None,
+                file_size: None,
+                reactions: vec![],
+                read_status: ReadStatus::Read,
+                deleted: false,
+            })
+            .unwrap();
+
+        let data_dir = unique_desktop_test_dir("slack_ext_img_unfurl");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let pixels = vec![140u8; 240 * 160 * 4];
+        let png = postbox_media::paste::encode_png(240, 160, &pixels).unwrap();
+        let img_path = data_dir.join("VXSby.img");
+        std::fs::write(&img_path, &png).unwrap();
+        let decoded = postbox_media::decode::decode_image_bytes(&png, 640, 640, false).unwrap();
+
+        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+        let cls = postbox_media::unfurl::extract_first_unfurl_url(url_body, false).unwrap();
+        let mut row_ix = None;
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                assert!(this.vm.select_chat_key(&bob_key));
+                this.vm.apply_sync_event(SyncEvent::UnfurlReady {
+                    target: cls.clone(),
+                    card: Some(postbox_media::unfurl::UnfurlCard {
+                        provider: postbox_media::unfurl::UnfurlProvider::Image,
+                        id: cls.id.clone(),
+                        canonical: cls.canonical.clone(),
+                        site: "screencast2.com".into(),
+                        title: String::new(),
+                        author: String::new(),
+                        description: String::new(),
+                        play_url: None,
+                        thumb_path: Some(img_path.clone()),
+                    }),
+                });
+                let key = crate::desktop_m3::unfurl_tex_key(
+                    postbox_media::unfurl::UnfurlProvider::Image,
+                    &cls.id,
+                    &img_path,
+                );
+                assert!(
+                    this.gpu_textures
+                        .ensure_decoded_inserted(&key, &decoded, window, cx)
+                        .is_some()
+                );
+                this.sync_after_vm_change(window, cx);
+                row_ix = this.vm.timeline_items().iter().position(|item| {
+                    matches!(
+                        item,
+                        TimelineItem::MessageRow { message, .. }
+                            if message.msg_id == "1796383609.395659"
+                    )
+                });
+            });
+            window.render_frame(cx);
+            let ix = row_ix.expect("external image unfurl row rendered");
+            assert!(window.try_find(format!("msg-unfurl-{ix}")).is_some());
+            assert!(window.try_find(format!("msg-unfurl-thumb-{ix}")).is_some());
+            assert!(window.try_find(format!("msg-attach-{ix}")).is_none());
+        })
+        .unwrap();
 
         let _ = std::fs::remove_dir_all(&data_dir);
     }

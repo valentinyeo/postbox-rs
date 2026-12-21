@@ -4372,7 +4372,7 @@ mod tests {
             is_group: true,
             archived_local: false,
             archived_remote: false,
-            pinned: true,
+            pinned: false,
             unread_count: 0,
             last_msg_ts: "2025-01-15T11:00:00Z".into(),
             last_msg_preview: "Build is green".into(),
@@ -4392,7 +4392,6 @@ mod tests {
         };
         store.upsert_chat(&c1, 100).unwrap();
         store.upsert_chat(&c2, 100).unwrap();
-        store.pin_chat(&c2.key, 100).unwrap();
         store.upsert_chat(&c3, 100).unwrap();
 
         store
@@ -5156,6 +5155,66 @@ mod tests {
                 }]
             );
         }
+    }
+
+    #[test]
+    fn toggle_pin_in_combined_inbox_moves_chat_to_top_and_unpin_restores_recency() {
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .upsert_account(&Account {
+                provider: Provider::Whatsapp,
+                account_id: "main".into(),
+                label: "WhatsApp".into(),
+                state: "connected".into(),
+                sort_order: 1,
+                last_event_at: None,
+            })
+            .unwrap();
+        let newer = Chat {
+            key: ChatKey::new(Provider::Whatsapp, "main", "newer@s.whatsapp.net"),
+            title: "Newer Unpinned".into(),
+            is_group: false,
+            archived_local: false,
+            archived_remote: false,
+            pinned: false,
+            unread_count: 0,
+            last_msg_ts: "2026-11-26T12:00:00Z".into(),
+            last_msg_preview: "newer".into(),
+            avatar_hash: None,
+        };
+        let older = Chat {
+            key: ChatKey::new(Provider::Whatsapp, "main", "older@s.whatsapp.net"),
+            title: "Older Unpinned".into(),
+            is_group: false,
+            archived_local: false,
+            archived_remote: false,
+            pinned: false,
+            unread_count: 0,
+            last_msg_ts: "2026-11-26T11:00:00Z".into(),
+            last_msg_preview: "older".into(),
+            avatar_hash: None,
+        };
+        store.upsert_chat(&newer, 100).unwrap();
+        store.upsert_chat(&older, 200).unwrap();
+
+        let mut vm = PostboxViewModel::new(store, Keymap::postbox_defaults(), "0.1.0");
+        assert_eq!(vm.active_view(), Some(&ViewTab::CombinedInbox));
+        assert_eq!(vm.chats()[0].key, newer.key);
+        assert_eq!(vm.chats()[1].key, older.key);
+        assert!(vm.select_chat_key(&older.key));
+
+        vm.toggle_pin_chat(&older.key);
+        assert_eq!(vm.chats()[0].key, older.key, "pinned chat moves to index 0");
+        assert!(vm.chats()[0].pinned);
+        assert_eq!(vm.selected_chat().unwrap().key, older.key);
+        assert_eq!(vm.status_notice(), Some("Pinned Older Unpinned"));
+
+        vm.toggle_pin_chat(&older.key);
+        assert_eq!(vm.chats()[0].key, newer.key, "unpinned chat falls back");
+        assert_eq!(vm.chats()[1].key, older.key);
+        assert!(!vm.chats()[1].pinned);
+        assert_eq!(vm.selected_chat().unwrap().key, older.key);
+        assert_eq!(vm.status_notice(), Some("Unpinned Older Unpinned"));
     }
 
     #[test]

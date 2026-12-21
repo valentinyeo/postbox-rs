@@ -726,10 +726,25 @@ fn t3_09_chord_combined_inbox_vs_account_views_and_pins() {
     ws.store.upsert_chat(&pinned, 100).unwrap();
     ws.store.pin_chat(&pinned.key, 100).unwrap();
     ws.store.upsert_chat(&unpinned, 200).unwrap();
-    assert_eq!(
-        ws.store.list_inbox_chats(false, 10).unwrap()[0].key,
-        pinned.key
-    );
+    let inbox = ws.store.list_inbox_chats(false, 10).unwrap();
+    assert_eq!(inbox[0].key, pinned.key);
+    let combined = ws
+        .store
+        .list_chats_filtered(&ViewTab::CombinedInbox, false, false, false, 10)
+        .unwrap();
+    assert_eq!(combined[0].key, pinned.key);
+    assert_eq!(combined[1].key, unpinned.key);
+    let whatsapp_view = ViewTab::Account {
+        provider: Provider::Whatsapp,
+        account: "personal".into(),
+        label: "WhatsApp personal".into(),
+    };
+    let account = ws
+        .store
+        .list_chats_filtered(&whatsapp_view, false, false, false, 10)
+        .unwrap();
+    assert_eq!(account[0].key, pinned.key);
+    assert_eq!(account[1].key, unpinned.key);
 }
 
 #[test]

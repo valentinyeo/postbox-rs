@@ -395,39 +395,64 @@ pub fn normalize_messages(raw: &str, expected_chat: &str) -> Result<Vec<HubMessa
                 }
             }
 
-            // Synthesize Slack image/GIF attachments when MediaType is empty.
+            // Synthesize Slack image/GIF attachments when MediaType is empty, EXCEPT when
+            // `attachments[].image_url` is an external (non-`files.slack.com`) URL that is
+            // already in the message body and there are no uploaded Slack `files`. Triage Hub
+            // only serves uploaded Slack files at `/v1/wazig/media`, so skipping synthesis lets
+            // `postbox-media::unfurl` fetch and render the direct image inline without a 404.
             let existing_media = obj.get("MediaType").and_then(Value::as_str).unwrap_or("");
-            if existing_media.is_empty()
-                && let Some(atts) = obj.get("attachments").and_then(Value::as_array)
-                && let Some(att) = atts.iter().find_map(|a| {
-                    let o = a.as_object()?;
-                    let url = o.get("image_url").and_then(Value::as_str)?;
-                    if url.is_empty() { None } else { Some((o, url)) }
-                })
-            {
-                let (att_obj, url) = att;
-                let service = att_obj
-                    .get("service_name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let is_gif = url.contains(".gif") || service.eq_ignore_ascii_case("Giphy");
-                let mime = att_obj
-                    .get("image_mimetype")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| {
-                        if is_gif {
-                            "image/gif".to_owned()
-                        } else {
-                            "image/png".to_owned()
+            let has_uploaded_files = obj
+                .get("files")
+                .and_then(Value::as_array)
+                .is_some_and(|files| !files.is_empty());
+            let body_display = str_field(&obj, &["DisplayText", "display_text"]);
+            let body_text = str_field(&obj, &["Text", "text"]);
+            let synthesized = if existing_media.is_empty() {
+                obj.get("attachments")
+                    .and_then(Value::as_array)
+                    .and_then(|atts| {
+                        atts.iter().find_map(|a| {
+                            let o = a.as_object()?;
+                            let url = o.get("image_url").and_then(Value::as_str)?;
+                            if url.is_empty() { None } else { Some((o, url)) }
+                        })
+                    })
+                    .and_then(|(att_obj, url)| {
+                        let skip_external_body_url = !has_uploaded_files
+                            && is_external_non_slack_file_url(url)
+                            && (body_contains_url(&body_display, url)
+                                || body_contains_url(&body_text, url));
+                        if skip_external_body_url {
+                            return None;
                         }
-                    });
-                let fname = if is_gif {
-                    "attachment.gif".to_owned()
-                } else {
-                    "attachment.png".to_owned()
-                };
+                        let service = att_obj
+                            .get("service_name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let is_gif = url.contains(".gif") || service.eq_ignore_ascii_case("Giphy");
+                        let mime = att_obj
+                            .get("image_mimetype")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| {
+                                if is_gif {
+                                    "image/gif".to_owned()
+                                } else {
+                                    "image/png".to_owned()
+                                }
+                            });
+                        let fname = if is_gif {
+                            "attachment.gif".to_owned()
+                        } else {
+                            "attachment.png".to_owned()
+                        };
+                        Some((mime, fname))
+                    })
+            } else {
+                None
+            };
+            if let Some((mime, fname)) = synthesized {
                 obj.insert("MediaType".to_owned(), Value::String("image".to_owned()));
                 obj.insert("MimeType".to_owned(), Value::String(mime));
                 obj.insert("Filename".to_owned(), Value::String(fname));
@@ -607,6 +632,36 @@ fn u64_size_field(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option
         }
     }
     None
+}
+
+fn is_external_non_slack_file_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let bytes = trimmed.as_bytes();
+    let rest = if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
+        &trimmed[8..]
+    } else if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
+        &trimmed[7..]
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_no_port = match authority.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+        Some(_) => return false,
+        None => authority,
+    };
+    let host = host_no_port
+        .strip_suffix('.')
+        .unwrap_or(host_no_port)
+        .to_ascii_lowercase();
+    !host.is_empty() && host != "files.slack.com" && !host.ends_with(".files.slack.com")
+}
+
+fn body_contains_url(body: &str, url: &str) -> bool {
+    if body.is_empty() || url.is_empty() {
+        return false;
+    }
+    body.contains(url) || body.replace("&amp;", "&").contains(url)
 }
 
 /// Exact port of `hub.zig:70-99`: merges `second` into `first` deduplicating by `msg_id`,
@@ -837,5 +892,53 @@ mod tests {
                 file_size: Some(8192),
             }
         );
+    }
+
+    #[test]
+    fn slack_external_image_attachment_in_body_skips_hub_media_synthesis() {
+        let raw = json!([{
+            "MsgID": "1796383609.395659",
+            "ChatJID": "slack:T41T937Q9:D081C01MQGK",
+            "SenderName": "Valentin",
+            "FromMe": false,
+            "Timestamp": "2026-12-21T10:00:00Z",
+            "DisplayText": "<https://screencast2.com/VXSby.png|screencast2.com/VXSby.png>",
+            "MediaType": "",
+            "files": null,
+            "attachments": [{
+                "image_url": "https://screencast2.com/VXSby.png",
+                "image_mimetype": "image/png"
+            }]
+        }]);
+        let msgs = normalize_messages(&raw.to_string(), "slack:T41T937Q9:D081C01MQGK").unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].media_type, "");
+        assert_eq!(msgs[0].filename, None);
+        assert_eq!(
+            msgs[0].effective_text,
+            "<https://screencast2.com/VXSby.png|screencast2.com/VXSby.png>"
+        );
+        let chat =
+            postbox_core::ChatKey::new(Provider::Slack, "T41T937Q9", "slack:T41T937Q9:D081C01MQGK");
+        assert_eq!(msgs[0].to_core_message(&chat, true).media_kind, None);
+
+        // Slack-hosted `files.slack.com` attachments still synthesize media as before.
+        let slack_hosted = json!([{
+            "MsgID": "1796383610.000100",
+            "ChatJID": "slack:T41T937Q9:D081C01MQGK",
+            "SenderName": "Valentin",
+            "FromMe": false,
+            "Timestamp": "2026-12-21T10:01:00Z",
+            "DisplayText": "<https://files.slack.com/files-pri/T1-F1/pic.png|pic.png>",
+            "MediaType": "",
+            "attachments": [{
+                "image_url": "https://files.slack.com/files-pri/T1-F1/pic.png",
+                "image_mimetype": "image/png"
+            }]
+        }]);
+        let hosted =
+            normalize_messages(&slack_hosted.to_string(), "slack:T41T937Q9:D081C01MQGK").unwrap();
+        assert_eq!(hosted[0].media_type, "image");
+        assert_eq!(hosted[0].mime_type.as_deref(), Some("image/png"));
     }
 }

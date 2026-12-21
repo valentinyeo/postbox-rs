@@ -43,6 +43,43 @@ pub fn open_external_video(path: &Path) -> Result<(), PlatformError> {
     }
 }
 
+/// Safe document extensions the OS shell may open: never executables, scripts, or NTFS streams.
+pub const ALLOWED_EXTERNAL_DOCUMENT_EXTENSIONS: &[&str] = &[
+    "pdf", "txt", "csv", "tsv", "md", "rtf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt",
+    "ods", "odp", "pages", "numbers", "key", "json", "xml", "yaml", "yml", "zip", "epub", "log",
+];
+
+/// Document extensions the OS shell may open: never executables, scripts, shortcuts, or streams.
+pub fn external_document_extension_allowed(path: &Path) -> bool {
+    let Some(raw) = path.to_str() else {
+        return false;
+    };
+    let filename = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let Some((stem, extension)) = filename.rsplit_once('.') else {
+        return false;
+    };
+    !raw.contains('\0')
+        && !filename.contains(':')
+        && !stem.is_empty()
+        && ALLOWED_EXTERNAL_DOCUMENT_EXTENSIONS
+            .iter()
+            .any(|allowed| extension.eq_ignore_ascii_case(allowed))
+}
+
+pub fn open_external_document(path: &Path) -> Result<(), PlatformError> {
+    if !external_document_extension_allowed(path) {
+        return Err(PlatformError::InvalidPath);
+    }
+    #[cfg(windows)]
+    {
+        crate::win::shell::open_external_file(path)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -73,10 +110,55 @@ mod tests {
         }
     }
 
+    #[test]
+    fn external_document_rejects_executables_and_alternate_streams() {
+        for raw in [
+            "plan.pdf.exe",
+            "plan.pdf:evil.pdf",
+            "plan.pdf:Zone.Identifier",
+            "plan.pdf\\evil.exe",
+            "plan.pdf\0.pdf",
+            ".pdf",
+            "README",
+            "setup.exe",
+            "run.bat",
+            "run.cmd",
+            "script.ps1",
+            "macro.vbs",
+            "index.js",
+            "module.mjs",
+            "installer.msi",
+            "link.lnk",
+            "screen.scr",
+            "old.com",
+            "app.hta",
+            "tool.jar",
+            "keys.reg",
+        ] {
+            let path = Path::new(raw);
+            assert!(open_external_document(path).is_err(), "{raw:?}");
+            assert!(!external_document_extension_allowed(path), "{raw:?}");
+        }
+        for ext in ALLOWED_EXTERNAL_DOCUMENT_EXTENSIONS {
+            let lower = format!("media/report.{ext}");
+            let upper_ext = ext.to_ascii_uppercase();
+            let upper = format!("C:\\Users\\me\\Downloads\\Q1.2027.{upper_ext}");
+            assert!(
+                external_document_extension_allowed(Path::new(&lower)),
+                "{lower:?}"
+            );
+            assert!(
+                external_document_extension_allowed(Path::new(&upper)),
+                "{upper:?}"
+            );
+        }
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn portable_shell_is_a_no_op() {
         assert!(pick_attachment_file().unwrap().is_none());
         assert!(open_external_video(Path::new("clip.MP4")).is_ok());
+        assert!(open_external_document(Path::new("report.PDF")).is_ok());
     }
 }

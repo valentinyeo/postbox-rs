@@ -68,7 +68,11 @@ pub use os_integration::{
     StartupRole, UPDATE_RELAUNCH_ARG, UPDATE_RELAUNCH_WAIT, UrlHandler, link_from_args, route_line,
     startup, startup_relaunch,
 };
-pub use shell::{external_video_extension_allowed, open_external_video, pick_attachment_file};
+pub use shell::{
+    ALLOWED_EXTERNAL_DOCUMENT_EXTENSIONS, external_document_extension_allowed,
+    external_video_extension_allowed, open_external_document, open_external_video,
+    pick_attachment_file,
+};
 pub use update_source::{MockReleaseSource, ReleaseSource, manifest_from_file};
 pub use updater::{
     ArchiveExtractor, AtomicReplacer, InstallReport, NativeReplacer, PlainFileExtractor,

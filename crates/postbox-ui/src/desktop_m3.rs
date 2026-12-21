@@ -35,6 +35,7 @@ use postbox_media::decode::{
     BitmapLru, DecodedImage, decode_circle_avatar_file, decode_file_sync,
     decode_workspace_icon_file, recommended_decode_workers,
 };
+use postbox_media::drain::{AttachmentState, MediaItemStatus, is_oversized};
 use postbox_media::emoji::{EMOJI_GRID_COLUMNS, EmojiCatalog, EmojiCategory};
 use postbox_media::giphy::{GIPHY_GRID_COLUMNS, GiphyStatus};
 use postbox_media::lightbox::LightboxState;
@@ -62,6 +63,47 @@ fn format_byte_size(bytes: u64) -> String {
         format!("{:.0} KB", bytes as f64 / 1024.0)
     } else {
         format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn document_type_badge(filename: Option<&str>) -> &'static str {
+    let ext = filename
+        .and_then(|name| name.rsplit_once('.'))
+        .map(|(_, ext)| ext)
+        .unwrap_or("");
+    if ext.eq_ignore_ascii_case("pdf") {
+        "PDF"
+    } else if ["doc", "docx", "odt", "rtf", "pages"]
+        .iter()
+        .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+    {
+        "DOC"
+    } else if ["xls", "xlsx", "ods", "csv", "tsv", "numbers"]
+        .iter()
+        .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+    {
+        "XLS"
+    } else if ["ppt", "pptx", "odp", "key"]
+        .iter()
+        .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+    {
+        "PPT"
+    } else if ext.eq_ignore_ascii_case("zip") {
+        "ZIP"
+    } else if ["txt", "md", "log"]
+        .iter()
+        .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+    {
+        "TXT"
+    } else if ["json", "xml", "yaml", "yml"]
+        .iter()
+        .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+    {
+        "DATA"
+    } else if ext.eq_ignore_ascii_case("epub") {
+        "BOOK"
+    } else {
+        "FILE"
     }
 }
 
@@ -578,6 +620,15 @@ impl PostboxShell {
                     }
                 }
             }
+            if let Some((card, _)) = self.vm.unfurl_card_for_message(msg)
+                && card.provider == UnfurlProvider::Image
+                && let Some(path) = card.thumb_path.as_ref()
+            {
+                let key = unfurl_tex_key(card.provider, &card.id, path);
+                if self.gpu_textures.peek(&key).is_some_and(|e| e.is_animated) {
+                    return true;
+                }
+            }
         }
         let gp = self.vm.giphy_picker();
         if gp.is_open() && gp.status == GiphyStatus::Ready {
@@ -811,23 +862,37 @@ impl PostboxShell {
             }
         }
 
-        // 8. Visible link unfurl card thumbnails
-        let unfurl_jobs: Vec<(String, PathBuf)> = self
+        // 8. Visible link unfurl card thumbnails and direct-image unfurl previews
+        let unfurl_thread_msgs: &[Message] = self
+            .vm
+            .thread_panel()
+            .map_or(&[], |panel| panel.messages.as_slice());
+        let unfurl_jobs: Vec<(String, PathBuf, (u32, u32))> = self
             .vm
             .messages()
             .iter()
+            .chain(unfurl_thread_msgs.iter())
             .filter_map(|msg| {
                 let (card, _) = self.vm.unfurl_card_for_message(msg)?;
                 let path = card.thumb_path.as_ref()?;
-                Some((unfurl_tex_key(card.provider, &card.id, path), path.clone()))
+                let max_dims = if card.provider == UnfurlProvider::Image {
+                    (PREVIEW_MAX_W, PREVIEW_MAX_H)
+                } else {
+                    (UNFURL_THUMB_MAX_WIDTH_PX, UNFURL_VIDEO_CARD_HEIGHT_PX)
+                };
+                Some((
+                    unfurl_tex_key(card.provider, &card.id, path),
+                    path.clone(),
+                    max_dims,
+                ))
             })
             .collect();
-        for (key, path) in unfurl_jobs {
+        for (key, path, max_dims) in unfurl_jobs {
             self.gpu_textures.enqueue(DecodeJob {
                 key,
                 path,
                 kind: DecodeKind::Standard {
-                    max_dims: (UNFURL_THUMB_MAX_WIDTH_PX, UNFURL_VIDEO_CARD_HEIGHT_PX),
+                    max_dims,
                     allow_upscale_2x: false,
                 },
             });
@@ -1328,7 +1393,7 @@ impl PostboxShell {
             }
         }
 
-        // Attachment / loading / oversized / retry / gone pill
+        // Attachment / loading / oversized / retry / gone card
         let label = self.vm.attachment_display_label_for_item(
             spec.chat,
             spec.media_id,
@@ -1337,68 +1402,220 @@ impl PostboxShell {
             spec.file_size,
         );
         let shell_dl = shell.clone();
-        let is_image_like = spec.kind.is_viewer_image();
+        let click_chat = spec.chat.clone();
         let click_id = spec.media_id.to_owned();
-        div()
-            .id(SharedString::from(spec.attach_id))
-            .test_support()
-            .px_2p5()
-            .py_1p5()
-            .rounded(px(ATTACHMENT_RADIUS_PX))
-            .bg(rgb(p.secondary))
-            .border_1()
-            .border_color(rgb(p.border))
-            .when(spec.id_prefix == "thread", |el| {
-                el.max_w(px(crate::desktop::THREAD_MEDIA_MAX_WIDTH_PX))
-                    .min_w_0()
-            })
-            .text_size(px(TYPE_LABEL_PX))
-            .text_color(rgb(p.foreground))
-            .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            })
-            .on_click(move |_, window, cx| {
-                cx.stop_propagation();
-                shell_dl.update(cx, |this, cx| {
-                    let now = this.now_ms();
-                    if is_image_like
-                        && this
-                            .vm
-                            .selected_chat()
-                            .and_then(|c| this.vm.media_path_for(&c.key, &click_id))
-                            .is_some()
-                    {
-                        this.vm.open_lightbox_for_message(&click_id, now);
-                    } else {
-                        this.vm.request_explicit_media_download(&click_id);
-                    }
-                    this.sync_after_vm_change(window, cx);
-                });
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1p5()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_color(rgb(p.muted_foreground))
-                            .child(sized_icon(IconName::Paperclip, 13.0)),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .child(label),
-                    ),
-            )
-            .into_any_element()
+        let click_kind = spec.kind;
+        let click_filename = spec.filename.map(str::to_owned);
+        let click_file_size = spec.file_size;
+
+        if spec.kind == MediaKind::Document {
+            let status = self.vm.media_status_for(spec.chat, spec.media_id);
+            let state = if matches!(status, MediaItemStatus::Idle) {
+                if spec.file_size.is_some_and(is_oversized) {
+                    AttachmentState::Oversized
+                } else {
+                    AttachmentState::Downloading
+                }
+            } else {
+                status.to_attachment_state()
+            };
+            let badge = document_type_badge(spec.filename);
+            let display_name = spec
+                .filename
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Attachment")
+                .to_owned();
+            let size_text = spec.file_size.filter(|&sz| sz > 0).map(format_byte_size);
+            let meta_text = match state {
+                AttachmentState::Local => size_text.unwrap_or_else(|| "Document".to_owned()),
+                AttachmentState::Downloading => match size_text {
+                    Some(sz) => format!("{sz} · Downloading..."),
+                    None => "Downloading...".to_owned(),
+                },
+                AttachmentState::Oversized => match size_text {
+                    Some(sz) => format!("{sz} · Click to download"),
+                    None => "Click to download".to_owned(),
+                },
+                AttachmentState::Retry => match size_text {
+                    Some(sz) => format!("{sz} · Tap to retry"),
+                    None => "Tap to retry".to_owned(),
+                },
+                AttachmentState::Unavailable => {
+                    "Not available, ask the sender to send it again".to_owned()
+                }
+            };
+            let action_pill: Option<(&'static str, u32)> = match state {
+                AttachmentState::Local => Some(("Open", p.foreground)),
+                AttachmentState::Oversized => Some(("Download", p.foreground)),
+                AttachmentState::Retry => Some(("Retry", p.foreground)),
+                AttachmentState::Downloading => Some(("Loading", p.muted_foreground)),
+                AttachmentState::Unavailable => None,
+            };
+            let card_max_w = if spec.id_prefix == "thread" {
+                crate::desktop::THREAD_MEDIA_MAX_WIDTH_PX
+            } else {
+                360.0
+            };
+            div()
+                .id(SharedString::from(spec.attach_id))
+                .test_support()
+                .aria_label(SharedString::from(label))
+                .px_2p5()
+                .py_2()
+                .rounded(px(ATTACHMENT_RADIUS_PX))
+                .bg(rgb(p.card))
+                .border_1()
+                .border_color(rgb(p.border))
+                .hover(|s| s.bg(rgb(p.accent)).border_color(rgb(p.ring)))
+                .max_w(px(card_max_w))
+                .min_w_0()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    shell_dl.update(cx, |this, cx| {
+                        let now = this.now_ms();
+                        this.vm.open_attachment_item(
+                            &click_chat,
+                            &click_id,
+                            click_kind,
+                            click_filename.as_deref(),
+                            click_file_size,
+                            now,
+                            true,
+                        );
+                        this.sync_after_vm_change(window, cx);
+                    });
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2p5()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .w(px(36.0))
+                                .h(px(32.0))
+                                .flex_shrink_0()
+                                .rounded(px(RADIUS_CHIP_PX))
+                                .bg(rgb(p.secondary))
+                                .border_1()
+                                .border_color(rgb(p.border))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(p.foreground))
+                                .child(badge),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_size(px(TYPE_LABEL_PX))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(p.foreground))
+                                        .truncate()
+                                        .child(display_name),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(TYPE_TIME_PX))
+                                        .text_color(rgb(p.muted_foreground))
+                                        .truncate()
+                                        .child(meta_text),
+                                ),
+                        )
+                        .when_some(action_pill, |el, (pill_text, pill_fg)| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(RADIUS_CHIP_PX))
+                                    .bg(rgb(p.secondary))
+                                    .border_1()
+                                    .border_color(rgb(p.border))
+                                    .text_size(px(TYPE_TIME_PX))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(pill_fg))
+                                    .child(pill_text),
+                            )
+                        }),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .id(SharedString::from(spec.attach_id))
+                .test_support()
+                .aria_label(SharedString::from(label.clone()))
+                .px_2p5()
+                .py_1p5()
+                .rounded(px(ATTACHMENT_RADIUS_PX))
+                .bg(rgb(p.secondary))
+                .border_1()
+                .border_color(rgb(p.border))
+                .hover(|s| s.bg(rgb(p.accent)))
+                .when(spec.id_prefix == "thread", |el| {
+                    el.max_w(px(crate::desktop::THREAD_MEDIA_MAX_WIDTH_PX))
+                        .min_w_0()
+                })
+                .text_size(px(TYPE_LABEL_PX))
+                .text_color(rgb(p.foreground))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    shell_dl.update(cx, |this, cx| {
+                        let now = this.now_ms();
+                        this.vm.open_attachment_item(
+                            &click_chat,
+                            &click_id,
+                            click_kind,
+                            click_filename.as_deref(),
+                            click_file_size,
+                            now,
+                            true,
+                        );
+                        this.sync_after_vm_change(window, cx);
+                    });
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(rgb(p.muted_foreground))
+                                .child(sized_icon(IconName::Paperclip, 13.0)),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(label),
+                        ),
+                )
+                .into_any_element()
+        }
     }
 
     pub(crate) fn render_inline_media_element(
@@ -1617,6 +1834,92 @@ impl PostboxShell {
         id_prefix: &str,
         shell: &Entity<Self>,
     ) -> AnyElement {
+        if card.provider == UnfurlProvider::Image {
+            if let Some(path) = card.thumb_path.as_ref() {
+                let key = unfurl_tex_key(card.provider, &card.id, path);
+                if let Some(entry) = self.gpu_textures.peek(&key)
+                    && let Some(frame) = entry.frame_at(self.gif_tick)
+                {
+                    let open_url = card.canonical.clone();
+                    let shell_click = shell.clone();
+                    let thumb_id = format!("{id_prefix}-unfurl-thumb-{ix}");
+                    let max_w = crate::desktop::media_width_cap(id_prefix, entry.width as f32);
+                    let media_w = (entry.width as f32).min(max_w);
+                    let media_h = if entry.width > 0 {
+                        (entry.height as f32 * media_w / entry.width as f32).round()
+                    } else {
+                        entry.height as f32
+                    };
+                    return div()
+                        .id(SharedString::from(format!("{id_prefix}-unfurl-{ix}")))
+                        .test_support()
+                        .mt_1()
+                        .w(px(media_w))
+                        .max_w_full()
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .rounded(px(INLINE_IMAGE_RADIUS_PX))
+                        .overflow_hidden()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            if is_page_fetch_allowed(&open_url) {
+                                cx.open_url(&open_url);
+                                shell_click.update(cx, |this, cx| {
+                                    this.vm.set_status_notice(format!("Opened {open_url}"));
+                                    this.sync_after_vm_change(window, cx);
+                                });
+                            }
+                        })
+                        .child(
+                            div().id(SharedString::from(thumb_id)).test_support().child(
+                                img(frame)
+                                    .w(px(media_w))
+                                    .h(px(media_h))
+                                    .object_fit(ObjectFit::Contain)
+                                    .rounded(px(INLINE_IMAGE_RADIUS_PX)),
+                            ),
+                        )
+                        .into_any_element();
+                }
+            }
+            let open_url = card.canonical.clone();
+            let shell_click = shell.clone();
+            return div()
+                .id(SharedString::from(format!("{id_prefix}-unfurl-{ix}")))
+                .test_support()
+                .mt_1()
+                .px_2p5()
+                .py_1p5()
+                .rounded(px(ATTACHMENT_RADIUS_PX))
+                .bg(rgb(p.secondary))
+                .border_1()
+                .border_color(rgb(p.border))
+                .text_size(px(TYPE_LABEL_PX))
+                .text_color(rgb(p.muted_foreground))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    if is_page_fetch_allowed(&open_url) {
+                        cx.open_url(&open_url);
+                        shell_click.update(cx, |this, cx| {
+                            this.vm.set_status_notice(format!("Opened {open_url}"));
+                            this.sync_after_vm_change(window, cx);
+                        });
+                    }
+                })
+                .child(format!("{} · Loading image...", card.site))
+                .into_any_element();
+        }
+
+        let open_url = card.canonical.clone();
+        let shell_click = shell.clone();
+
         // A thread row is a narrow column, so its card is measured against the room the row has
         // rather than a fixed 320px that would overhang the panel edge.
         let available_w = if id_prefix == "thread" {
@@ -1625,8 +1928,10 @@ impl PostboxShell {
             postbox_media::unfurl::UNFURL_CARD_WIDTH_PX
         };
         let (card_w, card_h, thumb_w) = card.card_geometry(available_w);
-        let open_url = card.canonical.clone();
-        let shell_click = shell.clone();
+        let is_video_unfurl = matches!(
+            card.provider,
+            UnfurlProvider::Youtube | UnfurlProvider::Instagram | UnfurlProvider::Facebook
+        );
         let mut container = div()
             .id(SharedString::from(format!("{id_prefix}-unfurl-{ix}")))
             .test_support()
@@ -1678,7 +1983,7 @@ impl PostboxShell {
                             .h(px(card_h as f32))
                             .object_fit(ObjectFit::Cover),
                     )
-                    .when(card.provider != UnfurlProvider::Page, |el| {
+                    .when(is_video_unfurl, |el| {
                         el.child(
                             div()
                                 .absolute()
@@ -1715,10 +2020,10 @@ impl PostboxShell {
                         .justify_center()
                         .text_size(px(TYPE_LABEL_PX))
                         .text_color(rgb(p.foreground))
-                        .child(if card.provider == UnfurlProvider::Page {
-                            card.site.clone().into_any_element()
-                        } else {
+                        .child(if is_video_unfurl {
                             sized_icon(IconName::Play, 18.0).into_any_element()
+                        } else {
+                            card.site.clone().into_any_element()
                         }),
                 );
             }

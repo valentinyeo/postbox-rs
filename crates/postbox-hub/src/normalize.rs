@@ -1099,7 +1099,10 @@ mod tests {
             normalize_messages(&raw.to_string(), "business:61433067908@s.whatsapp.net").unwrap();
         assert_eq!(msgs[0].effective_text, caption);
         assert_eq!(msgs[1].effective_text, "Check this clip");
-        assert_eq!(msgs[2].effective_text, "> Earlier message\nSee highlighted part");
+        assert_eq!(
+            msgs[2].effective_text,
+            "> Earlier message\nSee highlighted part"
+        );
         assert_eq!(msgs[3].effective_text, "Sent image");
         assert_eq!(msgs[4].effective_text, "Sent audio");
     }

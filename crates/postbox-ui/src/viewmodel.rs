@@ -5159,7 +5159,7 @@ mod tests {
 
     #[test]
     fn toggle_pin_in_combined_inbox_moves_chat_to_top_and_unpin_restores_recency() {
-        let mut store = Store::open_in_memory().unwrap();
+        let store = Store::open_in_memory().unwrap();
         store
             .upsert_account(&Account {
                 provider: Provider::Whatsapp,

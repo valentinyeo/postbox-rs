@@ -39,6 +39,7 @@ use gpui_kit::{
 use postbox_core::threads::replies_line;
 use postbox_core::{ChatKey, FontScale, Provider, ThemeChoice};
 use postbox_keymap::{Action as PbAction, Keymap, f1_shortcut_groups};
+use postbox_media::markdown_paste::convert_markdown_for_provider;
 use postbox_media::paste::PasteStageResult;
 use postbox_media::unfurl::omit_unfurled_url_from_body;
 use postbox_platform::{ClipboardBackend, MemoryPressure, NativePlatform};
@@ -404,6 +405,7 @@ gpui_kit::actions!(
         ResendFailedMessage,
         OpenImageLightbox,
         PasteImage,
+        PasteRaw,
         CloseLightbox,
         PrevLightboxImage,
         NextLightboxImage,
@@ -571,7 +573,12 @@ pub fn register_bundled_fonts(cx: &App) {
 pub fn bind_postbox_keys(cx: &mut App, keymap: &Keymap) {
     let mut bindings = Vec::new();
     for entry in keymap.bindings() {
-        let Some(action) = gpui_action_for(entry.action) else {
+        let is_raw_paste = entry.action == PbAction::PasteImage && entry.stroke == "ctrl-shift-v";
+        let Some(action) = (if is_raw_paste {
+            Some(Box::new(PasteRaw) as Box<dyn GpuiAction>)
+        } else {
+            gpui_action_for(entry.action)
+        }) else {
             continue;
         };
         // Voice recording and dictation are keystroke-driven, not action-driven: the root
@@ -616,6 +623,9 @@ pub fn bind_postbox_keys(cx: &mut App, keymap: &Keymap) {
             {
                 Some("PostboxThreadPanel > Input")
             }
+            postbox_keymap::KeyContext::ThreadPanel if entry.action == PbAction::PasteImage => {
+                Some("PostboxThreadPanel > Input")
+            }
             postbox_keymap::KeyContext::ShortcodePopup => Some("PostboxShortcodePopup > Input"),
             postbox_keymap::KeyContext::EmojiPicker => Some("PostboxEmojiPicker > Input"),
             postbox_keymap::KeyContext::GiphyPicker => Some("PostboxGiphyPicker > Input"),
@@ -631,8 +641,11 @@ pub fn bind_postbox_keys(cx: &mut App, keymap: &Keymap) {
 
         // Inside the composer `Ctrl+Z` undoes an archive only until the user edits the text,
         // so it gets its own action that can hand the key back to the text box's undo.
+        // `Ctrl+Shift+V` maps to `PasteRaw` so users can paste unformatted Markdown verbatim.
         let desc_action: Option<Box<dyn GpuiAction>> = if entry.action == PbAction::UndoArchive {
             Some(Box::new(UndoArchiveFromComposer))
+        } else if is_raw_paste {
+            Some(Box::new(PasteRaw))
         } else {
             gpui_action_for(entry.action)
         };
@@ -1746,6 +1759,100 @@ impl PostboxShell {
         let thread_sel = self.thread_composer.read(cx).selected_range();
         self.vm.set_composer_selection(main_sel);
         self.vm.set_thread_selection(thread_sel);
+    }
+
+    fn insert_pasted_text_into_composer(
+        &mut self,
+        in_thread: bool,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if in_thread {
+            self.thread_composer.update(cx, |input, cx| {
+                input.replace(text, window, cx);
+            });
+            let (value, sel) = {
+                let st = self.thread_composer.read(cx);
+                (st.value().to_string(), st.selected_range())
+            };
+            self.vm.set_thread_selection(sel);
+            self.vm.set_thread_composer_text(value);
+        } else {
+            self.composer.update(cx, |input, cx| {
+                input.replace(text, window, cx);
+            });
+            let (value, sel) = {
+                let st = self.composer.read(cx);
+                (st.value().to_string(), st.selected_range())
+            };
+            let caret = sel.end;
+            self.vm.set_composer_selection(sel);
+            self.vm.set_composer_text_with_caret(value, caret);
+        }
+        self.sync_sidebar_cache();
+        cx.notify();
+    }
+
+    fn handle_composer_paste(
+        &mut self,
+        in_thread: bool,
+        raw_text: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !in_thread {
+            let plat = NativePlatform::default();
+            let mut payload = plat
+                .read_paste_payload()
+                .unwrap_or(postbox_platform::ClipboardPayload::Empty);
+            if matches!(payload, postbox_platform::ClipboardPayload::Empty)
+                && cx
+                    .read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .is_some()
+            {
+                payload = postbox_platform::ClipboardPayload::Text;
+            }
+            if !matches!(
+                self.vm.handle_paste_clipboard_payload(payload),
+                PasteStageResult::PropagateTextPaste
+            ) {
+                self.sync_after_vm_change(window, cx);
+                return;
+            }
+        }
+
+        let Some(raw) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            if !raw_text {
+                cx.propagate();
+            }
+            return;
+        };
+        if raw.is_empty() {
+            if !raw_text {
+                cx.propagate();
+            }
+            return;
+        }
+        if raw_text {
+            self.insert_pasted_text_into_composer(in_thread, raw, window, cx);
+            return;
+        }
+        let provider = if in_thread {
+            self.vm.thread_panel().map(|p| p.chat.provider)
+        } else {
+            self.vm.selected_chat().map(|c| c.key.provider)
+        };
+        if let Some(provider) = provider {
+            let normalized = raw.replace("\r\n", "\n");
+            let converted = convert_markdown_for_provider(&normalized, provider);
+            if converted != normalized {
+                self.insert_pasted_text_into_composer(in_thread, converted, window, cx);
+                return;
+            }
+        }
+        cx.propagate();
     }
 
     pub(crate) fn refresh_deepgram_key_availability(&mut self) {
@@ -4190,6 +4297,12 @@ impl PostboxShell {
                 .id("thread-panel")
                 .test_support()
                 .key_context(thread_key_ctx)
+                .on_action(cx.listener(|this, _: &PasteImage, window, cx| {
+                    this.handle_composer_paste(true, false, window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &PasteRaw, window, cx| {
+                    this.handle_composer_paste(true, true, window, cx);
+                }))
                 .w(px(THREAD_PANEL_WIDTH_PX))
                 .flex_shrink_0()
                 .max_w(px(620.0))
@@ -5181,19 +5294,10 @@ impl Render for PostboxShell {
                 }
             }))
             .on_action(cx.listener(|this, _: &PasteImage, window, cx| {
-                let plat = NativePlatform::default();
-                let payload = plat
-                    .read_paste_payload()
-                    .unwrap_or(postbox_platform::ClipboardPayload::Empty);
-                match this.vm.handle_paste_clipboard_payload(payload) {
-                    PasteStageResult::PropagateTextPaste => {
-                        // Let Textarea handle standard text paste cleanly!
-                        cx.propagate();
-                    }
-                    _ => {
-                        this.sync_after_vm_change(window, cx);
-                    }
-                }
+                this.handle_composer_paste(false, false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PasteRaw, window, cx| {
+                this.handle_composer_paste(false, true, window, cx);
             }))
             .child(
                 div()
@@ -16009,5 +16113,129 @@ mod desktop_tests {
             assert_composer_has_focus(&shell, window, cx, "text undo");
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn smart_markdown_paste_converts_per_provider_and_ctrl_shift_v_pastes_raw(
+        cx: &mut TestAppContext,
+    ) {
+        let md = "\
+**Five things left on Matt's side to finish and launch Click Blades.**
+
+- **Spot-check live car pages** Test 3 to 5 cars on [Click Blades Storefront](https://click-blades-v0qnjz9h.myshopify.com) (password `clickshades`).";
+        let expected_wa = "\
+*Five things left on Matt's side to finish and launch Click Blades.*
+
+- *Spot-check live car pages* Test 3 to 5 cars on Click Blades Storefront (https://click-blades-v0qnjz9h.myshopify.com) (password `clickshades`).";
+        let expected_slack = "\
+*Five things left on Matt's side to finish and launch Click Blades.*
+
+- *Spot-check live car pages* Test 3 to 5 cars on <https://click-blades-v0qnjz9h.myshopify.com|Click Blades Storefront> (password `clickshades`).";
+
+        let (handle, shell) = open_inbox_shell(cx);
+        click_and_settle(cx, handle, "chat-row-0");
+        cx.update(|cx| {
+            assert_eq!(open_title(&shell, cx), "Alice");
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(md.to_owned()));
+        });
+
+        // Ctrl+V in a WhatsApp chat converts Markdown to native WhatsApp formatting.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("ctrl-v", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(composer_value(&shell, cx), expected_wa);
+            assert_eq!(shell.read(cx).vm.composer_text(), expected_wa);
+        });
+
+        // Ctrl+Shift+V pastes the original unformatted Markdown verbatim.
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                this.vm.set_composer_text("");
+                this.sync_after_vm_change(window, cx);
+            });
+            window.render_frame(cx);
+            window.press("ctrl-shift-v", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(composer_value(&shell, cx), md);
+            assert_eq!(shell.read(cx).vm.composer_text(), md);
+        });
+
+        // Ctrl+V in a Slack chat converts links to `<url|Label>` and bold to `*...*`.
+        click_and_settle(cx, handle, "chat-row-3");
+        cx.update(|cx| assert_eq!(open_title(&shell, cx), "Dan"));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("ctrl-v", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(composer_value(&shell, cx), expected_slack);
+            assert_eq!(shell.read(cx).vm.composer_text(), expected_slack);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn whatsapp_rich_message_renders_formatted_blocks_and_clickable_link(cx: &mut TestAppContext) {
+        let ctx = seeded_launch_ctx();
+        let alice = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
+        let body = concat!(
+            "*Five things left on Matt's side.*\n\n",
+            "- *Rename photos* in Drive (password `clickshades`)\n",
+            "- https://click-blades-v0qnjz9h.myshopify.com"
+        );
+        ctx.store
+            .upsert_message(&Message {
+                chat: alice,
+                msg_id: "rich-wa-1".into(),
+                sender_id: "me".into(),
+                sender_name: "Me".into(),
+                from_me: true,
+                ts: "2025-01-15T12:10:00Z".into(),
+                body: body.into(),
+                reply_to_id: None,
+                reply_broadcast: false,
+                media_kind: None,
+                mime_type: None,
+                filename: None,
+                file_size: None,
+                reactions: vec![],
+                read_status: ReadStatus::Read,
+                deleted: false,
+            })
+            .unwrap();
+
+        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let ix = row_ix(shell.read(cx).vm.timeline_items(), "rich-wa-1");
+            assert_eq!(
+                line_text(window, &format!("msg-md-{ix}-0-0")),
+                "Five things left on Matt's side."
+            );
+            assert_eq!(
+                line_text(window, &format!("msg-md-{ix}-1-0")),
+                "Rename photos in Drive (password clickshades)"
+            );
+            let url_line_id = format!("msg-md-{ix}-2-0");
+            assert_eq!(
+                line_text(window, &url_line_id),
+                "https://click-blades-v0qnjz9h.myshopify.com"
+            );
+            window.click_at(url_line_id, gpui_kit::point(px(4.0), px(4.0)), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://click-blades-v0qnjz9h.myshopify.com")
+        );
     }
 }

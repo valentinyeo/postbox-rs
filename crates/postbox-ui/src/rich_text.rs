@@ -11,7 +11,7 @@ use postbox_media::mrkdwn::{
     MrkdwnBlock, MrkdwnBlockKind, MrkdwnSpan, MrkdwnSpanKind, MrkdwnStyle, is_self_mention,
 };
 
-use crate::theme::ShadcnPalette;
+use crate::theme::{ShadcnPalette, relative_luminance};
 use crate::timeline::{TextSegment, split_text_and_links, unescape_slack_entities};
 
 /// Line height of a Slack body, relative to its font size.
@@ -56,18 +56,36 @@ impl RichLine {
     /// Flattens parsed spans, unescaping Slack entities before any range is measured.
     /// `owner_name` marks mentions of the app owner.
     pub fn from_spans(spans: &[MrkdwnSpan], owner_name: &str) -> Self {
+        Self::from_spans_with(spans, owner_name, true)
+    }
+
+    /// Flattens parsed WhatsApp, Telegram or Signal spans without unescaping Slack HTML entities
+    /// or styling `@mentions`. Bare URLs still become clickable links.
+    pub fn from_chat_spans(spans: &[MrkdwnSpan]) -> Self {
+        Self::from_spans_with(spans, "", false)
+    }
+
+    fn from_spans_with(spans: &[MrkdwnSpan], owner_name: &str, slack_entities: bool) -> Self {
         let mut line = Self::default();
         for span in spans {
             let emphasis = span.style;
             match &span.kind {
                 // Code is literal, so a URL inside it stays code.
                 MrkdwnSpanKind::Text if emphasis.code => {
-                    let code = unescape_slack_entities(&span.text);
-                    line.push(&code, emphasis, RunRole::Plain);
+                    if slack_entities {
+                        let code = unescape_slack_entities(&span.text);
+                        line.push(&code, emphasis, RunRole::Plain);
+                    } else {
+                        line.push(&span.text, emphasis, RunRole::Plain);
+                    }
                 }
-                MrkdwnSpanKind::Text => line.push_text(&span.text, emphasis),
+                MrkdwnSpanKind::Text => line.push_text(&span.text, emphasis, slack_entities),
                 MrkdwnSpanKind::Mention => {
-                    let handle = unescape_slack_entities(&span.text);
+                    let handle = if slack_entities {
+                        unescape_slack_entities(&span.text)
+                    } else {
+                        span.text.clone()
+                    };
                     let role = if is_self_mention(&handle, owner_name) {
                         RunRole::SelfMention
                     } else {
@@ -75,7 +93,9 @@ impl RichLine {
                     };
                     line.push(&handle, emphasis, role);
                 }
-                MrkdwnSpanKind::Link { url } => line.push_link(&span.text, url, emphasis),
+                MrkdwnSpanKind::Link { url } => {
+                    line.push_link(&span.text, url, emphasis, slack_entities);
+                }
             }
         }
         line
@@ -102,26 +122,39 @@ impl RichLine {
     }
 
     /// Appends plain text, turning a bare URL in it into a link exactly as `Ctrl+O` sees it.
-    fn push_text(&mut self, raw: &str, emphasis: MrkdwnStyle) {
+    fn push_text(&mut self, raw: &str, emphasis: MrkdwnStyle, slack_entities: bool) {
         for segment in split_text_and_links(raw) {
             match segment {
                 TextSegment::Text(chunk) => {
-                    let chunk = unescape_slack_entities(&chunk);
+                    let chunk = if slack_entities {
+                        unescape_slack_entities(&chunk)
+                    } else {
+                        chunk
+                    };
                     self.push(&chunk, emphasis, RunRole::Plain);
                 }
                 TextSegment::Link { display, target } => {
-                    self.push_link(&display, &target, emphasis);
+                    self.push_link(&display, &target, emphasis, slack_entities);
                 }
             }
         }
     }
 
     /// Appends a link label, with break opportunities in a long one, and records its target.
-    fn push_link(&mut self, label: &str, url: &str, emphasis: MrkdwnStyle) {
-        let label = wrappable_link_label(&unescape_slack_entities(label));
+    fn push_link(&mut self, label: &str, url: &str, emphasis: MrkdwnStyle, slack_entities: bool) {
+        let label = if slack_entities {
+            wrappable_link_label(&unescape_slack_entities(label))
+        } else {
+            wrappable_link_label(label)
+        };
         let range = self.push(&label, emphasis, RunRole::Link);
         if !range.is_empty() {
-            self.links.push((range, unescape_slack_entities(url)));
+            let target = if slack_entities {
+                unescape_slack_entities(url)
+            } else {
+                url.to_owned()
+            };
+            self.links.push((range, target));
         }
     }
 
@@ -219,6 +252,19 @@ impl RichTextColors {
             (foreground, foreground)
         };
         let mention_bg = if light { 0xEFF6FF } else { 0x1E293B };
+        let dark_surface = relative_luminance(surface) < 0.2;
+        let code_fg = if dark_surface { 0xFDA4AF } else { 0xBE123C };
+        let code_bg = if dark_surface {
+            if surface == p.bubble_outgoing {
+                if light { 0x27272A } else { p.card }
+            } else {
+                p.accent
+            }
+        } else if surface == p.accent {
+            p.border
+        } else {
+            p.accent
+        };
         Self {
             body,
             strong,
@@ -227,8 +273,8 @@ impl RichTextColors {
             mention_bg,
             self_mention_fg: if light { 0x92400E } else { 0xFCD34D },
             self_mention_bg: if light { 0xFEF3C7 } else { 0x422006 },
-            code_fg: if light { 0xBE123C } else { 0xFDA4AF },
-            code_bg: p.accent,
+            code_fg,
+            code_bg,
         }
     }
 }
@@ -421,6 +467,44 @@ mod tests {
             // A bubble with its own foreground keeps it for body and bold text.
             let bubble = RichTextColors::for_theme(theme, p.bubble_outgoing, 0x123456);
             assert_eq!((bubble.body, bubble.strong), (0x123456, 0x123456));
+
+            // Incoming and outgoing chat bubbles keep readable code chips and links too.
+            for (surface, fg) in [
+                (p.bubble_incoming, p.foreground),
+                (p.bubble_outgoing, p.bubble_outgoing_foreground),
+            ] {
+                let bc = RichTextColors::for_theme(theme, surface, fg);
+                for (text_fg, text_bg) in [
+                    (bc.body, surface),
+                    (bc.strong, surface),
+                    (bc.link, surface),
+                    (bc.code_fg, bc.code_bg),
+                    (bc.body, bc.code_bg),
+                ] {
+                    let ratio = contrast_ratio(text_fg, text_bg);
+                    assert!(
+                        ratio >= 4.5,
+                        "{theme:?} bubble: {text_fg:06X} on {text_bg:06X} is {ratio:.2}"
+                    );
+                }
+            }
         }
+    }
+
+    #[test]
+    fn chat_spans_preserve_literal_entities_and_split_bare_urls() {
+        let spans = postbox_media::mrkdwn::parse_chat_inline(
+            "*Spot-check* &amp; visit https://shop.example (password `clickshades`)",
+        );
+        let line = RichLine::from_chat_spans(&spans);
+        assert_well_formed(&line);
+        assert_eq!(
+            line.text,
+            "Spot-check &amp; visit https://shop.example (password clickshades)"
+        );
+        assert_eq!(line.links.len(), 1);
+        assert_eq!(line.links[0].1, "https://shop.example");
+        assert!(style_at(&line, "Spot-check").emphasis.bold);
+        assert!(style_at(&line, "clickshades").emphasis.code);
     }
 }

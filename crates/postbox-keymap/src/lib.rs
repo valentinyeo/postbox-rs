@@ -746,6 +746,24 @@ impl Keymap {
                 "Toggle broadcast reply to channel",
             ),
             b(
+                KeyContext::ThreadPanel,
+                "ctrl-v",
+                Action::PasteImage,
+                "Paste text into the thread reply composer",
+            ),
+            b(
+                KeyContext::ThreadPanel,
+                "ctrl-shift-v",
+                Action::PasteImage,
+                "Paste raw text into the thread reply composer",
+            ),
+            b(
+                KeyContext::ThreadPanel,
+                "shift-insert",
+                Action::PasteImage,
+                "Paste text into the thread reply composer",
+            ),
+            b(
                 KeyContext::VideoPlayer,
                 "f11",
                 Action::ToggleVideoFullscreen,

@@ -6,6 +6,7 @@ pub mod drain;
 pub mod emoji;
 pub mod giphy;
 pub mod lightbox;
+pub mod markdown_paste;
 pub mod mention;
 pub mod mrkdwn;
 pub mod paste;

@@ -39,7 +39,9 @@ use postbox_media::drain::{AttachmentState, MediaItemStatus, is_oversized};
 use postbox_media::emoji::{EMOJI_GRID_COLUMNS, EmojiCatalog, EmojiCategory};
 use postbox_media::giphy::{GIPHY_GRID_COLUMNS, GiphyStatus};
 use postbox_media::lightbox::LightboxState;
-use postbox_media::mrkdwn::{MrkdwnBlock, MrkdwnBlockKind, parse_mrkdwn};
+use postbox_media::mrkdwn::{
+    MrkdwnBlock, MrkdwnBlockKind, MrkdwnStyle, parse_chat_markdown, parse_mrkdwn,
+};
 use postbox_media::unfurl::{
     UNFURL_THUMB_MAX_WIDTH_PX, UNFURL_VIDEO_CARD_HEIGHT_PX, UnfurlCard, UnfurlProvider,
     is_page_fetch_allowed,
@@ -116,6 +118,35 @@ struct BodyStyle<'a> {
     bubble_fg: u32,
     bubble_bg: u32,
     id_prefix: &'a str,
+}
+
+fn supports_rich_chat_markdown(provider: Provider) -> bool {
+    matches!(provider, Provider::Whatsapp | Provider::Telegram | Provider::Signal)
+}
+
+/// `true` when a WhatsApp, Telegram or Signal body uses native rich formatting (emphasis,
+/// inline/fenced code, quotes or unordered bullets) and should take the rich block renderer.
+///
+/// Plain paragraphs, bare URLs and plain numbered digests keep `render_plain_body_runs`,
+/// preserving `SelectableText` and per-link `msg-link-*` element IDs.
+fn blocks_have_rich_chat_formatting(raw: &str, blocks: &[MrkdwnBlock]) -> bool {
+    for block in blocks {
+        if matches!(block.kind, MrkdwnBlockKind::Quote | MrkdwnBlockKind::CodeBlock) {
+            return true;
+        }
+        if block
+            .lines
+            .iter()
+            .flatten()
+            .any(|span| span.style != MrkdwnStyle::PLAIN)
+        {
+            return true;
+        }
+    }
+    raw.lines().any(|line| {
+        let trimmed = line.trim_start();
+        trimmed.starts_with('\u{2022}') || trimmed.starts_with("- ") || trimmed.starts_with("* ")
+    })
 }
 
 /// GPUI highlights for every styled range of `rich`, in order and without overlap.
@@ -921,6 +952,12 @@ impl PostboxShell {
         if msg.chat.provider == Provider::Slack {
             return self.render_slack_body(msg, &body_text, ix, style);
         }
+        if supports_rich_chat_markdown(msg.chat.provider) {
+            let blocks = parse_chat_markdown(&body_text);
+            if blocks_have_rich_chat_formatting(&body_text, &blocks) {
+                return self.render_chat_rich_body(msg, &blocks, ix, style);
+            }
+        }
         self.render_plain_body_runs(msg, &body_text, ix, style)
     }
 
@@ -1123,7 +1160,7 @@ impl PostboxShell {
             };
             let block_id = format!("{}-md-{ix}-{block_ix}", style.id_prefix);
             if block.kind == MrkdwnBlockKind::CodeBlock {
-                rows.push(self.render_code_block(&block_id, block, style, gap));
+                rows.push(self.render_code_block(&block_id, block, style, gap, true));
                 continue;
             }
             let mut lines: Vec<AnyElement> = Vec::new();
@@ -1158,6 +1195,71 @@ impl PostboxShell {
         body.children(rows).into_any_element()
     }
 
+    /// Renders a WhatsApp, Telegram or Signal body with native emphasis, inline/fenced code,
+    /// quotes, bullets, paragraph gaps and clickable bare URLs.
+    fn render_chat_rich_body(
+        &self,
+        msg: &Message,
+        blocks: &[MrkdwnBlock],
+        ix: usize,
+        style: BodyStyle,
+    ) -> AnyElement {
+        let p = ShadcnPalette::for_choice(self.vm.theme());
+        let colors = self.rich_colors(style);
+        let quote_bar = if msg.from_me {
+            p.bubble_outgoing_muted
+        } else {
+            p.muted_foreground
+        };
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(blocks.len());
+        for (block_ix, block) in blocks.iter().enumerate() {
+            let gap = match block_ix {
+                0 => 0.0,
+                _ => block_gap_px(&blocks[block_ix - 1], block),
+            };
+            let block_id = format!("{}-md-{ix}-{block_ix}", style.id_prefix);
+            if block.kind == MrkdwnBlockKind::CodeBlock {
+                rows.push(self.render_code_block(&block_id, block, style, gap, false));
+                continue;
+            }
+            let mut lines: Vec<AnyElement> = Vec::with_capacity(block.lines.len());
+            for (line_ix, spans) in block.lines.iter().enumerate() {
+                let rich = RichLine::from_chat_spans(spans);
+                let line_id = SharedString::from(format!("{block_id}-{line_ix}"));
+                lines.push(self.render_rich_run(line_id, &rich, style));
+            }
+            let quote = block.kind == MrkdwnBlockKind::Quote;
+            let bullet = block.kind == MrkdwnBlockKind::Bullet;
+            rows.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .min_w_0()
+                    .when(gap > 0.0, |el| el.mt(px(gap)))
+                    .when(quote, |el| {
+                        el.border_l_3().border_color(rgb(quote_bar)).pl_2p5()
+                    })
+                    .when(bullet, |el| {
+                        el.pl(px(BULLET_INDENT_PX))
+                            .child(div().absolute().left(px(6.0)).top_0().child("\u{2022}"))
+                    })
+                    .children(lines)
+                    .into_any_element(),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .text_size(px(style.body_px))
+            .line_height(relative(SLACK_BODY_LINE_HEIGHT))
+            .text_color(rgb(colors.body))
+            .children(rows)
+            .into_any_element()
+    }
+
     /// Theme colors for the rich text of one body.
     fn rich_colors(&self, style: BodyStyle) -> RichTextColors {
         RichTextColors::for_theme(self.vm.theme(), style.bubble_bg, style.bubble_fg)
@@ -1170,10 +1272,15 @@ impl PostboxShell {
         block: &MrkdwnBlock,
         style: BodyStyle,
         gap: f32,
+        unescape_entities: bool,
     ) -> AnyElement {
         let p = ShadcnPalette::for_choice(self.vm.theme());
         let colors = self.rich_colors(style);
-        let code = unescape_slack_entities(&block.plain_text());
+        let code = if unescape_entities {
+            unescape_slack_entities(&block.plain_text())
+        } else {
+            block.plain_text()
+        };
         let sel_id = SharedString::from(format!("{block_id}-0-sel"));
         div()
             .id(SharedString::from(format!("{block_id}-0")))

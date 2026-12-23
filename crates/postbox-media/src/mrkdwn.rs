@@ -160,14 +160,50 @@ impl MrkdwnBlock {
     }
 }
 
+/// Controls which syntax features the markdown parser recognizes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MrkdwnOptions {
+    /// Parse Slack-specific `<@U123>`, `<url|label>`, `:shortcode:` emoji and plain `@Name`
+    /// mentions. Disable for WhatsApp, Telegram and Signal bodies so angle brackets, colons and
+    /// `@handles` stay literal.
+    pub slack_tokens: bool,
+}
+
+impl MrkdwnOptions {
+    pub const CHAT: Self = Self {
+        slack_tokens: false,
+    };
+}
+
+impl Default for MrkdwnOptions {
+    fn default() -> Self {
+        Self { slack_tokens: true }
+    }
+}
+
 /// Parses Slack mrkdwn without resolving `<@U123>` user ids.
 pub fn parse_mrkdwn(text: &str) -> Vec<MrkdwnBlock> {
     parse_mrkdwn_with(text, &|_| None)
 }
 
+/// Parses WhatsApp, Telegram and Signal native rich formatting (`*bold*`, `_italic_`, `~strike~`,
+/// `` `code` ``, fenced code, `> quotes`, bullets and paragraph breaks) without Slack-only tokens.
+pub fn parse_chat_markdown(text: &str) -> Vec<MrkdwnBlock> {
+    parse_mrkdwn_with_options(text, MrkdwnOptions::CHAT, &|_| None)
+}
+
 /// Parses Slack mrkdwn, resolving `<@U123>` through `resolve_user` to a display name.
 pub fn parse_mrkdwn_with(
     text: &str,
+    resolve_user: &dyn Fn(&str) -> Option<String>,
+) -> Vec<MrkdwnBlock> {
+    parse_mrkdwn_with_options(text, MrkdwnOptions::default(), resolve_user)
+}
+
+/// Parses message markdown with explicit [`MrkdwnOptions`].
+pub fn parse_mrkdwn_with_options(
+    text: &str,
+    options: MrkdwnOptions,
     resolve_user: &dyn Fn(&str) -> Option<String>,
 ) -> Vec<MrkdwnBlock> {
     let mut blocks: Vec<MrkdwnBlock> = Vec::new();
@@ -220,7 +256,7 @@ pub fn parse_mrkdwn_with(
         if content.is_empty() {
             continue;
         }
-        let spans = parse_inline(content, resolve_user);
+        let spans = parse_inline_with_options(content, options, resolve_user);
         let after_blank_line = std::mem::take(&mut saw_blank_line) && !blocks.is_empty();
         match blocks.last_mut() {
             Some(last)
@@ -271,8 +307,21 @@ fn push_code_block(blocks: &mut Vec<MrkdwnBlock>, code: Vec<String>, saw_blank_l
 
 /// Parses inline styling inside one logical line into non-overlapping leaf spans.
 pub fn parse_inline(text: &str, resolve_user: &dyn Fn(&str) -> Option<String>) -> Vec<MrkdwnSpan> {
+    parse_inline_with_options(text, MrkdwnOptions::default(), resolve_user)
+}
+
+/// Parses inline styling for WhatsApp, Telegram and Signal (no Slack tokens).
+pub fn parse_chat_inline(text: &str) -> Vec<MrkdwnSpan> {
+    parse_inline_with_options(text, MrkdwnOptions::CHAT, &|_| None)
+}
+
+fn parse_inline_with_options(
+    text: &str,
+    options: MrkdwnOptions,
+    resolve_user: &dyn Fn(&str) -> Option<String>,
+) -> Vec<MrkdwnSpan> {
     let mut spans = Vec::new();
-    parse_inline_into(text, MrkdwnStyle::PLAIN, resolve_user, &mut spans);
+    parse_inline_into(text, MrkdwnStyle::PLAIN, options, resolve_user, &mut spans);
     spans
 }
 
@@ -354,6 +403,7 @@ fn emphasis_marker(rest: &str) -> Option<char> {
 fn parse_inline_into(
     text: &str,
     style: MrkdwnStyle,
+    options: MrkdwnOptions,
     resolve_user: &dyn Fn(&str) -> Option<String>,
     spans: &mut Vec<MrkdwnSpan>,
 ) {
@@ -367,7 +417,15 @@ fn parse_inline_into(
             i = end;
             continue;
         }
-        if rest.starts_with('<')
+        if !options.slack_tokens
+            && let Some(end) = read_bare_url_end(text, i)
+        {
+            pending.push_str(&text[i..end]);
+            i = end;
+            continue;
+        }
+        if options.slack_tokens
+            && rest.starts_with('<')
             && let Some(end) = rest.find('>')
         {
             // Unknown `<...>` shapes never leak their brackets.
@@ -380,24 +438,32 @@ fn parse_inline_into(
         }
         if let Some(marker) = emphasis_marker(rest)
             && opens_emphasis(text, i)
-            && let Some(close) = find_closing_marker(text, i + 1, marker)
+            && let Some(close) = find_closing_marker(text, i + 1, marker, options.slack_tokens)
         {
             let inner = &text[i + 1..close];
             if !inner.trim().is_empty() {
                 flush_text(&mut pending, style, spans);
-                parse_inline_into(inner, style.with_marker(marker), resolve_user, spans);
+                parse_inline_into(
+                    inner,
+                    style.with_marker(marker),
+                    options,
+                    resolve_user,
+                    spans,
+                );
                 i = close + 1;
                 continue;
             }
         }
-        if rest.starts_with(':')
+        if options.slack_tokens
+            && rest.starts_with(':')
             && let Some((end, unicode)) = read_standard_shortcode(text, i)
         {
             pending.push_str(unicode);
             i = end;
             continue;
         }
-        if rest.starts_with('@')
+        if options.slack_tokens
+            && rest.starts_with('@')
             && opens_emphasis(text, i)
             && let Some(end) = read_plain_mention(text, i)
         {
@@ -411,6 +477,37 @@ fn parse_inline_into(
         i += ch.len_utf8();
     }
     flush_text(&mut pending, style, spans);
+}
+
+/// Byte offset after a bare `http://`, `https://`, or `mailto:` URL starting at `start`.
+fn read_bare_url_end(text: &str, start: usize) -> Option<usize> {
+    if !opens_emphasis(text, start) {
+        return None;
+    }
+    let rest = text.get(start..)?;
+    if !is_link_url(rest) {
+        return None;
+    }
+    let mut end = start;
+    let mut paren_depth = 0usize;
+    for (rel, ch) in rest.char_indices() {
+        if ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\u{201C}' | '\u{201D}' | '`') {
+            break;
+        }
+        if ch == '(' {
+            paren_depth += 1;
+        } else if ch == ')' {
+            if paren_depth == 0 {
+                break;
+            }
+            paren_depth -= 1;
+        }
+        end = start + rel + ch.len_utf8();
+    }
+    while end > start && matches!(text.as_bytes()[end - 1], b'*' | b'_' | b'~') {
+        end -= 1;
+    }
+    (end > start).then_some(end)
 }
 
 fn flush_text(pending: &mut String, style: MrkdwnStyle, spans: &mut Vec<MrkdwnSpan>) {
@@ -535,17 +632,22 @@ fn read_shortcode_name(text: &str, start: usize) -> Option<(usize, &str)> {
 ///
 /// `<...>` tokens and backtick code are skipped whole, so `_see <https://x.io/a_b|x>_` closes
 /// after the link instead of at the `_` inside its URL.
-fn find_closing_marker(text: &str, from: usize, marker: char) -> Option<usize> {
+fn find_closing_marker(text: &str, from: usize, marker: char, slack: bool) -> Option<usize> {
     let mut i = from;
     while i < text.len() {
         let rest = &text[i..];
-        if rest.starts_with('<')
+        if slack
+            && rest.starts_with('<')
             && let Some(end) = rest.find('>')
         {
             i += end + 1;
             continue;
         }
         if let Some((end, _)) = read_code_span(text, i) {
+            i = end;
+            continue;
+        }
+        if let Some(end) = read_bare_url_end(text, i) {
             i = end;
             continue;
         }
@@ -1066,5 +1168,66 @@ mod tests {
         assert!(!plain.contains('<'));
         assert!(!plain.contains('*'));
         assert_eq!(blocks[1].plain_text(), "quoted");
+    }
+
+    #[test]
+    fn chat_markdown_parses_native_emphasis_bullets_and_paragraphs_without_slack_tokens() {
+        let body = concat!(
+            "*Five things* _italic_ ~old~ `clickshades`\n\n",
+            "- *First* item with &amp; <foo> :smile: @user\n",
+            "- Second line\n",
+            "Tight follow-up\n",
+            "> Quoted line"
+        );
+        let blocks = parse_chat_markdown(body);
+        assert_eq!(blocks.len(), 5);
+        assert_eq!(blocks[0].kind, MrkdwnBlockKind::Paragraph);
+        assert_eq!(
+            blocks[0].lines[0],
+            vec![
+                MrkdwnSpan::text("Five things", MrkdwnStyle::BOLD),
+                text(" "),
+                MrkdwnSpan::text("italic", MrkdwnStyle::ITALIC),
+                text(" "),
+                MrkdwnSpan::text("old", MrkdwnStyle::STRIKE),
+                text(" "),
+                MrkdwnSpan::text("clickshades", MrkdwnStyle::CODE),
+            ]
+        );
+
+        assert_eq!(blocks[1].kind, MrkdwnBlockKind::Bullet);
+        assert!(blocks[1].after_blank_line);
+        assert_eq!(
+            blocks[1].plain_text(),
+            "First item with &amp; <foo> :smile: @user"
+        );
+        assert!(mentions(&blocks[1].lines[0]).is_empty());
+
+        assert_eq!(blocks[2].kind, MrkdwnBlockKind::Bullet);
+        assert!(!blocks[2].after_blank_line);
+        assert_eq!(blocks[2].plain_text(), "Second line");
+
+        assert_eq!(blocks[3].kind, MrkdwnBlockKind::Paragraph);
+        assert_eq!(blocks[3].plain_text(), "Tight follow-up");
+
+        assert_eq!(blocks[4].kind, MrkdwnBlockKind::Quote);
+        assert_eq!(blocks[4].plain_text(), "Quoted line");
+    }
+
+    #[test]
+    fn chat_markdown_keeps_underscores_inside_bare_urls_and_preserves_paragraph_breaks() {
+        let spans = parse_chat_inline("_see https://example.com/a_b_c later_");
+        assert_eq!(joined(&spans), "see https://example.com/a_b_c later");
+        assert!(spans.iter().all(|s| s.style == MrkdwnStyle::ITALIC));
+
+        let bold_link = parse_chat_inline("*Check Store (https://shop.example)*");
+        assert_eq!(joined(&bold_link), "Check Store (https://shop.example)");
+        assert!(bold_link.iter().all(|s| s.style == MrkdwnStyle::BOLD));
+
+        let blocks = parse_chat_markdown("line one\nline two\n\npara two");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].lines.len(), 2);
+        assert!(!blocks[0].after_blank_line);
+        assert!(blocks[1].after_blank_line);
     }
 }

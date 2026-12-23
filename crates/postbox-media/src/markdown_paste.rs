@@ -257,9 +257,7 @@ fn convert_inline(
         }
 
         // 7. Single-star italic `*text*` -> `_text_` ONLY when the document has CommonMark bold.
-        if convert_single_star_italic
-            && let Some((inner, end)) = read_single_star_italic(text, i)
-        {
+        if convert_single_star_italic && let Some((inner, end)) = read_single_star_italic(text, i) {
             let converted =
                 convert_inline(inner, provider, convert_single_star_italic, inside_bold);
             out.push('_');
@@ -305,7 +303,7 @@ fn format_link(out: &mut String, label: &str, url: &str, provider: Provider) {
 
 fn labels_match_url(label: &str, url: &str) -> bool {
     let norm = |s: &str| s.trim().trim_end_matches('/').to_ascii_lowercase();
-    let strip_scheme = |s: &str| {
+    fn strip_scheme(s: &str) -> &str {
         let lower = s.to_ascii_lowercase();
         if lower.starts_with("https://") {
             &s[8..]
@@ -316,7 +314,7 @@ fn labels_match_url(label: &str, url: &str) -> bool {
         } else {
             s
         }
-    };
+    }
     let label_norm = norm(label);
     let url_norm = norm(url);
     let bare_norm = norm(strip_scheme(url));
@@ -553,7 +551,10 @@ fn closes_emphasis(text: &str, after_close: usize) -> bool {
 
 fn is_close_punctuation(c: char) -> bool {
     matches!(c, '.' | ',' | '!' | '?' | ';' | ':' | ')' | ']' | '}' | '>')
-        || matches!(c, '"' | '\'' | '-' | '/' | '\u{201D}' | '\u{2019}' | '\u{2013}' | '\u{2014}')
+        || matches!(
+            c,
+            '"' | '\'' | '-' | '/' | '\u{201D}' | '\u{2019}' | '\u{2013}' | '\u{2014}'
+        )
 }
 
 fn read_triple_star_span(text: &str, start: usize) -> Option<(&str, usize)> {
@@ -834,7 +835,9 @@ mod tests {
 
     #[test]
     fn plain_text_and_crlf_only_do_not_look_like_standard_markdown() {
-        assert!(!looks_like_standard_markdown("Hello Matt,\r\n\r\nAll good!"));
+        assert!(!looks_like_standard_markdown(
+            "Hello Matt,\r\n\r\nAll good!"
+        ));
         assert!(!looks_like_standard_markdown("snake_case_name 2*3*4"));
     }
 }

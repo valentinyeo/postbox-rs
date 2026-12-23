@@ -121,7 +121,10 @@ struct BodyStyle<'a> {
 }
 
 fn supports_rich_chat_markdown(provider: Provider) -> bool {
-    matches!(provider, Provider::Whatsapp | Provider::Telegram | Provider::Signal)
+    matches!(
+        provider,
+        Provider::Whatsapp | Provider::Telegram | Provider::Signal
+    )
 }
 
 /// `true` when a WhatsApp, Telegram or Signal body uses native rich formatting (emphasis,
@@ -131,7 +134,10 @@ fn supports_rich_chat_markdown(provider: Provider) -> bool {
 /// preserving `SelectableText` and per-link `msg-link-*` element IDs.
 fn blocks_have_rich_chat_formatting(raw: &str, blocks: &[MrkdwnBlock]) -> bool {
     for block in blocks {
-        if matches!(block.kind, MrkdwnBlockKind::Quote | MrkdwnBlockKind::CodeBlock) {
+        if matches!(
+            block.kind,
+            MrkdwnBlockKind::Quote | MrkdwnBlockKind::CodeBlock
+        ) {
             return true;
         }
         if block

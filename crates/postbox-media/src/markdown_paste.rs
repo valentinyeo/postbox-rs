@@ -307,9 +307,7 @@ fn labels_match_url(label: &str, url: &str) -> bool {
         let lower = s.to_ascii_lowercase();
         if lower.starts_with("https://") {
             &s[8..]
-        } else if lower.starts_with("http://") {
-            &s[7..]
-        } else if lower.starts_with("mailto:") {
+        } else if lower.starts_with("http://") || lower.starts_with("mailto:") {
             &s[7..]
         } else {
             s

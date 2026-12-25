@@ -744,7 +744,13 @@ impl PostboxShell {
                 .vm
                 .thread_panel()
                 .map_or(&[], |panel| panel.messages.as_slice());
-            for m in self.vm.messages().iter().chain(thread_msgs.iter()) {
+            for m in self
+                .vm
+                .messages()
+                .iter()
+                .rev()
+                .chain(thread_msgs.iter().rev())
+            {
                 if postbox_media::lightbox::is_viewer_image(m)
                     && let Some(p) = self.vm.media_path_for(&m.chat, &m.msg_id)
                 {

@@ -52,8 +52,8 @@ pub fn media_layout_fit(src_w: i32, src_h: i32, max_w: i32, max_h: i32) -> (i32,
 }
 
 /// Pixel-bomb guard (`webp.zig:7-10`): strictly checked BEFORE allocating pixel buffers!
-/// Allows up to `MAX_DECODE_PIXELS` (`24 MiB / 4 = 6_291_456` pixels, e.g. `3072×2048` OK,
-/// `3072×2049` rejected, `16383×16383` rejected).
+/// Allows up to `MAX_DECODE_PIXELS` (`50_331_648` pixels: `3000×4000`, `4284×5712`, and
+/// `8192×6144` HD smartphone photos OK; `8192×6145` and `16383×16383` rejected).
 pub const fn decode_allowed(width: u32, height: u32) -> bool {
     if width == 0 || height == 0 {
         return false;
@@ -731,16 +731,21 @@ mod tests {
     #[test]
     fn pixel_bomb_guard_rejects_oversized_dimensions_before_alloc() {
         assert!(decode_allowed(3072, 2048));
-        assert!(!decode_allowed(3072, 2049));
+        assert!(decode_allowed(3000, 4000));
+        assert!(decode_allowed(3024, 4032));
+        assert!(decode_allowed(4284, 5712));
+        assert!(decode_allowed(6000, 8000));
+        assert!(decode_allowed(8192, 6144));
+        assert!(!decode_allowed(8192, 6145));
         assert!(!decode_allowed(16383, 16383));
         assert!(!decode_allowed(0, 100));
 
-        // Craft a valid PNG IHDR chunk claiming 4000x4000 (= 16M pixels > 6,291,456)
-        // so `into_dimensions()` parses (4000, 4000) and our guard rejects BEFORE pixel alloc!
+        // Craft a valid PNG IHDR chunk claiming 10000x6000 (= 60M pixels > 50,331,648)
+        // so `into_dimensions()` parses (10000, 6000) and our guard rejects BEFORE pixel alloc!
         let mut ihdr = Vec::new();
         ihdr.extend_from_slice(b"IHDR");
-        ihdr.extend_from_slice(&4000u32.to_be_bytes());
-        ihdr.extend_from_slice(&4000u32.to_be_bytes());
+        ihdr.extend_from_slice(&10000u32.to_be_bytes());
+        ihdr.extend_from_slice(&6000u32.to_be_bytes());
         ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
         let mut crc: u32 = 0xFFFF_FFFF;
         for &b in &ihdr {
@@ -760,7 +765,8 @@ mod tests {
         fake_png.extend_from_slice(&13u32.to_be_bytes()); // IHDR len
         fake_png.extend_from_slice(&ihdr);
         fake_png.extend_from_slice(&crc.to_be_bytes());
-        // Minimal 0-byte IDAT chunk + IEND so PNG metadata reader stops after IHDR and returns (4000, 4000).
+        // Minimal 0-byte IDAT chunk + IEND so PNG metadata reader stops after IHDR and returns
+        // (10000, 6000).
         fake_png.extend_from_slice(&0u32.to_be_bytes());
         fake_png.extend_from_slice(b"IDAT");
         fake_png.extend_from_slice(&0x35AF_061Eu32.to_be_bytes());

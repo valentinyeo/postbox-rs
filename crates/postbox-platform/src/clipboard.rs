@@ -8,8 +8,9 @@ pub const ZONE_IDENTIFIER_CONTENT: &[u8] = b"[ZoneTransfer]\r\nZoneId=3\r\n";
 /// Maximum clipboard byte payload copied from global memory (64 MiB).
 pub const MAX_CLIPBOARD_BYTES: usize = 64 * 1024 * 1024;
 
-/// Maximum pixel count allowed when extracting `CF_BITMAP` from Windows clipboard (`24 MiB / 4`).
-pub const MAX_CLIPBOARD_PIXELS: u64 = 6_291_456;
+/// Maximum pixel count allowed when extracting `CF_BITMAP` from Windows clipboard
+/// (`50_331_648` pixels, covering 12 MP to 48 MP screenshots).
+pub const MAX_CLIPBOARD_PIXELS: u64 = 50_331_648;
 
 /// Exact 12-extension allowlist for external OS image preview fallback (`attachments.zig:3-12`).
 pub const ALLOWED_EXTERNAL_IMAGE_EXTENSIONS: &[&str] = &[

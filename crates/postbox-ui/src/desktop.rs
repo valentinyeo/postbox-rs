@@ -16184,7 +16184,7 @@ mod desktop_tests {
 
     #[gpui_kit::test]
     fn whatsapp_rich_message_renders_formatted_blocks_and_clickable_link(cx: &mut TestAppContext) {
-        let ctx = seeded_launch_ctx();
+        let mut ctx = seeded_launch_ctx();
         let alice = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
         let body = concat!(
             "*Five things left on Matt's side.*\n\n",

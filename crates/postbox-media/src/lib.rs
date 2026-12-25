@@ -34,8 +34,9 @@ pub const MEDIA_EVICTION_DAYS: i64 = 14;
 /// Inline chat bubble preview fit box (`webp.zig:12-24`).
 pub const PREVIEW_MAX_W: u32 = 420;
 pub const PREVIEW_MAX_H: u32 = 250;
-/// Maximum pixel count allowed before image allocation (`24 MiB / 4 = 6_291_456`).
-pub const MAX_DECODE_PIXELS: u64 = 6_291_456;
+/// Maximum pixel count allowed before image allocation (`8192×6144 = 50_331_648` pixels,
+/// covering 12 MP to 48 MP smartphone HD photos).
+pub const MAX_DECODE_PIXELS: u64 = 50_331_648;
 /// Decoded CPU bitmap LRU budget (12 MiB, well under the 48 MiB hard RAM cap).
 pub const RAM_BITMAP_BUDGET_BYTES: usize = 12 * 1024 * 1024;
 /// Maximum RAM cap for decoded bitmaps across large image workloads.

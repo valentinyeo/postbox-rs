@@ -212,9 +212,9 @@ fn position_by_msg_id(messages: &[Message], msg_id: &str) -> Option<usize> {
 
 /// Timeline row that shows the message at `msg_idx`, or `None` when it is folded away.
 fn timeline_row_ix(items: &[TimelineItem], msg_idx: usize) -> Option<usize> {
-    items.iter().position(|item| {
-        matches!(item, TimelineItem::MessageRow { index, .. } if *index == msg_idx)
-    })
+    items.iter().position(
+        |item| matches!(item, TimelineItem::MessageRow { index, .. } if *index == msg_idx),
+    )
 }
 
 /// Longest quoted snippet, in chars, the reply preview shows before it adds an ellipsis.

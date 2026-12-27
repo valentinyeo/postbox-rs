@@ -1,13 +1,15 @@
 use crate::desktop_m3::{
-    EmojiScrollKey, GpuTextureLru, LightboxContextMenu, avatar_tex_key, workspace_icon_tex_key,
+    EmojiScrollKey, GpuTextureLru, LightboxContextMenu, avatar_tex_key, inline_media_tex_key,
+    workspace_icon_tex_key,
 };
+use crate::desktop_m6::video_thumb_tex_key;
 use crate::desktop_message_menu::{MessageContextMenu, format_message_menu_timestamp};
 use crate::geometry::{
     CHAT_COLUMN_MAX_WIDTH_PX, SIDEBAR_WIDTH_PX, TYPE_CHAT_NAME_PX, TYPE_LABEL_PX, TYPE_PREVIEW_PX,
     TYPE_TIME_PX, VIEW_RAIL_WIDTH_PX,
 };
 use crate::m3::ComposerTarget;
-use crate::m6::VideoSizeStep;
+use crate::m6::{VideoSizeStep, VideoThumbState, is_video_message};
 use crate::palette::PaletteMode;
 use crate::sync_bridge::{HubConnectionStatus, SyncBridge, SyncCommand, SyncEvent};
 use crate::theme::{ShadcnPalette, archived_row_color, archived_text_color};
@@ -110,6 +112,10 @@ pub const COMPOSER_CARD_RADIUS_PX: f32 = 24.0;
 pub const ATTACHMENT_RADIUS_PX: f32 = 8.0;
 /// Corner radius of the floating composer once it grows past a single-line pill.
 pub const COMPOSER_EXPANDED_RADIUS_PX: f32 = 14.0;
+/// Square thumbnail of the quoted photo or video on a reply quote card.
+pub const QUOTE_THUMB_PX: f32 = 40.0;
+/// Corner radius of that thumbnail.
+const QUOTE_THUMB_RADIUS_PX: f32 = 4.0;
 /// Photo corners for inline image previews, slightly softer than attachment cards.
 pub const INLINE_IMAGE_RADIUS_PX: f32 = 10.0;
 
@@ -1549,13 +1555,19 @@ impl PostboxShell {
         }
         let new_timeline_len = self.vm.timeline_items().len();
         let scroll_latest = self.vm.take_scroll_to_latest_pending();
+        let scroll_target = self.vm.take_scroll_to_timeline_index_pending();
         let current_len = self.timeline_state.read(cx).item_count();
-        if current_len != new_timeline_len || scroll_latest {
+        if current_len != new_timeline_len || scroll_latest || scroll_target.is_some() {
             self.timeline_state.update(cx, |state, cx| {
                 let follow_tail = scroll_latest || !state.is_scrolled_up();
                 let anchor = state.logical_scroll_top();
-                state.reset(new_timeline_len, cx);
-                if follow_tail {
+                // Another chat can have the same row count, so opening at the tail also resets.
+                if current_len != new_timeline_len || scroll_latest {
+                    state.reset(new_timeline_len, cx);
+                }
+                if let Some(item_ix) = scroll_target {
+                    state.scroll_to_item(item_ix, cx);
+                } else if follow_tail {
                     state.scroll_to_end(cx);
                 } else {
                     state.scroll_to_offset(anchor, cx);
@@ -1568,10 +1580,16 @@ impl PostboxShell {
             .thread_panel()
             .map(|p| p.timeline_items.len())
             .unwrap_or(0);
-        if self.thread_timeline_state.read(cx).item_count() != new_thread_len {
+        let thread_scroll_target = self.vm.take_scroll_to_thread_timeline_index_pending();
+        let current_thread_len = self.thread_timeline_state.read(cx).item_count();
+        if current_thread_len != new_thread_len || thread_scroll_target.is_some() {
             self.thread_timeline_state.update(cx, |state, cx| {
-                state.reset(new_thread_len, cx);
-                if new_thread_len > 0 {
+                if current_thread_len != new_thread_len {
+                    state.reset(new_thread_len, cx);
+                }
+                if let Some(item_ix) = thread_scroll_target {
+                    state.scroll_to_item(item_ix, cx);
+                } else if new_thread_len > 0 {
                     state.scroll_to_end(cx);
                 }
             });
@@ -2684,6 +2702,66 @@ impl PostboxShell {
             .into_any_element()
     }
 
+    /// Thumbnail for a quote card: the photo or video frame, a muted tile while it is still
+    /// loading, or nothing when the quoted message has no picture to show.
+    fn render_quote_thumb(
+        &self,
+        quoted: &postbox_core::Message,
+        p: &ShadcnPalette,
+        ix: usize,
+        id_prefix: &str,
+    ) -> Option<AnyElement> {
+        let chat = &quoted.chat;
+        let frame = if let Some(media_id) = self.vm.quoted_visual_media_id(quoted) {
+            self.vm.media_path_for(chat, &media_id).and_then(|path| {
+                let key = inline_media_tex_key(&chat.id, &media_id, path);
+                self.gpu_textures.peek(&key)?.frame_at(self.gif_tick)
+            })
+        } else if !quoted.deleted && is_video_message(quoted) {
+            let state = self.vm.video_thumb_state(chat, &quoted.msg_id)?;
+            let VideoThumbState::Ready(thumb) = state else {
+                return None;
+            };
+            let key = video_thumb_tex_key(&chat.id, &quoted.msg_id, &thumb.path);
+            self.gpu_textures.peek(&key).and_then(|e| e.frame_at(0))
+        } else {
+            return None;
+        };
+        let tile = div()
+            .w(px(QUOTE_THUMB_PX))
+            .h(px(QUOTE_THUMB_PX))
+            .flex_shrink_0()
+            .rounded(px(QUOTE_THUMB_RADIUS_PX));
+        Some(match frame {
+            Some(frame) => tile
+                .id(SharedString::from(format!("{id_prefix}-quote-thumb-{ix}")))
+                .test_support()
+                .overflow_hidden()
+                .child(
+                    img(frame)
+                        .w(px(QUOTE_THUMB_PX))
+                        .h(px(QUOTE_THUMB_PX))
+                        .object_fit(ObjectFit::Cover)
+                        .rounded(px(QUOTE_THUMB_RADIUS_PX)),
+                )
+                .into_any_element(),
+            None => tile
+                .id(SharedString::from(format!(
+                    "{id_prefix}-quote-thumb-placeholder-{ix}"
+                )))
+                .test_support()
+                .bg(rgb(p.muted))
+                .border_1()
+                .border_color(rgb(p.border))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgb(p.muted_foreground))
+                .child(small_icon(IconName::Image))
+                .into_any_element(),
+        })
+    }
+
     fn render_timeline_item(
         &self,
         item: &TimelineItem,
@@ -3122,6 +3200,13 @@ impl PostboxShell {
                             .text_color(rgb(p.muted_foreground))
                             .child(quote.snippet),
                     );
+                    let quote_thumb = self
+                        .vm
+                        .resolve_quoted_message(reply_id)
+                        .and_then(|quoted| self.render_quote_thumb(quoted, &p, ix, id_prefix))
+                        .map(|thumb| div().flex().flex_shrink_0().items_center().child(thumb));
+                    let jump_reply_id = reply_id.clone();
+                    let shell_quote = shell.clone();
                     content_children.push(
                         div()
                             .id(SharedString::from(format!("{id_prefix}-quote-{ix}")))
@@ -3139,6 +3224,16 @@ impl PostboxShell {
                             .flex_row()
                             .items_stretch()
                             .gap_2()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(p.accent)).border_color(rgb(p.ring)))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                shell_quote.update(cx, |this, cx| {
+                                    this.vm.jump_to_quoted_message(&jump_reply_id, narrow);
+                                    this.sync_after_vm_change(window, cx);
+                                });
+                            })
                             .child(
                                 div()
                                     .id(SharedString::from(format!("{id_prefix}-quote-bar-{ix}")))
@@ -3149,6 +3244,7 @@ impl PostboxShell {
                                     .bg(rgb(p.link)),
                             )
                             .child(text_stack)
+                            .children(quote_thumb)
                             .into_any_element(),
                     );
                 }
@@ -9317,6 +9413,86 @@ mod desktop_tests {
         .unwrap();
 
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[gpui_kit::test]
+    fn quoted_photo_shows_a_thumbnail_and_a_click_jumps_to_the_photo(cx: &mut TestAppContext) {
+        // In the loaded window, then further back than the 200 messages a chat opens with.
+        for newer in [60, 260] {
+            let data_dir = unique_desktop_test_dir("quote_thumb");
+            std::fs::create_dir_all(&data_dir).unwrap();
+            let photo_path = data_dir.join("photo.png");
+            let png = postbox_media::paste::encode_png(32, 32, &vec![180u8; 32 * 32 * 4]).unwrap();
+            std::fs::write(&photo_path, &png).unwrap();
+
+            let mut ctx = seeded_launch_ctx();
+            ctx.data_dir = data_dir.clone();
+            let chat = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
+            let template = ctx.store.get_message(&chat, "m1").unwrap().unwrap();
+            let message = |msg_id: String, ts: String| Message {
+                msg_id,
+                ts,
+                ..template.clone()
+            };
+            let mut batch = Vec::new();
+            for n in 0..10 {
+                let ts = format!("2025-01-16T09:{n:02}:00Z");
+                batch.push(message(format!("main:before-{n}"), ts));
+            }
+            let mut photo = message("main:PHOTO".into(), "2025-01-16T10:00:00Z".into());
+            photo.media_kind = Some(postbox_core::MediaKind::Image);
+            photo.mime_type = Some("image/png".into());
+            batch.push(photo);
+            for n in 0..newer {
+                let ts = format!("2025-01-17T{:02}:{:02}:00Z", n / 60, n % 60);
+                batch.push(message(format!("main:after-{n}"), ts));
+            }
+            let mut reply = message("main:REPLY".into(), "2025-01-18T10:00:00Z".into());
+            reply.body = "> Sent image\nIs something like this possible ?".into();
+            reply.reply_to_id = Some("PHOTO".into());
+            batch.push(reply);
+            ctx.store.upsert_messages_batch(&batch).unwrap();
+
+            let (handle, shell) = open_shell_with_ctx(cx, ctx);
+            cx.run_until_parked();
+            let reply_ix = cx
+                .update_window(handle.into(), |_, window, cx| {
+                    window.render_frame(cx);
+                    let ix = row_ix(shell.read(cx).vm.timeline_items(), "main:REPLY");
+                    let placeholder = format!("msg-quote-thumb-placeholder-{ix}");
+                    assert!(window.try_find(placeholder).is_some());
+                    shell.update(cx, |this, cx| {
+                        this.vm.apply_sync_event(SyncEvent::MediaDownloaded {
+                            chat: chat.clone(),
+                            msg_id: "main:PHOTO".into(),
+                            path: photo_path.clone(),
+                            mime_type: "image/png".into(),
+                            sha256: "sha-photo".into(),
+                        });
+                        this.sync_after_vm_change(window, cx);
+                    });
+                    ix
+                })
+                .unwrap();
+            cx.run_until_parked();
+
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let thumb = window.find(format!("msg-quote-thumb-{reply_ix}")).bounds();
+                assert_eq!(thumb.size, size(px(QUOTE_THUMB_PX), px(QUOTE_THUMB_PX)));
+                window.click(format!("msg-quote-{reply_ix}"), cx);
+                window.render_frame(cx);
+
+                let this = shell.read(cx);
+                let selected = this.vm.selected_message().map(|m| m.msg_id.as_str());
+                assert_eq!(selected, Some("main:PHOTO"), "{newer} newer messages");
+                let photo_ix = row_ix(this.vm.timeline_items(), "main:PHOTO");
+                let top = this.timeline_state.read(cx).logical_scroll_top();
+                assert_eq!(top.item_ix, photo_ix, "{newer} newer messages");
+            })
+            .unwrap();
+            let _ = std::fs::remove_dir_all(&data_dir);
+        }
     }
 
     #[gpui_kit::test]

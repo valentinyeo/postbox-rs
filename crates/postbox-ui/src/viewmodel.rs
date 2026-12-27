@@ -37,7 +37,7 @@ use postbox_keymap::{
 };
 use postbox_media::drain::MediaItemStatus;
 use postbox_store::{MessageCursor, Store, StoreError};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -48,6 +48,10 @@ const PAGE_STEP_CHATS: usize = 10;
 const PAGE_STEP_MESSAGES: usize = 10;
 const OLDER_PAGE_LIMIT: usize = 80;
 const MAX_HISTORY_MESSAGES: usize = 1000;
+/// Most local history a jump to a quoted message may load.
+const MAX_JUMP_HISTORY_MESSAGES: usize = 5_000;
+/// Older messages loaded above a jump target, so it never opens on the very first row.
+const JUMP_CONTEXT_MESSAGES: usize = 20;
 
 /// Launch bundle passed from `postbox-app` to either desktop GPUI or headless mode.
 pub struct PostboxLaunchContext {
@@ -192,6 +196,27 @@ pub(crate) fn new_client_id_public(seq: &mut u64) -> String {
     new_client_id(seq)
 }
 
+/// Index of `msg_id` in `messages`: the exact id first, then ignoring account prefixes.
+fn position_by_msg_id(messages: &[Message], msg_id: &str) -> Option<usize> {
+    if let Some(idx) = messages.iter().position(|m| m.msg_id == msg_id) {
+        return Some(idx);
+    }
+    let bare = strip_msg_account_prefix(msg_id);
+    if bare.is_empty() {
+        return None;
+    }
+    messages
+        .iter()
+        .position(|m| strip_msg_account_prefix(&m.msg_id) == bare)
+}
+
+/// Timeline row that shows the message at `msg_idx`, or `None` when it is folded away.
+fn timeline_row_ix(items: &[TimelineItem], msg_idx: usize) -> Option<usize> {
+    items.iter().position(
+        |item| matches!(item, TimelineItem::MessageRow { index, .. } if *index == msg_idx),
+    )
+}
+
 /// Longest quoted snippet, in chars, the reply preview shows before it adds an ellipsis.
 const REPLY_SNIPPET_MAX_CHARS: usize = 80;
 
@@ -318,6 +343,8 @@ pub struct PostboxViewModel {
     pub(crate) drafts: BTreeMap<ChatKey, Draft>,
 
     pub(crate) messages: Vec<Message>,
+    /// Parents of loaded replies that sit outside the loaded history, by the reply's quoted id.
+    pub(crate) quoted_messages: HashMap<String, Message>,
     loaded_message_limit: usize,
     pub(crate) outbox_for_chat: Vec<OutboxRecord>,
     timeline_items: Vec<TimelineItem>,
@@ -346,6 +373,8 @@ pub struct PostboxViewModel {
     pending_external_document: Option<(ChatKey, String, String)>,
     pending_external_url: Option<String>,
     pub(crate) scroll_to_latest_pending: bool,
+    scroll_to_timeline_index_pending: Option<usize>,
+    scroll_to_thread_timeline_index_pending: Option<usize>,
     refresh_count: u64,
     pub(crate) local_send_seq: u64,
     pub(crate) m3: M3State,
@@ -447,6 +476,7 @@ impl PostboxViewModel {
             bulk_selected: BTreeSet::new(),
             drafts,
             messages: Vec::new(),
+            quoted_messages: HashMap::new(),
             loaded_message_limit: MAX_MESSAGES_QUERY,
             outbox_for_chat: Vec::new(),
             timeline_items: Vec::new(),
@@ -472,6 +502,8 @@ impl PostboxViewModel {
             pending_external_document: None,
             pending_external_url: None,
             scroll_to_latest_pending: false,
+            scroll_to_timeline_index_pending: None,
+            scroll_to_thread_timeline_index_pending: None,
             refresh_count: 0,
             local_send_seq: 0,
             m3,
@@ -580,10 +612,10 @@ impl PostboxViewModel {
                 let mut timeline_prepended = 0usize;
                 if is_open {
                     if prepended > 0 {
-                        self.loaded_message_limit = self
-                            .loaded_message_limit
-                            .saturating_add(prepended)
-                            .min(MAX_HISTORY_MESSAGES);
+                        // A jump may already have loaded more than the paging cap; keep it.
+                        let cap = self.loaded_message_limit.max(MAX_HISTORY_MESSAGES);
+                        let grown = self.loaded_message_limit.saturating_add(prepended);
+                        self.loaded_message_limit = grown.min(cap);
                     }
                     let old_len = self.timeline_items.len();
                     self.refresh_messages();
@@ -1249,6 +1281,22 @@ impl PostboxViewModel {
         std::mem::take(&mut self.scroll_to_latest_pending)
     }
 
+    /// Main timeline row a jump wants at the top of the viewport.
+    pub fn take_scroll_to_timeline_index_pending(&mut self) -> Option<usize> {
+        self.scroll_to_timeline_index_pending.take()
+    }
+
+    /// Thread panel row a jump wants at the top of the viewport.
+    pub fn take_scroll_to_thread_timeline_index_pending(&mut self) -> Option<usize> {
+        self.scroll_to_thread_timeline_index_pending.take()
+    }
+
+    fn clear_quoted_state(&mut self) {
+        self.quoted_messages.clear();
+        self.scroll_to_timeline_index_pending = None;
+        self.scroll_to_thread_timeline_index_pending = None;
+    }
+
     pub fn window_title(&self) -> String {
         let hub_notice = self.hub_status.title_notice();
         let notice = self.title_notice.as_deref().or(hub_notice.as_deref());
@@ -1496,6 +1544,7 @@ impl PostboxViewModel {
             self.m4.pending_auto_advance = None;
             self.begin_transcription_open();
             self.loaded_message_limit = MAX_MESSAGES_QUERY;
+            self.clear_quoted_state();
             self.reply_to_msg_id = None;
             self.marked_messages.clear();
             self.m4.marked_anchor_idx = None;
@@ -1623,6 +1672,7 @@ impl PostboxViewModel {
     pub fn refresh_messages(&mut self) {
         let Some(chat) = self.selected_chat().cloned() else {
             self.messages.clear();
+            self.clear_quoted_state();
             self.outbox_for_chat.clear();
             self.timeline_items.clear();
             self.selected_message_idx = None;
@@ -1650,8 +1700,42 @@ impl PostboxViewModel {
         self.reapply_pending_reactions(&chat.key);
         self.apply_voice_sent_echoes();
         self.rebuild_timeline();
+        self.refresh_quoted_messages();
         self.trigger_open_chat_media_and_metadata();
         self.schedule_chat_transcriptions();
+    }
+
+    /// Looks up the parents of loaded replies that are not loaded themselves, so their quote
+    /// cards still know the sender, the text and the media.
+    fn refresh_quoted_messages(&mut self) {
+        self.quoted_messages.clear();
+        let Some(chat_key) = self.selected_chat().map(|c| c.key.clone()) else {
+            return;
+        };
+        let thread_msgs: &[Message] = match &self.thread_panel {
+            Some(panel) if panel.chat == chat_key => panel.messages.as_slice(),
+            _ => &[],
+        };
+        let loaded: HashSet<&str> = self
+            .messages
+            .iter()
+            .chain(thread_msgs)
+            .map(|m| strip_msg_account_prefix(&m.msg_id))
+            .collect();
+        let mut looked_up: HashSet<&str> = HashSet::new();
+        let mut found = HashMap::new();
+        for msg in self.messages.iter().chain(thread_msgs) {
+            let Some(reply_id) = msg.reply_to_id.as_deref() else {
+                continue;
+            };
+            if loaded.contains(strip_msg_account_prefix(reply_id)) || !looked_up.insert(reply_id) {
+                continue;
+            }
+            if let Ok(Some(parent)) = self.store.find_quoted_message(&chat_key, reply_id) {
+                found.insert(reply_id.to_owned(), parent);
+            }
+        }
+        self.quoted_messages = found;
     }
 
     pub(crate) fn rebuild_timeline(&mut self) {
@@ -1787,6 +1871,7 @@ impl PostboxViewModel {
 
         self.begin_transcription_open();
         self.loaded_message_limit = MAX_MESSAGES_QUERY;
+        self.clear_quoted_state();
         self.reply_to_msg_id = None;
         self.marked_messages.clear();
         self.m4.marked_anchor_idx = None;
@@ -2386,24 +2471,106 @@ impl PostboxViewModel {
         true
     }
 
-    /// `(sender, snippet)` for a loaded message, used by the reply preview and quote strips.
-    /// Looks in the main timeline first, then in the open thread panel.
-    pub fn reply_preview_for(&self, msg_id: &str) -> Option<(String, String)> {
-        let msg = self
-            .messages
+    /// Parents of loaded replies that sit outside the loaded history.
+    pub fn quoted_messages(&self) -> &HashMap<String, Message> {
+        &self.quoted_messages
+    }
+
+    /// The message a reply quotes: the main timeline first, then the open thread panel, then the
+    /// parents looked up from older history.
+    pub fn resolve_quoted_message(&self, reply_id: &str) -> Option<&Message> {
+        if let Some(idx) = position_by_msg_id(&self.messages, reply_id) {
+            return self.messages.get(idx);
+        }
+        if let Some(panel) = &self.thread_panel
+            && let Some(idx) = position_by_msg_id(&panel.messages, reply_id)
+        {
+            return panel.messages.get(idx);
+        }
+        self.quoted_messages.get(reply_id)
+    }
+
+    /// Media id of the image a quote card previews: the message's own, else its first extra one.
+    pub fn quoted_visual_media_id(&self, quoted: &Message) -> Option<String> {
+        if postbox_media::lightbox::is_viewer_image(quoted) {
+            return Some(quoted.msg_id.clone());
+        }
+        if quoted.deleted {
+            return None;
+        }
+        self.extra_media_for(&quoted.chat, &quoted.msg_id)
             .iter()
-            .chain(self.thread_panel.iter().flat_map(|p| p.messages.iter()))
-            .find(|m| m.msg_id == msg_id)
-            .or_else(|| {
-                let target = strip_msg_account_prefix(msg_id);
-                if target.is_empty() {
-                    return None;
-                }
-                self.messages
-                    .iter()
-                    .chain(self.thread_panel.iter().flat_map(|p| p.messages.iter()))
-                    .find(|m| strip_msg_account_prefix(&m.msg_id) == target)
-            })?;
+            .find(|item| item.media_kind.is_viewer_image())
+            .map(|item| item.media_id.clone())
+    }
+
+    /// Scrolls to the message a quote card refers to, loading older local history when needed.
+    /// Returns `false` when no timeline row can show it.
+    pub fn jump_to_quoted_message(&mut self, reply_id: &str, prefer_thread: bool) -> bool {
+        if reply_id.is_empty() {
+            return false;
+        }
+        if prefer_thread && self.jump_within_thread(reply_id) {
+            return true;
+        }
+        let Some(chat_key) = self.selected_chat().map(|c| c.key.clone()) else {
+            return false;
+        };
+        if position_by_msg_id(&self.messages, reply_id).is_none() {
+            self.load_history_back_to(&chat_key, reply_id);
+        }
+        let Some(msg_idx) = position_by_msg_id(&self.messages, reply_id) else {
+            self.status_notice = Some("Original message is older than loaded history".into());
+            self.request_older_messages();
+            return false;
+        };
+        self.selected_message_idx = Some(msg_idx);
+        self.scroll_to_latest_pending = false;
+        self.rebuild_timeline();
+        self.scroll_to_timeline_index_pending = timeline_row_ix(&self.timeline_items, msg_idx);
+        self.scroll_to_timeline_index_pending.is_some()
+    }
+
+    fn jump_within_thread(&mut self, reply_id: &str) -> bool {
+        let Some(panel) = &self.thread_panel else {
+            return false;
+        };
+        let Some(msg_idx) = position_by_msg_id(&panel.messages, reply_id) else {
+            return false;
+        };
+        let Some(row_ix) = timeline_row_ix(&panel.timeline_items, msg_idx) else {
+            return false;
+        };
+        self.scroll_to_thread_timeline_index_pending = Some(row_ix);
+        true
+    }
+
+    /// Grows the loaded slice until it reaches the locally stored message `reply_id` names.
+    fn load_history_back_to(&mut self, chat_key: &ChatKey, reply_id: &str) {
+        let cached = self.quoted_messages.get(reply_id).cloned();
+        let target = cached.or_else(|| {
+            let found = self.store.find_quoted_message(chat_key, reply_id);
+            found.ok().flatten()
+        });
+        let Some(target) = target else {
+            return;
+        };
+        let count = self
+            .store
+            .count_messages_from(chat_key, &target)
+            .unwrap_or(0);
+        let needed = count
+            .saturating_add(JUMP_CONTEXT_MESSAGES)
+            .min(MAX_JUMP_HISTORY_MESSAGES);
+        if needed > self.loaded_message_limit {
+            self.loaded_message_limit = needed;
+            self.refresh_messages();
+        }
+    }
+
+    /// `(sender, snippet)` for a quoted message, used by the reply preview and quote strips.
+    pub fn reply_preview_for(&self, msg_id: &str) -> Option<(String, String)> {
+        let msg = self.resolve_quoted_message(msg_id)?;
         let sender = if msg.from_me {
             "You".to_owned()
         } else {
@@ -2452,6 +2619,7 @@ impl PostboxViewModel {
         if self.has_composer_popup_for(ComposerTarget::Thread) {
             self.close_composer_popup();
         }
+        self.scroll_to_thread_timeline_index_pending = None;
         self.thread_panel = Some(ThreadPanelState {
             chat: chat.key.clone(),
             root_msg_id: root_msg_id.to_owned(),
@@ -2517,6 +2685,7 @@ impl PostboxViewModel {
             panel.messages = thread_msgs;
             panel.timeline_items = items;
         }
+        self.refresh_quoted_messages();
         self.sync_media_for_thread_panel();
     }
 
@@ -2526,6 +2695,9 @@ impl PostboxViewModel {
         }
         if let Some(mut panel) = self.thread_panel.take() {
             panel.broadcast = false;
+            self.scroll_to_thread_timeline_index_pending = None;
+            // The main timeline may quote messages only the panel had loaded.
+            self.refresh_quoted_messages();
             if matches!(
                 self.focus,
                 FocusTarget::ThreadComposer | FocusTarget::ThreadBroadcast
@@ -6227,6 +6399,151 @@ mod tests {
         let ix = vm.chats.iter().position(|c| c.key == alice_key()).unwrap();
         vm.select_chat_index(ix);
         vm
+    }
+
+    // --- PORU-93: quoted parents outside the loaded history, and jumping to them ------------
+
+    const QUOTED_PHOTO: &str = "business:4AB6DF47C7F56783E860";
+
+    /// A chat where the newest message quotes a photo `newer` messages further back.
+    fn vm_with_quoted_photo(newer: usize) -> (PostboxViewModel, ChatKey) {
+        let mut store = seeded_store();
+        store
+            .upsert_account(&Account {
+                provider: Provider::Whatsapp,
+                account_id: "business".into(),
+                label: "WhatsApp Business".into(),
+                state: "connected".into(),
+                sort_order: 3,
+                last_event_at: None,
+            })
+            .unwrap();
+        let key = ChatKey::new(Provider::Whatsapp, "business", "matt@s.whatsapp.net");
+        store
+            .upsert_chat(
+                &Chat {
+                    key: key.clone(),
+                    title: "Matt".into(),
+                    is_group: false,
+                    archived_local: false,
+                    archived_remote: false,
+                    pinned: false,
+                    unread_count: 0,
+                    last_msg_ts: "2026-12-27T10:00:00Z".into(),
+                    last_msg_preview: "Is something like this possible ?".into(),
+                    avatar_hash: None,
+                },
+                100,
+            )
+            .unwrap();
+        let message = |msg_id: String, ts: String, body: &str| Message {
+            chat: key.clone(),
+            sender_id: "matt".into(),
+            sender_name: "Matt".into(),
+            ts,
+            ..alice_message(&msg_id, body, None)
+        };
+        let mut batch = Vec::new();
+        for n in 0..30 {
+            let ts = format!("2026-11-24T10:{n:02}:00Z");
+            batch.push(message(format!("business:before-{n}"), ts, "before"));
+        }
+        let mut photo = message(QUOTED_PHOTO.into(), "2026-11-25T10:00:00Z".into(), "");
+        photo.media_kind = Some(postbox_core::MediaKind::Image);
+        photo.mime_type = Some("image/jpeg".into());
+        batch.push(photo);
+        for n in 0..newer {
+            let ts = format!("2026-12-01T{:02}:{:02}:00Z", n / 60, n % 60);
+            batch.push(message(format!("business:after-{n}"), ts, "after"));
+        }
+        let mut reply = message(
+            "business:reply".into(),
+            "2026-12-27T10:00:00Z".into(),
+            "> Sent image\nIs something like this possible ?",
+        );
+        reply.reply_to_id = Some("4AB6DF47C7F56783E860".into());
+        batch.push(reply);
+        store.upsert_messages_batch(&batch).unwrap();
+
+        let mut vm = PostboxViewModel::new(store, Keymap::postbox_defaults(), "0.1.0");
+        assert!(vm.select_chat_key(&key));
+        (vm, key)
+    }
+
+    /// Asserts that the photo is selected and that its own row is the pending scroll target.
+    fn assert_jumped_to_photo(vm: &mut PostboxViewModel) {
+        let selected = vm.selected_message().map(|m| m.msg_id.as_str());
+        assert_eq!(selected, Some(QUOTED_PHOTO));
+        assert!(!vm.take_scroll_to_latest_pending());
+        let row = vm.take_scroll_to_timeline_index_pending().unwrap();
+        match &vm.timeline_items()[row] {
+            TimelineItem::MessageRow { message, .. } => assert_eq!(message.msg_id, QUOTED_PHOTO),
+            other => panic!("expected the photo's row, got {other:?}"),
+        }
+        assert_eq!(vm.take_scroll_to_timeline_index_pending(), None);
+    }
+
+    #[test]
+    fn a_quoted_photo_outside_the_loaded_history_resolves_and_downloads() {
+        let (mut vm, key) = vm_with_quoted_photo(462);
+        assert_eq!(vm.messages().len(), MAX_MESSAGES_QUERY);
+        assert!(vm.messages().iter().all(|m| m.msg_id != QUOTED_PHOTO));
+
+        let quoted = vm.resolve_quoted_message("4AB6DF47C7F56783E860").unwrap();
+        assert_eq!(quoted.msg_id, QUOTED_PHOTO);
+        let media_id = vm.quoted_visual_media_id(quoted);
+        assert_eq!(media_id.as_deref(), Some(QUOTED_PHOTO));
+        let (sender, _) = vm.reply_preview_for("4AB6DF47C7F56783E860").unwrap();
+        assert_eq!(sender, "Matt");
+
+        let mut queued = false;
+        for cmd in vm.take_emitted_sync_commands() {
+            if let SyncCommand::DownloadChatMedia { chat, items } = cmd {
+                queued |= chat == key && items.iter().any(|i| i.msg_id == QUOTED_PHOTO);
+            }
+        }
+        assert!(queued, "opening the chat must download the quoted photo");
+
+        assert!(vm.select_chat_key(&alice_key()));
+        assert!(vm.quoted_messages().is_empty());
+    }
+
+    #[test]
+    fn jumping_to_an_old_quoted_photo_loads_history_and_targets_its_row() {
+        // More than the paging cap, so a later prepend must not unload the target again.
+        let (mut vm, key) = vm_with_quoted_photo(1_100);
+        assert!(vm.jump_to_quoted_message("4AB6DF47C7F56783E860", false));
+        assert!(vm.loaded_message_limit > MAX_HISTORY_MESSAGES);
+        assert_jumped_to_photo(&mut vm);
+
+        vm.apply_sync_event(SyncEvent::MessagesUpdated {
+            chat: key,
+            prepended: 5,
+            exhausted: false,
+        });
+        let selected = vm.selected_message().map(|m| m.msg_id.as_str());
+        assert_eq!(selected, Some(QUOTED_PHOTO));
+    }
+
+    #[test]
+    fn jumping_to_a_loaded_quoted_photo_keeps_the_history_limit() {
+        let (mut vm, _) = vm_with_quoted_photo(20);
+        assert!(vm.quoted_messages().is_empty());
+        assert!(vm.jump_to_quoted_message("4AB6DF47C7F56783E860", false));
+        assert_eq!(vm.loaded_message_limit, MAX_MESSAGES_QUERY);
+        assert_jumped_to_photo(&mut vm);
+    }
+
+    #[test]
+    fn jumping_to_an_unknown_quoted_message_says_so() {
+        let (mut vm, _) = vm_with_quoted_photo(20);
+        assert!(!vm.jump_to_quoted_message("", false));
+        assert!(!vm.jump_to_quoted_message("never-synced", false));
+        assert_eq!(
+            vm.status_notice(),
+            Some("Original message is older than loaded history")
+        );
+        assert_eq!(vm.take_scroll_to_timeline_index_pending(), None);
     }
 
     #[test]

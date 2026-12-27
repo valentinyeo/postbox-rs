@@ -800,7 +800,8 @@ impl PostboxShell {
             .vm
             .messages()
             .iter()
-            .filter(|m| self.vm.is_video_message_id(&m.msg_id))
+            .chain(self.vm.quoted_messages().values())
+            .filter(|m| crate::m6::is_video_message(m))
             .filter_map(|m| match self.vm.video_thumb_state(&m.chat, &m.msg_id) {
                 Some(crate::m6::VideoThumbState::Ready(thumb)) => {
                     Some((m.chat.id.clone(), m.msg_id.clone(), thumb.path.clone()))

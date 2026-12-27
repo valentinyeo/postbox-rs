@@ -1244,6 +1244,58 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    /// Finds the message a reply quotes. Bridges store ids as `account:id` but quote the bare id
+    /// (or the reverse), so both spellings are tried after the exact one.
+    pub fn find_quoted_message(
+        &self,
+        chat: &ChatKey,
+        reply_to_id: &str,
+    ) -> Result<Option<Message>, StoreError> {
+        if reply_to_id.is_empty() {
+            return Ok(None);
+        }
+        if let Some(found) = self.get_message(chat, reply_to_id)? {
+            return Ok(Some(found));
+        }
+        if !chat.account.is_empty() {
+            let prefix = format!("{}:", chat.account);
+            if !reply_to_id.starts_with(&prefix)
+                && let Some(found) = self.get_message(chat, &format!("{prefix}{reply_to_id}"))?
+            {
+                return Ok(Some(found));
+            }
+        }
+        match reply_to_id.split_once(':') {
+            Some((_, stripped)) if !stripped.is_empty() => self.get_message(chat, stripped),
+            _ => Ok(None),
+        }
+    }
+
+    /// How many messages of `chat_key` are as new as `target` or newer, `target` included: the
+    /// `list_messages` limit that just reaches it.
+    pub fn count_messages_from(
+        &self,
+        chat_key: &ChatKey,
+        target: &Message,
+    ) -> Result<usize, StoreError> {
+        let count: i64 = self.conn.query_row(
+            r#"
+            SELECT COUNT(*) FROM messages
+            WHERE provider = ?1 AND account_id = ?2 AND chat_id = ?3
+              AND (ts_key, msg_id) >= (?4, ?5)
+            "#,
+            params![
+                chat_key.provider.as_str(),
+                chat_key.account,
+                chat_key.id,
+                canonical_ts_sort_key(&target.ts),
+                target.msg_id,
+            ],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
     /// Replaces a local optimistic message (`msg_id == client_id`) with the confirmed Hub message,
     /// cleanly removing the old FTS5 entry.
     pub fn replace_optimistic_message(
@@ -2995,6 +3047,77 @@ mod tests {
         let older = store.list_messages(&chat, 10, Some(&cursor)).unwrap();
         let older_ids: Vec<&str> = older.iter().map(|m| m.msg_id.as_str()).collect();
         assert_eq!(older_ids, vec!["m_zero", "m_zero_frac", "m_quarter"]);
+    }
+
+    fn quoted_lookup_message(chat: &ChatKey, id: &str, ts: &str) -> Message {
+        Message {
+            chat: chat.clone(),
+            msg_id: id.into(),
+            sender_id: "u1".into(),
+            sender_name: "Matt".into(),
+            from_me: false,
+            ts: ts.into(),
+            body: id.into(),
+            reply_to_id: None,
+            reply_broadcast: false,
+            media_kind: None,
+            mime_type: None,
+            filename: None,
+            file_size: None,
+            reactions: vec![],
+            read_status: ReadStatus::None,
+            deleted: false,
+        }
+    }
+
+    #[test]
+    fn find_quoted_message_resolves_exact_prefixed_and_bare_ids() {
+        let mut store = Store::open_in_memory().unwrap();
+        let chat = ChatKey::new(Provider::Whatsapp, "business", "matt@s.whatsapp.net");
+        let other = ChatKey::new(Provider::Whatsapp, "business", "eve@s.whatsapp.net");
+        store
+            .upsert_messages_batch(&[
+                quoted_lookup_message(&chat, "business:4AB6", "2026-11-25T10:00:00Z"),
+                quoted_lookup_message(&chat, "BARE", "2026-11-25T10:01:00Z"),
+            ])
+            .unwrap();
+        let find = |chat: &ChatKey, id: &str| {
+            let found = store.find_quoted_message(chat, id).unwrap();
+            found.map(|m| m.msg_id)
+        };
+
+        assert_eq!(find(&chat, "BARE").as_deref(), Some("BARE"));
+        let prefixed = Some("business:4AB6");
+        assert_eq!(find(&chat, "business:4AB6").as_deref(), prefixed);
+        assert_eq!(find(&chat, "4AB6").as_deref(), prefixed);
+        assert_eq!(find(&chat, "business:BARE").as_deref(), Some("BARE"));
+        assert_eq!(find(&chat, ""), None);
+        assert_eq!(find(&chat, "business:"), None);
+        assert_eq!(find(&chat, "missing"), None);
+        assert_eq!(find(&other, "4AB6"), None);
+    }
+
+    #[test]
+    fn count_messages_from_is_the_limit_that_reaches_the_target() {
+        let mut store = Store::open_in_memory().unwrap();
+        let chat = ChatKey::new(Provider::Whatsapp, "business", "matt@s.whatsapp.net");
+        let other = ChatKey::new(Provider::Whatsapp, "business", "eve@s.whatsapp.net");
+        let target = quoted_lookup_message(&chat, "b", "2026-11-25T10:00:00Z");
+        store
+            .upsert_messages_batch(&[
+                quoted_lookup_message(&chat, "older", "2026-11-25T09:00:00Z"),
+                quoted_lookup_message(&chat, "a", "2026-11-25T10:00:00Z"),
+                target.clone(),
+                quoted_lookup_message(&chat, "c", "2026-11-25T10:00:00.5Z"),
+                quoted_lookup_message(&chat, "newest", "2026-12-27T10:00:00Z"),
+                quoted_lookup_message(&other, "elsewhere", "2026-12-27T10:00:00Z"),
+            ])
+            .unwrap();
+
+        let count = store.count_messages_from(&chat, &target).unwrap();
+        assert_eq!(count, 3);
+        let reached = store.list_messages(&chat, count, None).unwrap();
+        assert_eq!(reached[0].msg_id, "b");
     }
 
     #[test]

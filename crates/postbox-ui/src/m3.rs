@@ -394,8 +394,20 @@ impl PostboxViewModel {
             .into_iter()
             .collect();
         let hub_media_dir = self.m3.hub_media_dir();
+        let quoted_msgs: Vec<Message> = self
+            .quoted_messages
+            .values()
+            .filter(|m| m.chat == chat_key)
+            .cloned()
+            .collect();
         let mut seen_msg_ids = HashSet::new();
         let mut candidates = Vec::new();
+        self.collect_media_candidates_for_messages(
+            &chat_key,
+            &quoted_msgs,
+            &mut seen_msg_ids,
+            &mut candidates,
+        );
         self.collect_media_candidates_for_messages(
             &chat_key,
             &thread_msgs,
@@ -521,8 +533,15 @@ impl PostboxViewModel {
             .filter(|panel| panel.chat == chat.key)
             .map(|panel| panel.messages.clone())
             .unwrap_or_default();
+        let quoted_msgs: Vec<Message> = self.quoted_messages.values().cloned().collect();
         let mut seen_msg_ids = HashSet::new();
         let mut candidates = Vec::new();
+        self.collect_media_candidates_for_messages(
+            &chat.key,
+            &quoted_msgs,
+            &mut seen_msg_ids,
+            &mut candidates,
+        );
         self.collect_media_candidates_for_messages(
             &chat.key,
             &self.messages,

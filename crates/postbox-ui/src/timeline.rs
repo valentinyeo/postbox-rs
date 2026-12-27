@@ -127,8 +127,38 @@ fn truncate_reply_quote(snippet: &str) -> String {
     format!("{}…", snippet[..cut].trim_end())
 }
 
+/// Inline quote text bridges write when the quoted message is media without its caption.
+const MEDIA_QUOTE_PLACEHOLDERS: &[&str] = &[
+    "sent image",
+    "sent photo",
+    "sent video",
+    "sent gif",
+    "sent sticker",
+];
+
+fn is_media_quote_placeholder(text: &str) -> bool {
+    MEDIA_QUOTE_PLACEHOLDERS
+        .iter()
+        .any(|placeholder| text.eq_ignore_ascii_case(placeholder))
+}
+
+/// True for a parent snippet that carries a caption, not a placeholder or a bare media filename.
+fn is_real_caption(snippet: &str) -> bool {
+    const MEDIA_EXTENSIONS: &[&str] = &[
+        "jpg", "jpeg", "png", "gif", "webp", "heic", "mp4", "mov", "webm",
+    ];
+    let is_filename = snippet.rsplit_once('.').is_some_and(|(_, ext)| {
+        MEDIA_EXTENSIONS
+            .iter()
+            .any(|known| ext.eq_ignore_ascii_case(known))
+    });
+    let is_generic = snippet.eq_ignore_ascii_case("[media]") || is_media_quote_placeholder(snippet);
+    !is_filename && !is_generic
+}
+
 /// Resolves the sender and snippet a reply quote card shows. Prefers the inline `> quote`
-/// text when the parent is not loaded, and never falls back to a raw message id.
+/// text unless it only says `Sent image` and the parent has a real caption, and never falls
+/// back to a raw message id.
 pub fn resolve_reply_quote(
     parent: Option<(String, String)>,
     inline_quote: Option<String>,
@@ -144,7 +174,10 @@ pub fn resolve_reply_quote(
     let parent_snippet = parent
         .map(|(_, snippet)| snippet.trim().to_owned())
         .filter(|text| !text.is_empty());
+    let caption_hidden = inline.as_deref().is_some_and(is_media_quote_placeholder)
+        && parent_snippet.as_deref().is_some_and(is_real_caption);
     let snippet = inline
+        .filter(|_| !caption_hidden)
         .or(parent_snippet)
         .unwrap_or_else(|| "Original message".to_owned());
     ResolvedReplyQuote {
@@ -1230,5 +1263,19 @@ mod tests {
         assert_eq!(quote.snippet.chars().count(), 160);
         assert!(quote.snippet.ends_with('…'));
         assert!(quote.broadcast);
+    }
+
+    #[test]
+    fn resolve_reply_quote_shows_the_real_caption_over_a_media_placeholder() {
+        let snippet = |inline: &str, parent: &str| {
+            let parent = Some(("Matt".to_owned(), parent.to_owned()));
+            resolve_reply_quote(parent, Some(inline.to_owned()), false).snippet
+        };
+        assert_eq!(snippet("Sent image", "Kitchen plan"), "Kitchen plan");
+        assert_eq!(snippet("sent GIF", "Kitchen plan"), "Kitchen plan");
+        assert_eq!(snippet("Sent image", "[Media]"), "Sent image");
+        assert_eq!(snippet("Sent image", "IMG_0042.JPG"), "Sent image");
+        assert_eq!(snippet("Sent photo", "Sent image"), "Sent photo");
+        assert_eq!(snippet("Look at this", "Kitchen plan"), "Look at this");
     }
 }

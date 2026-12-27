@@ -9965,6 +9965,106 @@ mod desktop_tests {
         }
     }
 
+    /// PORU-94: the wheel scrolls the emoji grid from anywhere on the picker card, and the chat
+    /// behind the picker stays where it was.
+    #[gpui_kit::test]
+    fn emoji_picker_modal_mouse_wheel_scrolls_grid_without_scrolling_timeline(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::{ScrollDelta, point};
+
+        let mut ctx = seeded_launch_ctx();
+        let chat = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
+        let template = ctx.store.get_message(&chat, "m1").unwrap().unwrap();
+        for index in 1..60 {
+            let mut message = template.clone();
+            message.msg_id = format!("history-{index}");
+            message.ts = format!("2025-01-15T12:00:{index:02}Z");
+            message.body = format!("Message {index} behind the emoji picker");
+            ctx.store.upsert_message(&message).unwrap();
+        }
+        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+        cx.run_until_parked();
+        let open_picker = |window: &mut Window, cx: &mut App| {
+            shell.update(cx, |this, cx| {
+                assert!(this.vm.open_insert_emoji_picker());
+                this.sync_after_vm_change(window, cx);
+            });
+        };
+
+        // Park the chat mid-history, where a leaked wheel event could move it either way.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let timeline_state = shell.read(cx).timeline_state.clone();
+            timeline_state.update(cx, |state, cx| {
+                state.scroll_to_offset(
+                    gpui_kit::ListOffset {
+                        item_ix: 20,
+                        offset_in_item: px(5.0),
+                    },
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            open_picker(window, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let grid_y = |cx: &App| shell.read(cx).emoji_picker_scroll.offset().y;
+            let chat_top = |cx: &App| shell.read(cx).timeline_state.read(cx).logical_scroll_top();
+            let chat_before = chat_top(cx);
+            assert!(shell.read(cx).timeline_state.read(cx).is_scrolled_up());
+            let max_y = shell.read(cx).emoji_picker_scroll.max_offset().y;
+            assert!(max_y > px(160.0), "grid overflows by {max_y:?}");
+            assert_eq!(grid_y(cx), px(0.0));
+            let cell_top = window.find("emoji-cell-0").bounds().top();
+
+            let notch = ScrollDelta::Lines(point(0.0, -3.0));
+            window.scroll("emoji-picker-scroll", notch, cx);
+            window.render_frame(cx);
+            let after_lines = grid_y(cx);
+            assert!(after_lines < px(0.0));
+            assert!(window.find("emoji-cell-0").bounds().top() < cell_top);
+            assert_eq!(chat_top(cx), chat_before);
+
+            // Over the grid the card must not scroll it a second time; over the footer the card
+            // scrolls it instead. Both move by exactly the wheel distance.
+            let mut previous = after_lines;
+            for (id, distance) in [
+                ("emoji-picker-scroll", 40.0),
+                ("emoji-picker-footer", 120.0),
+            ] {
+                let delta = ScrollDelta::Pixels(point(px(0.0), px(-distance)));
+                window.scroll(id, delta, cx);
+                window.render_frame(cx);
+                let moved = f32::from(previous - grid_y(cx));
+                assert!((moved - distance).abs() < 1.5, "{id} moved {moved}px");
+                assert_eq!(chat_top(cx), chat_before, "{id}");
+                previous = grid_y(cx);
+            }
+
+            window.click("emoji-picker-close-btn", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("emoji-picker-overlay").is_none());
+            open_picker(window, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(shell.read(cx).emoji_picker_scroll.offset().y, px(0.0));
+        })
+        .unwrap();
+    }
+
     #[gpui_kit::test]
     fn composer_emoji_button_categories_selection_and_close_work(cx: &mut TestAppContext) {
         use postbox_media::emoji::{EmojiCategory, EmojiPickerMode};

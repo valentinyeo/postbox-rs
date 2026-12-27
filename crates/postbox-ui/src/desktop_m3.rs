@@ -19,6 +19,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::ObservedElement;
 use gpui_kit::base::SelectableText;
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::base::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -3095,6 +3096,24 @@ impl PostboxShell {
         )
     }
 
+    /// The wheel over the picker's search box, tabs or footer scrolls the emoji grid.
+    fn on_emoji_picker_card_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        let delta_y = event.delta.pixel_delta(window.line_height()).y;
+        let max_y = self.emoji_picker_scroll.max_offset().y;
+        let offset = self.emoji_picker_scroll.offset();
+        let next_y = (offset.y + delta_y).clamp(-max_y, px(0.0));
+        if next_y != offset.y {
+            self.emoji_picker_scroll.set_offset(point(offset.x, next_y));
+            cx.notify();
+        }
+    }
+
     /// Desktop emoji picker: search, nine category tabs, a scrolling 8-column grid and a
     /// preview of the selected emoji.
     pub(crate) fn render_emoji_picker_overlay(
@@ -3106,6 +3125,7 @@ impl PostboxShell {
     ) -> Option<AnyElement> {
         let Some(picker) = self.vm.emoji_picker() else {
             self.emoji_picker_scrolled_to.set(None);
+            self.emoji_picker_scroll.set_offset(Point::default());
             return None;
         };
         let catalog = EmojiCatalog::global();
@@ -3165,6 +3185,7 @@ impl PostboxShell {
             }
             rows.push(
                 div()
+                    .flex_shrink_0()
                     .pt_1()
                     .pb_0p5()
                     .text_size(px(TYPE_LABEL_PX))
@@ -3177,7 +3198,7 @@ impl PostboxShell {
                 if (row_start..row_end).contains(&picker.selected) {
                     selected_row = rows.len();
                 }
-                let mut row_el = div().flex().flex_row().gap_1();
+                let mut row_el = div().flex_shrink_0().flex().flex_row().gap_1();
                 for match_idx in row_start..row_end {
                     let selected = match_idx == picker.selected;
                     let cat_idx = picker.matches[match_idx];
@@ -3234,13 +3255,24 @@ impl PostboxShell {
         let grid = div()
             .id("emoji-picker-scroll")
             .test_support()
+            .w_full()
             .h(px(300.0))
+            .min_h_0()
+            .pr_2()
             .overflow_y_scroll()
             .track_scroll(&self.emoji_picker_scroll)
             .flex()
             .flex_col()
             .gap_1()
+            // The grid has already scrolled itself; the card must not scroll it again.
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .children(rows);
+        let grid = div()
+            .relative()
+            .w_full()
+            .h(px(300.0))
+            .child(grid)
+            .child(Scrollbar::vertical(&self.emoji_picker_scroll).mode(ScrollbarMode::Always));
 
         let preview = picker.selected_entry().map(|entry| {
             div()
@@ -3260,7 +3292,9 @@ impl PostboxShell {
             div()
                 .id("emoji-picker-overlay")
                 .test_support()
+                .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .track_focus(focus)
                 .key_context("PostboxEmojiPicker")
                 .absolute()
@@ -3277,7 +3311,7 @@ impl PostboxShell {
                     div()
                         .id("emoji-picker-card")
                         .test_support()
-                        .w(px(376.0))
+                        .w(px(388.0))
                         .p_3()
                         .rounded(px(RADIUS_MODAL_PX))
                         .bg(rgb(p.popover))
@@ -3288,6 +3322,7 @@ impl PostboxShell {
                         .flex_col()
                         .gap_2()
                         .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                        .on_scroll(cx.listener(Self::on_emoji_picker_card_scroll))
                         .child(
                             div()
                                 .flex()

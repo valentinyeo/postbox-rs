@@ -296,7 +296,7 @@ impl M6State {
     }
 }
 
-fn is_video_message(message: &Message) -> bool {
+pub(crate) fn is_video_message(message: &Message) -> bool {
     if let Some(kind) = message.media_kind
         && kind == postbox_core::MediaKind::Video
     {
@@ -325,6 +325,7 @@ impl PostboxViewModel {
     pub fn is_video_message_id(&self, msg_id: &str) -> bool {
         self.messages
             .iter()
+            .chain(self.quoted_messages.values())
             .find(|m| m.msg_id == msg_id)
             .is_some_and(is_video_message)
     }
@@ -397,13 +398,18 @@ impl PostboxViewModel {
         );
     }
 
-    /// Video messages in the active chat that still need a thumbnail extraction task.
+    /// Video messages in the active chat, quoted older ones included, that still need a
+    /// thumbnail extraction task.
     pub fn video_thumbnails_to_extract(&mut self) -> Vec<(ChatKey, String, PathBuf, String)> {
         let mut out = Vec::new();
-        for msg in self.messages.clone() {
-            if !is_video_message(&msg) {
-                continue;
-            }
+        let videos: Vec<Message> = self
+            .messages
+            .iter()
+            .chain(self.quoted_messages.values())
+            .filter(|m| is_video_message(m))
+            .cloned()
+            .collect();
+        for msg in videos {
             let pair = (msg.chat.clone(), msg.msg_id.clone());
             if self.m6.extraction_in_flight.contains(&pair)
                 || self.m6.thumbnails.contains_key(&pair)

@@ -23,6 +23,8 @@ pub enum PaletteCommand {
     SearchChats,
     ComposeMessage,
     ToggleSlackThreadsForAccount,
+    /// PORU-95: turns predicted reply drafts on or off.
+    TogglePredictedReplies,
     ShowShortcuts,
     VersionInfo,
     HubStatusInfo,
@@ -420,6 +422,8 @@ pub struct PaletteCatalogContext<'a> {
     /// Milestone 7: the second entry that appears once a restart is waiting, as in
     /// `main.zig:15705`.
     pub restart_label: Option<&'a str>,
+    /// PORU-95: predicted reply drafts are on.
+    pub predicted_replies_enabled: bool,
 }
 
 fn cmd_entry(
@@ -468,6 +472,16 @@ pub fn build_palette_items(ctx: &PaletteCatalogContext<'_>) -> Vec<PaletteEntry>
         ));
     }
 
+    let predicted_label = if ctx.predicted_replies_enabled {
+        "Predicted replies: On"
+    } else {
+        "Predicted replies: Off"
+    };
+    items.push(cmd_entry(
+        predicted_label,
+        None,
+        PaletteCommand::TogglePredictedReplies,
+    ));
     items.push(cmd_entry(
         "Keyboard shortcuts",
         Some("F1"),
@@ -1268,6 +1282,7 @@ mod tests {
             marked_messages_count: 0,
             update_label: "Check for updates now",
             restart_label: None,
+            predicted_replies_enabled: true,
         };
         let idle = build_palette_items(&ctx);
         assert!(
@@ -1320,6 +1335,7 @@ mod tests {
             marked_messages_count: 0,
             update_label: "Check for updates now",
             restart_label: None,
+            predicted_replies_enabled: true,
         };
         for label in [
             "Postbox v0.1.42",
@@ -1369,6 +1385,7 @@ mod tests {
             marked_messages_count: 0,
             update_label: "Check for updates now",
             restart_label: None,
+            predicted_replies_enabled: true,
         }
     }
 
@@ -1507,6 +1524,7 @@ mod tests {
             marked_messages_count: 0,
             update_label: "Check for updates now",
             restart_label: None,
+            predicted_replies_enabled: true,
         };
         let commands = build_palette_items(&ctx);
         let visible = vec![test_chat("c1", "Light Design", false)];

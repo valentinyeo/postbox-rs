@@ -1,6 +1,7 @@
 mod archive_undo;
 mod hibernate;
 mod keep_open_chat;
+mod predicted_reply;
 
 use crate::geometry::RowGeometry;
 use crate::m3::{ComposerTarget, M3State};
@@ -383,6 +384,8 @@ pub struct PostboxViewModel {
     pub(crate) m6: M6State,
     /// Milestone 7: deep links, the "Chat not found" card and the updater state.
     pub(crate) m7: crate::m7::M7State,
+    /// PORU-95: predicted reply drafts for unanswered chats.
+    predicted: predicted_reply::PredictedReplyState,
     /// Milestone 7: per-chat high-water mark so a replayed page never toasts twice.
     pub(crate) notification_gate: postbox_core::toast::NotificationGate,
     /// Milestone 7: set by the palette command, cleared by whoever starts the real check.
@@ -435,6 +438,9 @@ impl PostboxViewModel {
         let saved_dictation_lang = store
             .load_dictation_language()
             .unwrap_or(DictationLanguage::Automatic);
+        let predicted = predicted_reply::PredictedReplyState::new(
+            store.load_predicted_replies_enabled().unwrap_or(true),
+        );
         let m4 = M4State {
             playback_speed: saved_speed,
             played_keys: store.list_played_voice_keys().unwrap_or_default(),
@@ -511,6 +517,7 @@ impl PostboxViewModel {
             m5: M5State::default(),
             m6: M6State::default(),
             m7: crate::m7::M7State::default(),
+            predicted,
             notification_gate: postbox_core::toast::NotificationGate::new(),
             update_check_requested: false,
             update_restart_requested: false,
@@ -873,6 +880,23 @@ impl PostboxViewModel {
                 self.handle_transcript_formatted(chat, msg_id, sha256, formatted_text);
                 0
             }
+            SyncEvent::ReplyPredicted {
+                chat,
+                last_msg_id,
+                request_id,
+                draft,
+            } => {
+                self.handle_reply_predicted(chat, last_msg_id, request_id, draft);
+                0
+            }
+            SyncEvent::ReplyPredictFailed {
+                chat,
+                last_msg_id,
+                request_id,
+            } => {
+                self.handle_reply_predict_failed(chat, last_msg_id, request_id);
+                0
+            }
             SyncEvent::VoicePlaybackProgress {
                 chat,
                 msg_id,
@@ -1153,6 +1177,7 @@ impl PostboxViewModel {
             }
             next.truncate(end);
         }
+        self.note_composer_edit(&next);
         self.composer_text = next;
         self.persist_active_draft();
         let current = self.composer_text.clone();
@@ -1703,6 +1728,7 @@ impl PostboxViewModel {
         self.refresh_quoted_messages();
         self.trigger_open_chat_media_and_metadata();
         self.schedule_chat_transcriptions();
+        self.maybe_schedule_predicted_reply();
     }
 
     /// Looks up the parents of loaded replies that are not loaded themselves, so their quote
@@ -1764,6 +1790,9 @@ impl PostboxViewModel {
     }
 
     fn persist_active_draft(&mut self) {
+        if self.is_composer_showing_predicted_draft() {
+            return;
+        }
         let Some(chat_key) = self.selected_chat().map(|c| c.key.clone()) else {
             return;
         };
@@ -1790,6 +1819,7 @@ impl PostboxViewModel {
     }
 
     fn load_active_draft(&mut self) {
+        self.reset_predicted_draft_for_chat_open();
         let Some(chat_key) = self.selected_chat().map(|c| c.key.clone()) else {
             self.composer_text.clear();
             return;
@@ -2888,6 +2918,7 @@ impl PostboxViewModel {
                     return false;
                 }
                 self.composer_text.clear();
+                self.finish_predicted_draft_on_send();
                 self.reply_to_msg_id = None;
                 self.close_composer_popup();
                 self.drafts.remove(&chat_key);
@@ -2903,6 +2934,7 @@ impl PostboxViewModel {
             return false;
         }
         self.composer_text.clear();
+        self.finish_predicted_draft_on_send();
         self.reply_to_msg_id = None;
         self.close_composer_popup();
         self.drafts.remove(&chat_key);
@@ -3358,6 +3390,7 @@ impl PostboxViewModel {
             marked_messages_count: self.marked_voice_messages_count(),
             update_label: self.m7.update_label(),
             restart_label: self.m7.restart_label(),
+            predicted_replies_enabled: self.predicted_replies_enabled(),
         };
         let mut commands = build_palette_items(&catalog_ctx);
         commands.extend(self.hibernate_palette_commands());
@@ -3556,6 +3589,7 @@ impl PostboxViewModel {
                     });
                 }
             }
+            PaletteCommand::TogglePredictedReplies => self.toggle_predicted_replies(),
             PaletteCommand::VersionInfo => {
                 self.status_notice = Some(self.m7.version_label(&self.version));
             }
@@ -4251,6 +4285,9 @@ impl PostboxViewModel {
         if !self.bulk_selected.is_empty() {
             self.bulk_selected.clear();
             self.status_notice = Some("Selection cleared".into());
+            return;
+        }
+        if self.escape_predicted_draft() {
             return;
         }
         if self.chats.is_empty()

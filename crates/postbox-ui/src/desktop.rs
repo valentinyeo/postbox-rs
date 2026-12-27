@@ -2031,6 +2031,76 @@ impl PostboxShell {
         true
     }
 
+    /// One quiet line above a predicted reply: what the text is, another try, and a way out.
+    fn render_predicted_strip(
+        &self,
+        p: &ShadcnPalette,
+        ready: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let hover_bg = p.accent;
+        let button = |id: &'static str| {
+            div()
+                .id(id)
+                .test_support()
+                .flex_shrink_0()
+                .px_1p5()
+                .py_0p5()
+                .rounded_full()
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .hover(move |s| s.bg(rgb(hover_bg)))
+        };
+        let label = if ready {
+            "Predicted draft"
+        } else {
+            "Drafting reply..."
+        };
+        div()
+            .id("composer-predicted-strip")
+            .test_support()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .px_2p5()
+            .text_size(px(TYPE_LABEL_PX))
+            .text_color(rgb(p.muted_foreground))
+            .child(
+                div()
+                    .size(px(6.0))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(rgb(p.ring)),
+            )
+            .child(div().flex_1().min_w_0().truncate().child(label))
+            .when(ready, |strip| {
+                strip
+                    .child(
+                        button("composer-predicted-regen-btn")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.vm.regenerate_predicted_reply();
+                                this.vm.set_focus(FocusTarget::Composer);
+                                this.sync_after_vm_change(window, cx);
+                            }))
+                            .child(small_icon(IconName::RefreshCw)),
+                    )
+                    .child(
+                        button("composer-predicted-clear-btn")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.vm.dismiss_predicted_draft();
+                                this.vm.set_focus(FocusTarget::Composer);
+                                this.sync_after_vm_change(window, cx);
+                            }))
+                            .child("Esc clear"),
+                    )
+            })
+            .into_any_element()
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -5223,9 +5293,11 @@ impl Render for PostboxShell {
         // popups and the `+` menu anchor directly above it.
         let drop_accent = p.primary;
         let drop_background = p.accent;
+        let predicted_ready = self.vm.is_composer_showing_predicted_draft();
+        let predicted_strip = predicted_ready || self.vm.is_predicted_reply_loading();
         let composer_radius = composer_card_radius_px(
             !self.vm.staged_attachments().is_empty(),
-            self.vm.reply_preview_target().is_some(),
+            predicted_strip || self.vm.reply_preview_target().is_some(),
             self.vm.composer_text(),
         );
         let mut composer_section = div()
@@ -5254,13 +5326,18 @@ impl Render for PostboxShell {
             )
             .bg(rgb(p.card))
             .border_1()
-            .border_color(rgb(p.border))
+            .border_color(rgb(if predicted_ready { p.ring } else { p.border }))
             .shadow_lg()
             .px_2()
             .py_1p5()
             .flex()
             .flex_col()
             .gap_1p5();
+
+        if predicted_strip {
+            let strip = self.render_predicted_strip(&p, predicted_ready, cx);
+            composer_section = composer_section.child(strip);
+        }
 
         if let Some((sender, snippet)) = self.vm.reply_preview_target() {
             composer_section = composer_section.child(
@@ -16513,5 +16590,123 @@ mod desktop_tests {
             cx.opened_url().as_deref(),
             Some("https://click-blades-v0qnjz9h.myshopify.com")
         );
+    }
+
+    // --- PORU-95: predicted reply drafts -------------------------------------------------------
+
+    fn predict_requests(
+        shell: &Entity<PostboxShell>,
+        cx: &mut TestAppContext,
+    ) -> Vec<(ChatKey, String, u64)> {
+        cx.update(|cx| {
+            let commands = shell.update(cx, |this, _| this.vm.take_emitted_sync_commands());
+            commands
+                .into_iter()
+                .filter_map(|cmd| match cmd {
+                    SyncCommand::PredictReply {
+                        chat,
+                        last_msg_id,
+                        request_id,
+                        ..
+                    } => Some((chat, last_msg_id, request_id)),
+                    _ => None,
+                })
+                .collect()
+        })
+    }
+
+    /// Answers the pending request for the open chat with `draft`.
+    fn deliver_prediction(
+        cx: &mut TestAppContext,
+        handle: WindowHandle<Root>,
+        shell: &Entity<PostboxShell>,
+        draft: &str,
+    ) {
+        let (chat, last_msg_id, request_id) = predict_requests(shell, cx).pop().unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            let event = SyncEvent::ReplyPredicted {
+                chat,
+                last_msg_id,
+                request_id,
+                draft: draft.into(),
+            };
+            shell.update(cx, |this, cx| {
+                this.apply_sync_events(vec![event], window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn assert_prediction_shown(
+        cx: &mut TestAppContext,
+        handle: WindowHandle<Root>,
+        shell: &Entity<PostboxShell>,
+        draft: &str,
+    ) {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("composer-predicted-strip").is_some());
+            assert_eq!(composer_value(shell, cx), draft);
+            assert!(shell.read(cx).vm.is_composer_showing_predicted_draft());
+        })
+        .unwrap();
+    }
+
+    fn assert_prediction_gone(
+        cx: &mut TestAppContext,
+        handle: WindowHandle<Root>,
+        shell: &Entity<PostboxShell>,
+    ) {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("composer-predicted-strip").is_none());
+            assert_eq!(composer_value(shell, cx), "");
+        })
+        .unwrap();
+    }
+
+    fn open_predicting_shell(
+        cx: &mut TestAppContext,
+    ) -> (WindowHandle<Root>, Entity<PostboxShell>) {
+        let mut ctx = seeded_launch_ctx();
+        ctx.llm_format_key_available = true;
+        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+        cx.update_window(handle.into(), |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        click_and_settle(cx, handle, "chat-row-0");
+        (handle, shell)
+    }
+
+    #[gpui_kit::test]
+    fn predicted_draft_strip_regenerates_and_clears_by_click(cx: &mut TestAppContext) {
+        let (handle, shell) = open_predicting_shell(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("composer-predicted-strip").is_some());
+            assert!(window.try_find("composer-predicted-clear-btn").is_none());
+        })
+        .unwrap();
+        deliver_prediction(cx, handle, &shell, "Hi Alice");
+        assert_prediction_shown(cx, handle, &shell, "Hi Alice");
+
+        click_and_settle(cx, handle, "composer-predicted-regen-btn");
+        cx.update(|cx| assert_eq!(composer_value(&shell, cx), ""));
+        deliver_prediction(cx, handle, &shell, "Hey, all good?");
+        assert_prediction_shown(cx, handle, &shell, "Hey, all good?");
+
+        click_and_settle(cx, handle, "composer-predicted-clear-btn");
+        assert_prediction_gone(cx, handle, &shell);
+        assert!(predict_requests(&shell, cx).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn escape_in_the_composer_clears_the_predicted_draft(cx: &mut TestAppContext) {
+        let (handle, shell) = open_predicting_shell(cx);
+        deliver_prediction(cx, handle, &shell, "Hi Alice");
+        assert_prediction_shown(cx, handle, &shell, "Hi Alice");
+        press_and_settle(cx, handle, "escape");
+        assert_prediction_gone(cx, handle, &shell);
     }
 }

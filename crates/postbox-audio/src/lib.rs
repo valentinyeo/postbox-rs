@@ -6,6 +6,7 @@ pub mod dictation;
 pub mod format;
 pub mod ogg;
 pub mod player;
+pub mod predict;
 pub mod recorder;
 pub mod stretch;
 pub mod transcribe;
@@ -43,6 +44,9 @@ pub use ogg::{
     build_opus_tags, ogg_crc32, parse_ogg_opus,
 };
 pub use player::{PLAYBACK_POLL_INTERVAL, PlayerSnapshot, PlayerState, VoicePlayer};
+pub use predict::{
+    PredictError, ReplyPredictor, build_predict_system_prompt, build_predict_user_prompt,
+};
 pub use recorder::{
     MAX_RECORD_SAMPLES, MIN_RECORD_SAMPLES, RECORDING_POLL_INTERVAL, RECORDING_TICK_INTERVAL,
     RecordError, VoiceRecorder,

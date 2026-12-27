@@ -1142,6 +1142,8 @@ impl PostboxViewModel {
             .transcripts
             .insert(pair.clone(), TranscriptStatus::Ready(record));
         self.maybe_schedule_voice_summary(&pair.0, &pair.1);
+        // A voice note can only be answered once its words are known.
+        self.maybe_schedule_predicted_reply();
     }
 
     /// Requests a headline + bullets summary for a ready transcript of a voice note over 30

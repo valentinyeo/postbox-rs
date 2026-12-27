@@ -5,11 +5,13 @@
 use postbox_audio::{
     CohereDictationConfig, CohereDictationSession, CohereTranscribeClient, DictationError,
     FormatCache, FormatCacheKey, LiveDictationPhase, PLAYBACK_POLL_INTERVAL, PlayerState,
-    RECORDING_POLL_INTERVAL, RECORDING_TICK_INTERVAL, TranscriptFormatter, VoicePlayer,
-    VoiceRecorder, VoiceTranscribeTarget, write_formatted_txt_sidecar, write_transcript_sidecars,
+    RECORDING_POLL_INTERVAL, RECORDING_TICK_INTERVAL, ReplyPredictor, TranscriptFormatter,
+    VoicePlayer, VoiceRecorder, VoiceTranscribeTarget, write_formatted_txt_sidecar,
+    write_transcript_sidecars,
 };
 use postbox_core::ChatKey;
 use postbox_core::dictation::DictationLanguage;
+use postbox_core::predict::ReplyPredictContext;
 use postbox_core::voice::{PlaybackSpeed, TranscriptError, VoiceSpeakerContext};
 use postbox_platform::{
     ApiKeyOutcome, AudioBackend, FormatProviderConfig, NativePlatform,
@@ -486,6 +488,39 @@ pub fn spawn_format_task(
     });
 }
 
+/// Drafts a reply off the sync loop. Every request gets an answer, so the composer never keeps
+/// saying "Drafting reply..." after a failure or without a provider.
+pub fn spawn_predict_reply_task(
+    predictor: ReplyPredictor,
+    provider: Option<FormatProviderConfig>,
+    chat: ChatKey,
+    last_msg_id: String,
+    request_id: u64,
+    context: ReplyPredictContext,
+    event_tx: async_channel::Sender<SyncEvent>,
+) {
+    tokio::spawn(async move {
+        let draft = match provider {
+            Some(config) => predictor.predict_reply(&config, &context).await.ok(),
+            None => None,
+        };
+        let event = match draft {
+            Some(draft) => SyncEvent::ReplyPredicted {
+                chat,
+                last_msg_id,
+                request_id,
+                draft,
+            },
+            None => SyncEvent::ReplyPredictFailed {
+                chat,
+                last_msg_id,
+                request_id,
+            },
+        };
+        let _ = event_tx.send(event).await;
+    });
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LiveMgrCmd {
     Stop,
@@ -761,6 +796,7 @@ pub fn spawn_offline_audio_worker(
                     worker.event_tx.clone(),
                 );
                 let formatter = TranscriptFormatter::new();
+                let predictor = ReplyPredictor::new();
 
                 while let Ok(cmd) = worker.cmd_rx.recv().await {
                     match cmd {
@@ -877,6 +913,22 @@ pub fn spawn_offline_audio_worker(
                                 raw_text,
                                 speaker,
                                 local_path,
+                                worker.event_tx.clone(),
+                            );
+                        }
+                        SyncCommand::PredictReply {
+                            chat,
+                            last_msg_id,
+                            request_id,
+                            context,
+                        } => {
+                            spawn_predict_reply_task(
+                                predictor.clone(),
+                                format_provider.clone(),
+                                chat,
+                                last_msg_id,
+                                request_id,
+                                context,
                                 worker.event_tx.clone(),
                             );
                         }

@@ -5,7 +5,6 @@ pub mod voice;
 
 use postbox_core::archive::unix_seconds;
 use postbox_core::drafts::{MAX_DRAFTS, validate_draft_key, validate_draft_text};
-use postbox_core::predict::is_generic_media_placeholder;
 use postbox_core::views::{
     canonical_ts_sort_key, compare_account_view, compare_combined_inbox, normalize_timestamp,
 };
@@ -14,7 +13,7 @@ use postbox_core::{
     ThemeChoice, UiSettings, ViewTab,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 use thiserror::Error;
@@ -22,10 +21,7 @@ use thiserror::Error;
 pub use media::{FetchMarker, MediaCacheEntry, SETTING_EMOJI_RECENTS, gone_media_pair_key};
 pub use postbox_core::outbox::{OutboxKind, OutboxPhase, OutboxRecord};
 pub use state::{MAX_PINS, PendingArchiveRow};
-pub use voice::{
-    SETTING_DICTATION_LANGUAGE, SETTING_MICROPHONE, SETTING_PLAYBACK_SPEED,
-    SETTING_PREDICTED_REPLIES,
-};
+pub use voice::{SETTING_DICTATION_LANGUAGE, SETTING_MICROPHONE, SETTING_PLAYBACK_SPEED};
 
 pub const MEDIA_TTL_SECS: i64 = 14 * 24 * 60 * 60;
 pub const BUSY_TIMEOUT_MS: u64 = 5_000;
@@ -1391,51 +1387,6 @@ impl Store {
 
         messages.reverse();
         Ok(messages)
-    }
-
-    /// The user's own recent sent texts, newest first, from one chat or from all of them.
-    /// Voice notes, media placeholders, quoted text and repeats say nothing about writing style,
-    /// so they are skipped.
-    pub fn list_recent_sent_messages(
-        &self,
-        chat: Option<&ChatKey>,
-        limit: usize,
-    ) -> Result<Vec<String>, StoreError> {
-        let scope = if chat.is_some() {
-            "AND provider = ?2 AND account_id = ?3 AND chat_id = ?4"
-        } else {
-            ""
-        };
-        let sql = format!(
-            "SELECT body FROM messages \
-             WHERE from_me = 1 AND deleted = 0 AND TRIM(body) != '' \
-               AND COALESCE(media_type, '') NOT IN ('voice', 'audio') {scope} \
-             ORDER BY ts_key DESC, msg_id DESC \
-             LIMIT ?1"
-        );
-        // Filtering happens below, so read more rows than the caller wants.
-        let scan = i64::try_from(limit.saturating_mul(8)).unwrap_or(i64::MAX);
-        let mut stmt = self.conn.prepare(&sql)?;
-        let mut rows = match chat {
-            Some(key) => stmt.query(params![scan, key.provider.as_str(), key.account, key.id])?,
-            None => stmt.query(params![scan])?,
-        };
-        let mut seen = HashSet::new();
-        let mut samples = Vec::new();
-        while samples.len() < limit {
-            let Some(row) = rows.next()? else {
-                break;
-            };
-            let body: String = row.get(0)?;
-            let text = body.trim();
-            if text.starts_with("> ") || is_generic_media_placeholder(text) {
-                continue;
-            }
-            if seen.insert(text.to_owned()) {
-                samples.push(text.to_owned());
-            }
-        }
-        Ok(samples)
     }
 
     pub fn search_messages_fts(
@@ -3921,64 +3872,5 @@ mod tests {
             .unwrap();
         let cleared = store.list_extra_media_for_chat(&chat_a).unwrap();
         assert!(cleared.is_empty());
-    }
-
-    #[test]
-    fn recent_sent_messages_are_clean_unique_and_scoped() {
-        let mut store = Store::open_in_memory().unwrap();
-        let ada = ChatKey::new(Provider::Whatsapp, "main", "ada@s.whatsapp.net");
-        let bob = ChatKey::new(Provider::Slack, "T1", "C-bob");
-        let rows = [
-            (&ada, "a1", true, "passt, bis gleich", false),
-            (&ada, "a2", false, "from Ada", false),
-            (&ada, "a3", true, "Sent image", false),
-            (&ada, "a4", true, "> quoted", false),
-            (&ada, "a5", true, "passt, bis gleich", false),
-            (&ada, "a6", true, "taken back", true),
-            (&ada, "a7", true, "  ", false),
-            (&ada, "a8", true, "ok mach ich", false),
-            (&bob, "b1", true, "shipping today", false),
-        ];
-        for (idx, (chat, msg_id, from_me, body, deleted)) in rows.into_iter().enumerate() {
-            store
-                .upsert_message(&Message {
-                    chat: chat.clone(),
-                    msg_id: msg_id.into(),
-                    sender_id: "s".into(),
-                    sender_name: "S".into(),
-                    from_me,
-                    ts: format!("2025-01-15T12:00:{idx:02}Z"),
-                    body: body.into(),
-                    reply_to_id: None,
-                    reply_broadcast: false,
-                    media_kind: None,
-                    mime_type: None,
-                    filename: None,
-                    file_size: None,
-                    reactions: vec![],
-                    read_status: ReadStatus::Read,
-                    deleted,
-                })
-                .unwrap();
-        }
-        assert_eq!(
-            store.list_recent_sent_messages(Some(&ada), 12).unwrap(),
-            ["ok mach ich", "passt, bis gleich"]
-        );
-        assert_eq!(
-            store.list_recent_sent_messages(None, 2).unwrap(),
-            ["shipping today", "ok mach ich"]
-        );
-        assert!(store.list_recent_sent_messages(None, 0).unwrap().is_empty());
-    }
-
-    #[test]
-    fn predicted_replies_default_on_and_persist() {
-        let store = Store::open_in_memory().unwrap();
-        assert!(store.load_predicted_replies_enabled().unwrap());
-        store.save_predicted_replies_enabled(false).unwrap();
-        assert!(!store.load_predicted_replies_enabled().unwrap());
-        store.save_predicted_replies_enabled(true).unwrap();
-        assert!(store.load_predicted_replies_enabled().unwrap());
     }
 }

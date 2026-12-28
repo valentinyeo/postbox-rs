@@ -1,5 +1,4 @@
 use postbox_core::ChatKey;
-use postbox_core::predict::ReplyPredictContext;
 use postbox_core::voice::VoiceSpeakerContext;
 
 /// Live Hub connection/setup status surfaced in the zero-toolbar empty state (`hub-status-card`),
@@ -222,13 +221,6 @@ pub enum SyncCommand {
         speaker: VoiceSpeakerContext,
         local_path: Option<PathBuf>,
     },
-    /// PORU-95: draft a reply to `last_msg_id`, the newest incoming message of `chat`.
-    PredictReply {
-        chat: ChatKey,
-        last_msg_id: String,
-        request_id: u64,
-        context: ReplyPredictContext,
-    },
     VoicePlay {
         chat: ChatKey,
         msg_id: String,
@@ -374,17 +366,6 @@ pub enum SyncEvent {
         msg_id: String,
         sha256: String,
         formatted_text: String,
-    },
-    ReplyPredicted {
-        chat: ChatKey,
-        last_msg_id: String,
-        request_id: u64,
-        draft: String,
-    },
-    ReplyPredictFailed {
-        chat: ChatKey,
-        last_msg_id: String,
-        request_id: u64,
     },
     VoicePlaybackProgress {
         chat: ChatKey,

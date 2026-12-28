@@ -10,8 +10,6 @@ use std::collections::{HashMap, HashSet};
 pub const SETTING_PLAYBACK_SPEED: &str = "audio.playback_speed";
 pub const SETTING_MICROPHONE: &str = "audio.microphone";
 pub const SETTING_DICTATION_LANGUAGE: &str = "audio.dictation_language";
-/// PORU-95: `"1"` or `"0"`; a missing row means predicted replies are on.
-pub const SETTING_PREDICTED_REPLIES: &str = "predicted_replies_enabled";
 
 impl Store {
     /// Marks a voice message as played, maintaining a 2048-entry FIFO ring cap.
@@ -274,29 +272,6 @@ impl Store {
             ON CONFLICT(key) DO UPDATE SET value = excluded.value
             "#,
             params![SETTING_PLAYBACK_SPEED, speed.percent().to_string()],
-        )?;
-        Ok(())
-    }
-
-    pub fn load_predicted_replies_enabled(&self) -> Result<bool, StoreError> {
-        let raw: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT value FROM settings WHERE key = ?1",
-                params![SETTING_PREDICTED_REPLIES],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(raw.as_deref() != Some("0"))
-    }
-
-    pub fn save_predicted_replies_enabled(&self, enabled: bool) -> Result<(), StoreError> {
-        self.conn.execute(
-            r#"
-            INSERT INTO settings (key, value) VALUES (?1, ?2)
-            ON CONFLICT(key) DO UPDATE SET value = excluded.value
-            "#,
-            params![SETTING_PREDICTED_REPLIES, if enabled { "1" } else { "0" }],
         )?;
         Ok(())
     }

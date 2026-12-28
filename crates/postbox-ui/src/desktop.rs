@@ -15264,6 +15264,7 @@ mod desktop_tests {
                     emoji: ":rocket:".into(),
                     count: 2,
                     from_me: false,
+                    senders: vec!["Paul Belaj".into(), "Markus Dallapiazza".into()],
                 }],
                 read_status: ReadStatus::None,
                 deleted: false,
@@ -15444,6 +15445,34 @@ mod desktop_tests {
         .unwrap();
     }
 
+    #[gpui_kit::test]
+    fn hovering_a_reaction_chip_lists_who_reacted(cx: &mut TestAppContext) {
+        let (ctx, channel, _dm) = slack_message_launch_ctx();
+        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                this.vm.select_chat_key(&channel);
+                this.sync_after_vm_change(window, cx);
+            });
+            window.render_frame(cx);
+            window.hover("msg-react-1-0", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("reaction-tooltip").is_none());
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.background_executor
+            .advance_clock(std::time::Duration::from_millis(150));
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // Two 16px name lines plus the card's padding: neither name wrapped.
+            let (_, _, height) = edges(window, "reaction-tooltip");
+            assert!(height < 56.0, "the tooltip is {height}px tall");
+        })
+        .unwrap();
+    }
+
     /// One Slack message in the geometry fixture below.
     #[allow(clippy::too_many_arguments)]
     fn slack_grid_message(
@@ -15508,6 +15537,7 @@ mod desktop_tests {
                     emoji: ":rocket:".into(),
                     count: 2,
                     from_me: false,
+                    senders: Vec::new(),
                 }],
             ))
             .unwrap();

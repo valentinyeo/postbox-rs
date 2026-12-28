@@ -411,7 +411,8 @@ fn reaction_picker_chips_wa_double_click_shortcodes_mentions_lightbox_unfurl_and
         vec![Reaction {
             emoji: "🔥".into(),
             count: 1,
-            from_me: true
+            from_me: true,
+            senders: vec!["You".into()],
         }]
     );
     // Simulate HTTP 409 unknown delivery -> keeps chip, clears pending, exact notice
@@ -790,11 +791,13 @@ fn m3_regression_slack_thread_panel_immediate_reaction_and_terminal_rollback() {
             emoji: "😂".into(),
             count: 2,
             from_me: false,
+            senders: Vec::new(),
         },
         Reaction {
             emoji: "❤️".into(),
             count: 1,
             from_me: true,
+            senders: vec!["You".into()],
         },
     ];
     // Slack: clicking someone else's 😂 adds you to it and keeps your ❤️.
@@ -803,11 +806,13 @@ fn m3_regression_slack_thread_panel_immediate_reaction_and_terminal_rollback() {
             emoji: "😂".into(),
             count: 3,
             from_me: true,
+            senders: vec!["You".into()],
         },
         Reaction {
             emoji: "❤️".into(),
             count: 1,
             from_me: true,
+            senders: vec!["You".into()],
         },
     ];
 
@@ -1029,6 +1034,7 @@ fn m3_regression_b1_interleaved_messages_updated_confirmed_and_409_preserve_thre
         emoji: "😂".into(),
         count: 1,
         from_me: false,
+        senders: Vec::new(),
     }];
     store.upsert_message(&root).unwrap();
     store.upsert_message(&reply).unwrap();
@@ -1044,11 +1050,13 @@ fn m3_regression_b1_interleaved_messages_updated_confirmed_and_409_preserve_thre
             emoji: "😂".into(),
             count: 1,
             from_me: false,
+            senders: Vec::new(),
         },
         Reaction {
             emoji: "🔥".into(),
             count: 1,
             from_me: true,
+            senders: vec!["You".into()],
         },
     ];
     assert_thread_reaction_consistent(&vm, &chat.key, "m_reply", &expected_reply, "optimistic");
@@ -1089,6 +1097,7 @@ fn m3_regression_b1_interleaved_messages_updated_confirmed_and_409_preserve_thre
         emoji: "👍".into(),
         count: 1,
         from_me: true,
+        senders: vec!["You".into()],
     }];
     assert_thread_reaction_consistent(&vm, &chat.key, "m_root", &expected_root, "409 optimistic");
 
@@ -1148,6 +1157,7 @@ fn m3_regression_b1_interleaved_messages_updated_during_retry_backoff_preserves_
         emoji: "😂".into(),
         count: 1,
         from_me: false,
+        senders: Vec::new(),
     }];
     store.upsert_message(&root).unwrap();
     store.upsert_message(&reply).unwrap();
@@ -1162,6 +1172,7 @@ fn m3_regression_b1_interleaved_messages_updated_during_retry_backoff_preserves_
         emoji: "😂".into(),
         count: 2,
         from_me: true,
+        senders: vec!["You".into()],
     }];
     assert_thread_reaction_consistent(&vm, &chat.key, "m_reply", &expected, "chip click");
 
@@ -1250,6 +1261,7 @@ fn m3_regression_b1_cross_chat_settlement_after_interleaved_messages_updated_per
         emoji: "😂".into(),
         count: 1,
         from_me: false,
+        senders: Vec::new(),
     }];
     let mut m2 = mk_media_msg(
         &chat_s.key,
@@ -1263,6 +1275,7 @@ fn m3_regression_b1_cross_chat_settlement_after_interleaved_messages_updated_per
         emoji: "❤️".into(),
         count: 1,
         from_me: false,
+        senders: Vec::new(),
     }];
     let mut m3 = mk_media_msg(
         &chat_s.key,
@@ -1276,6 +1289,7 @@ fn m3_regression_b1_cross_chat_settlement_after_interleaved_messages_updated_per
         emoji: "😂".into(),
         count: 1,
         from_me: false,
+        senders: Vec::new(),
     }];
     let w1 = mk_media_msg(
         &chat_w.key,
@@ -1312,6 +1326,7 @@ fn m3_regression_b1_cross_chat_settlement_after_interleaved_messages_updated_per
         emoji: "😂".into(),
         count: 2,
         from_me: true,
+        senders: vec!["You".into()],
     }];
     vm.store_mut().upsert_message(&m3_hub_updated).unwrap();
     vm.apply_sync_event(SyncEvent::MessagesUpdated {
@@ -1330,11 +1345,13 @@ fn m3_regression_b1_cross_chat_settlement_after_interleaved_messages_updated_per
             emoji: "😂".into(),
             count: 1,
             from_me: false,
+            senders: Vec::new(),
         },
         Reaction {
             emoji: "🔥".into(),
             count: 1,
             from_me: true,
+            senders: vec!["You".into()],
         },
     ];
     let expected_m2 = vec![
@@ -1342,17 +1359,20 @@ fn m3_regression_b1_cross_chat_settlement_after_interleaved_messages_updated_per
             emoji: "❤️".into(),
             count: 1,
             from_me: false,
+            senders: Vec::new(),
         },
         Reaction {
             emoji: "👍".into(),
             count: 1,
             from_me: true,
+            senders: vec!["You".into()],
         },
     ];
     let expected_m3 = vec![Reaction {
         emoji: "😂".into(),
         count: 2,
         from_me: true,
+        senders: vec!["You".into()],
     }];
 
     assert_eq!(
@@ -1423,11 +1443,13 @@ fn m3_regression_o1_superseding_chip_click_with_ctrl_r_uses_baseline_without_cou
             emoji: "😂".into(),
             count: 2,
             from_me: false,
+            senders: Vec::new(),
         },
         Reaction {
             emoji: "❤️".into(),
             count: 1,
             from_me: true,
+            senders: vec!["You".into()],
         },
     ];
     let root = mk_media_msg(
@@ -1461,6 +1483,7 @@ fn m3_regression_o1_superseding_chip_click_with_ctrl_r_uses_baseline_without_cou
         emoji: "😂".into(),
         count: 3,
         from_me: true,
+        senders: vec!["You".into()],
     }];
     assert_thread_reaction_consistent(&vm, &chat.key, "m_reply", &after_chip, "after chip click");
 
@@ -1495,11 +1518,13 @@ fn m3_regression_o1_superseding_chip_click_with_ctrl_r_uses_baseline_without_cou
             emoji: "😂".into(),
             count: 2,
             from_me: false,
+            senders: Vec::new(),
         },
         Reaction {
             emoji: "🔥".into(),
             count: 1,
             from_me: true,
+            senders: vec!["You".into()],
         },
     ];
     assert_thread_reaction_consistent(
@@ -2497,6 +2522,11 @@ fn chip(emoji: &str, count: u32, from_me: bool) -> Reaction {
         emoji: emoji.into(),
         count,
         from_me,
+        senders: if from_me {
+            vec!["You".into()]
+        } else {
+            Vec::new()
+        },
     }
 }
 

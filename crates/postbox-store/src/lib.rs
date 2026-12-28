@@ -2428,6 +2428,7 @@ mod tests {
                 emoji: "👍".into(),
                 count: 2,
                 from_me: true,
+                senders: vec!["You".into()],
             }],
             read_status: ReadStatus::Delivered,
             deleted: false,
@@ -3698,6 +3699,7 @@ mod tests {
             emoji: "👍".into(),
             count: 1,
             from_me: true,
+            senders: vec!["You".into()],
         }];
         assert!(
             store
@@ -3707,6 +3709,10 @@ mod tests {
         let listed = store.list_messages(&chat_a, 10, None).unwrap();
         assert_eq!(listed[0].file_size, Some(104_857_601));
         assert_eq!(listed[0].reactions, reactions);
+        // Rows saved before reactor names were kept still load.
+        let old_json = r#"[{"emoji":"👍","count":2,"from_me":true}]"#;
+        let old: Vec<Reaction> = serde_json::from_str(old_json).unwrap();
+        assert!(old[0].senders.is_empty());
 
         // list_recent_chats_within_days (including Slack space-separated timestamps at exact cutoff)
         let chat_slack_space = ChatKey::new(Provider::Slack, "T1", "slack:T1:C999");

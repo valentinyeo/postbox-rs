@@ -795,6 +795,7 @@ fn t3_10_slack_custom_emoji_and_optimistic_reaction_with_409() {
         emoji: ":shipit:".into(),
         count: 1,
         from_me: true,
+        senders: vec!["You".into()],
     });
     ws.store.upsert_message(&m1).unwrap();
 

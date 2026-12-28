@@ -600,6 +600,7 @@ fn read_status_as_str(status: ReadStatus) -> &'static str {
         ReadStatus::Sent => "sent",
         ReadStatus::Delivered => "delivered",
         ReadStatus::Read => "read",
+        ReadStatus::Played => "played",
         ReadStatus::Failed => "failed",
     }
 }

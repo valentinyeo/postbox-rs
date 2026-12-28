@@ -237,6 +237,8 @@ pub enum ReadStatus {
     Sent,
     Delivered,
     Read,
+    /// The recipient listened to this outgoing voice message.
+    Played,
     Failed,
 }
 
@@ -248,6 +250,7 @@ impl ReadStatus {
             Self::Sent => "sent",
             Self::Delivered => "delivered",
             Self::Read => "read",
+            Self::Played => "played",
             Self::Failed => "failed",
         }
     }
@@ -258,6 +261,7 @@ impl ReadStatus {
             "sent" => Self::Sent,
             "delivered" => Self::Delivered,
             "read" => Self::Read,
+            "played" => Self::Played,
             "failed" => Self::Failed,
             _ => Self::None,
         }
@@ -653,6 +657,7 @@ mod tests {
             ReadStatus::Sent,
             ReadStatus::Delivered,
             ReadStatus::Read,
+            ReadStatus::Played,
             ReadStatus::Failed,
         ] {
             assert_eq!(ReadStatus::parse(status.as_str()), status);

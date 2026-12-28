@@ -321,6 +321,26 @@ mod tests {
         );
         assert_eq!(msgs[2].delivered_count, 1000);
         assert_eq!(msgs[2].read_by_count, 0);
+        assert_eq!(msgs[2].played_by_count, 0);
+
+        // PlayedBy marks a voice message the recipient listened to; 0 falls back to ReadBy.
+        for (played_json, count, status) in [
+            (r#""PlayedBy":1"#, 1, postbox_core::ReadStatus::Played),
+            (r#""played_by_count":1"#, 1, postbox_core::ReadStatus::Played),
+            (r#""PlayedBy":0"#, 0, postbox_core::ReadStatus::Read),
+            (r#""PlayedBy":9999"#, 1000, postbox_core::ReadStatus::Played),
+            (r#""PlayedBy":-5"#, 0, postbox_core::ReadStatus::Read),
+        ] {
+            let raw = format!(
+                r#"[{{"MsgID":"v1","ChatJID":"p:1@s.whatsapp.net","FromMe":true,
+                "Timestamp":"2026-11-26T10:00:00Z","MediaType":"ptt",
+                "DeliveredTo":1,"ReadBy":1,{played_json}}}]"#
+            );
+            let voice = normalize_messages(&raw, "p:1@s.whatsapp.net").unwrap();
+            assert_eq!(voice[0].played_by_count, count, "{played_json}");
+            let core = voice[0].to_core_message(&chat_key, false);
+            assert_eq!(core.read_status, status, "{played_json}");
+        }
 
         // Real Hub kind / group / channel detection + Telegram Saved Messages title.
         let chats = normalize_chats(

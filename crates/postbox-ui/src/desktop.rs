@@ -3162,10 +3162,12 @@ impl PostboxShell {
 
                 let mut meta_row = meta_row;
                 if *read_ticks != ReadTickDisplay::None {
-                    let tick_color = if *read_ticks == ReadTickDisplay::DoubleRead {
-                        p.ring
-                    } else {
-                        bubble_meta
+                    let tick_color = match *read_ticks {
+                        ReadTickDisplay::DoublePlayed => p.link_color(p.bubble_outgoing),
+                        ReadTickDisplay::DoubleRead => p.ring,
+                        ReadTickDisplay::None
+                        | ReadTickDisplay::SingleMuted
+                        | ReadTickDisplay::DoubleMuted => bubble_meta,
                     };
                     let tick_icon = if *read_ticks == ReadTickDisplay::SingleMuted {
                         gpui_kit::assets::IconName::Check
@@ -11235,6 +11237,91 @@ mod desktop_tests {
                 Some("Play voice note")
             );
             assert!(window.try_find(format!("msg-body-{p_ix}")).is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn m4_listened_badge_marks_only_heard_own_voice_notes_in_a_group(cx: &mut TestAppContext) {
+        let mut ctx = seeded_launch_ctx();
+        let alice_key = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
+        let notes = [
+            ("v_incoming", false, ReadStatus::None),
+            ("v_heard", true, ReadStatus::Played),
+            ("v_unheard", true, ReadStatus::Read),
+        ];
+        for (n, (id, from_me, read_status)) in notes.into_iter().enumerate() {
+            let sender = if from_me { "me" } else { "alice" };
+            ctx.store
+                .upsert_message(&Message {
+                    chat: alice_key.clone(),
+                    msg_id: id.into(),
+                    sender_id: sender.into(),
+                    sender_name: sender.into(),
+                    from_me,
+                    ts: format!("2026-12-04T10:0{n}:00Z"),
+                    body: String::new(),
+                    reply_to_id: None,
+                    reply_broadcast: false,
+                    media_kind: Some(postbox_core::MediaKind::Voice),
+                    mime_type: Some("audio/ogg".into()),
+                    filename: None,
+                    file_size: Some(1024),
+                    reactions: vec![],
+                    read_status,
+                    deleted: false,
+                })
+                .unwrap();
+            // Played on this PC too: that must never pass for the recipient listening.
+            ctx.store.mark_voice_played(&alice_key, id, 1).unwrap();
+        }
+
+        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+        cx.run_until_parked();
+        let rows = cx.update(|cx| {
+            let vm = &shell.read(cx).vm;
+            notes.map(|(id, _, _)| {
+                vm.timeline_items()
+                    .iter()
+                    .enumerate()
+                    .find_map(|(ix, item)| match item {
+                        TimelineItem::MessageRow {
+                            message,
+                            grouped_with_prev,
+                            grouped_with_next,
+                            ..
+                        } if message.msg_id == id => {
+                            Some((ix, *grouped_with_prev, *grouped_with_next))
+                        }
+                        _ => None,
+                    })
+                    .unwrap()
+            })
+        });
+        let [(incoming_ix, ..), (heard_ix, _, heard_next), (unheard_ix, unheard_prev, _)] = rows;
+        assert!(heard_next && unheard_prev, "own notes are grouped");
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            for (ix, listened, played) in [
+                (incoming_ix, false, true),
+                (heard_ix, true, false),
+                (unheard_ix, false, false),
+            ] {
+                assert!(window.try_find(format!("msg-voice-{ix}")).is_some());
+                let badge = window.try_find(format!("msg-voice-listened-{ix}"));
+                assert_eq!(badge.is_some(), listened, "listened badge on row {ix}");
+                let local = window.try_find(format!("msg-voice-played-{ix}"));
+                assert_eq!(local.is_some(), played, "played check on row {ix}");
+            }
+
+            let bounds = |part: &str| {
+                let id = format!("msg-voice-{part}-{heard_ix}");
+                window.find(id).bounds()
+            };
+            let (clock, badge, speed) = (bounds("clock"), bounds("listened"), bounds("speed"));
+            assert!(clock.right() <= badge.left(), "badge covers the clock");
+            assert!(badge.right() <= speed.left(), "badge covers the speed chip");
         })
         .unwrap();
     }

@@ -245,6 +245,7 @@ pub enum ReceiptTick {
     Sent,
     Delivered,
     Read,
+    Played,
 }
 
 impl ReceiptTick {
@@ -252,7 +253,7 @@ impl ReceiptTick {
         match self {
             Self::None => 0,
             Self::Sent => 1,
-            Self::Delivered | Self::Read => 2,
+            Self::Delivered | Self::Read | Self::Played => 2,
         }
     }
 
@@ -262,11 +263,12 @@ impl ReceiptTick {
             Self::Sent => ReadStatus::Sent,
             Self::Delivered => ReadStatus::Delivered,
             Self::Read => ReadStatus::Read,
+            Self::Played => ReadStatus::Played,
         }
     }
 }
 
-/// Exact port of `read_receipt.zig:3-48`.
+/// Exact port of `read_receipt.zig:3-48`: [`compute_tick_with_played`] without played receipts.
 pub fn compute_tick(
     cap: ReceiptCapability,
     from_me: bool,
@@ -274,6 +276,20 @@ pub fn compute_tick(
     revoked: bool,
     delivered: i64,
     read_by: i64,
+) -> ReceiptTick {
+    compute_tick_with_played(cap, from_me, sent, revoked, delivered, read_by, 0)
+}
+
+/// Receipt tick for an own message. A played receipt outranks read; a group counts as played only
+/// once everyone it was delivered to has listened.
+pub fn compute_tick_with_played(
+    cap: ReceiptCapability,
+    from_me: bool,
+    sent: bool,
+    revoked: bool,
+    delivered: i64,
+    read_by: i64,
+    played_by: i64,
 ) -> ReceiptTick {
     if !from_me || !sent || revoked {
         return ReceiptTick::None;
@@ -283,7 +299,9 @@ pub fn compute_tick(
         | ReceiptCapability::TelegramDm
         | ReceiptCapability::SignalDm
         | ReceiptCapability::Sms => {
-            if read_by >= 1 {
+            if played_by >= 1 {
+                ReceiptTick::Played
+            } else if read_by >= 1 {
                 ReceiptTick::Read
             } else if delivered >= 1 {
                 ReceiptTick::Delivered
@@ -292,7 +310,9 @@ pub fn compute_tick(
             }
         }
         ReceiptCapability::WhatsappGroup => {
-            if read_by >= 1 && read_by >= delivered {
+            if played_by >= 1 && played_by >= delivered {
+                ReceiptTick::Played
+            } else if read_by >= 1 && read_by >= delivered {
                 ReceiptTick::Read
             } else if delivered >= 1 {
                 ReceiptTick::Delivered
@@ -385,6 +405,52 @@ mod tests {
         );
         assert_eq!(upgrade_read_by(true, 0), 1);
         assert_eq!(upgrade_read_by(false, 0), 0);
+    }
+
+    #[test]
+    fn played_receipts_outrank_read_in_dms_and_need_everyone_in_groups() {
+        for cap in [
+            ReceiptCapability::WhatsappDm,
+            ReceiptCapability::TelegramDm,
+            ReceiptCapability::SignalDm,
+            ReceiptCapability::Sms,
+        ] {
+            let own = |d, r, p| compute_tick_with_played(cap, true, true, false, d, r, p);
+            assert_eq!(own(1, 1, 1), ReceiptTick::Played);
+            assert_eq!(own(1, 0, 1), ReceiptTick::Played);
+            assert_eq!(own(0, 0, 1), ReceiptTick::Played);
+            assert_eq!(own(1, 1, 0), ReceiptTick::Read);
+            assert_eq!(own(1, 0, 0), ReceiptTick::Delivered);
+            assert_eq!(own(0, 0, 0), ReceiptTick::Sent);
+        }
+
+        let group = ReceiptCapability::WhatsappGroup;
+        let own = |d, r, p| compute_tick_with_played(group, true, true, false, d, r, p);
+        assert_eq!(own(3, 3, 3), ReceiptTick::Played);
+        assert_eq!(own(3, 3, 2), ReceiptTick::Read);
+        assert_eq!(own(3, 2, 2), ReceiptTick::Delivered);
+        assert_eq!(own(3, 3, 0), ReceiptTick::Read);
+        assert_eq!(own(3, 0, 0), ReceiptTick::Delivered);
+        assert_eq!(own(0, 0, 0), ReceiptTick::Sent);
+
+        for cap in [
+            ReceiptCapability::Slack,
+            ReceiptCapability::Telegram,
+            ReceiptCapability::Signal,
+        ] {
+            let tick = compute_tick_with_played(cap, true, true, false, 1, 1, 1);
+            assert_eq!(tick, ReceiptTick::None);
+        }
+
+        // Incoming and revoked messages never carry a receipt.
+        let dm = ReceiptCapability::WhatsappDm;
+        let incoming = compute_tick_with_played(dm, false, true, false, 1, 1, 1);
+        assert_eq!(incoming, ReceiptTick::None);
+        let revoked = compute_tick_with_played(dm, true, true, true, 1, 1, 1);
+        assert_eq!(revoked, ReceiptTick::None);
+
+        assert_eq!(ReceiptTick::Played.ticks(), 2);
+        assert_eq!(ReceiptTick::Played.to_read_status(), ReadStatus::Played);
     }
 
     #[test]

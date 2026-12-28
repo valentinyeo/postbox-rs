@@ -17,6 +17,7 @@ pub enum ReadTickDisplay {
     SingleMuted,
     DoubleMuted,
     DoubleRead,
+    DoublePlayed,
 }
 
 impl ReadTickDisplay {
@@ -24,7 +25,7 @@ impl ReadTickDisplay {
         match self {
             Self::None => "",
             Self::SingleMuted => "✓",
-            Self::DoubleMuted | Self::DoubleRead => "✓✓",
+            Self::DoubleMuted | Self::DoubleRead | Self::DoublePlayed => "✓✓",
         }
     }
 }
@@ -321,6 +322,7 @@ fn compute_read_tick_display(msg: &Message, provider: Provider, is_group: bool) 
         ReadStatus::Sent => ReadTickDisplay::SingleMuted,
         ReadStatus::Delivered => ReadTickDisplay::DoubleMuted,
         ReadStatus::Read => ReadTickDisplay::DoubleRead,
+        ReadStatus::Played => ReadTickDisplay::DoublePlayed,
         ReadStatus::None | ReadStatus::Sending | ReadStatus::Failed => ReadTickDisplay::None,
     }
 }
@@ -935,6 +937,19 @@ mod tests {
             }
             _ => panic!("expected root row"),
         }
+    }
+
+    #[test]
+    fn played_status_shows_the_double_played_tick_on_own_messages_only() {
+        let mut mine = msg("1", "me", true, "2026-11-26T10:00:00Z", "");
+        mine.read_status = ReadStatus::Played;
+        let tick = compute_read_tick_display(&mine, Provider::Whatsapp, false);
+        assert_eq!(tick, ReadTickDisplay::DoublePlayed);
+        assert_eq!(tick.symbol(), "✓✓");
+
+        mine.from_me = false;
+        let tick = compute_read_tick_display(&mine, Provider::Whatsapp, false);
+        assert_eq!(tick, ReadTickDisplay::None);
     }
 
     #[test]

@@ -637,6 +637,11 @@ pub fn normalize_messages(raw: &str, expected_chat: &str) -> Result<Vec<HubMessa
             .clamp(0, 1000),
             read_by_count: i64_field(&obj, &["ReadBy", "ReadByCount", "read_by", "read_by_count"])
                 .clamp(0, 1000),
+            played_by_count: i64_field(
+                &obj,
+                &["PlayedBy", "PlayedByCount", "played_by", "played_by_count"],
+            )
+            .clamp(0, 1000),
             raw: Value::Object(obj),
         });
     }

@@ -788,6 +788,7 @@ pub fn apply_optimistic_reaction_toggle(
         if let Some(pos) = next.iter().position(mine) {
             let chip = &mut next[pos];
             chip.from_me = false;
+            chip.senders.retain(|s| s != "You");
             chip.count = chip.count.saturating_sub(1);
             if chip.count == 0 {
                 next.remove(pos);
@@ -801,6 +802,7 @@ pub fn apply_optimistic_reaction_toggle(
                 return true;
             }
             r.from_me = false;
+            r.senders.retain(|s| s != "You");
             r.count = r.count.saturating_sub(1);
             r.count > 0
         });
@@ -809,12 +811,16 @@ pub fn apply_optimistic_reaction_toggle(
         if !chip.from_me {
             chip.count += 1;
             chip.from_me = true;
+            if !chip.senders.iter().any(|s| s == "You") {
+                chip.senders.insert(0, "You".to_owned());
+            }
         }
     } else {
         next.push(Reaction {
             emoji: emoji.to_owned(),
             count: 1,
             from_me: true,
+            senders: vec!["You".to_owned()],
         });
     }
     next
@@ -1218,6 +1224,7 @@ mod tests {
             emoji: "❤️".into(),
             count: 1,
             from_me: true,
+            senders: vec!["You".into()],
         }];
         let mut q = PendingReactionQueue::new();
         q.enqueue(PendingReaction::new(
@@ -1311,7 +1318,39 @@ mod tests {
             emoji: emoji.into(),
             count,
             from_me,
+            senders: if from_me {
+                vec!["You".into()]
+            } else {
+                Vec::new()
+            },
         }
+    }
+
+    #[test]
+    fn toggling_your_reaction_keeps_the_other_reactor_names() {
+        let named = |emoji: &str, count: u32, from_me: bool, senders: &[&str]| Reaction {
+            senders: senders.iter().map(|s| (*s).to_owned()).collect(),
+            ..chip(emoji, count, from_me)
+        };
+        let before = [
+            named("👍", 2, true, &["You", "Paul Belaj"]),
+            named("😂", 1, false, &["Markus Dallapiazza"]),
+        ];
+        let swapped = apply_optimistic_reaction_toggle(&before, "😂", false, false);
+        assert_eq!(
+            swapped,
+            vec![
+                named("👍", 1, false, &["Paul Belaj"]),
+                named("😂", 2, true, &["You", "Markus Dallapiazza"]),
+            ]
+        );
+        assert_eq!(
+            apply_optimistic_reaction_toggle(&swapped, "😂", true, false),
+            vec![
+                named("👍", 1, false, &["Paul Belaj"]),
+                named("😂", 1, false, &["Markus Dallapiazza"]),
+            ]
+        );
     }
 
     #[test]

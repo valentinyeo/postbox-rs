@@ -23,14 +23,14 @@ use gpui_kit::base::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, ClickEvent, Context, Div, Entity, FocusHandle, FontStyle, FontWeight,
-    HighlightStyle, InteractiveElement as _, InteractiveText, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement as _, Pixels, Point, RenderImage,
-    ScrollDelta, ScrollEvent, SharedString, Size, Stateful, StatefulInteractiveElement as _,
-    StrikethroughStyle, Styled as _, StyledImage as _, StyledText, UnderlineStyle, Window, div,
-    hsla, img, point, px, relative, rgb,
+    AnyElement, AppContext as _, ClickEvent, Context, Div, Entity, FocusHandle, FontStyle,
+    FontWeight, HighlightStyle, InteractiveElement as _, InteractiveText, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement as _, Pixels, Point, Render,
+    RenderImage, ScrollDelta, ScrollEvent, SharedString, Size, Stateful,
+    StatefulInteractiveElement as _, StrikethroughStyle, Styled as _, StyledImage as _, StyledText,
+    UnderlineStyle, Window, div, hsla, img, point, px, relative, rgb,
 };
-use postbox_core::{ChatKey, MediaKind, Message, Provider};
+use postbox_core::{ChatKey, MediaKind, Message, Provider, Reaction};
 use postbox_keymap::Action as PbAction;
 use postbox_media::decode::{
     BitmapLru, DecodedImage, decode_circle_avatar_file, decode_file_sync,
@@ -58,6 +58,115 @@ use std::time::Duration;
 /// Picker tab, query length, match count and selection: when it changes, the emoji grid
 /// scrolls the selection into view.
 pub(crate) type EmojiScrollKey = (EmojiCategory, usize, usize, usize);
+
+/// Names listed in a reaction tooltip before the rest collapse into "+N others".
+const MAX_REACTION_TOOLTIP_NAMES: usize = 10;
+const REACTION_TOOLTIP_DELAY: Duration = Duration::from_millis(120);
+
+/// Who to list when a reaction chip is hovered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReactionTooltipEntries {
+    pub names: Vec<String>,
+    /// Reactors counted on the chip but not listed: past the cap, or sent without a name.
+    pub extra_count: usize,
+}
+
+/// `None` when no reactor is known, as on chips cached before names were kept.
+pub(crate) fn reaction_tooltip_entries(reaction: &Reaction) -> Option<ReactionTooltipEntries> {
+    let mut names: Vec<String> = Vec::with_capacity(reaction.senders.len() + 1);
+    for sender in &reaction.senders {
+        let name = sender.trim();
+        if !name.is_empty() && !names.iter().any(|known| known == name) {
+            names.push(name.to_owned());
+        }
+    }
+    if reaction.from_me && !names.iter().any(|name| name == "You") {
+        names.insert(0, "You".to_owned());
+    }
+    if names.is_empty() {
+        return None;
+    }
+    let past_cap = names.len().saturating_sub(MAX_REACTION_TOOLTIP_NAMES);
+    let unnamed = (reaction.count as usize).saturating_sub(names.len());
+    names.truncate(MAX_REACTION_TOOLTIP_NAMES);
+    Some(ReactionTooltipEntries {
+        names,
+        extra_count: past_cap + unnamed,
+    })
+}
+
+#[derive(Clone)]
+struct ReactionTooltipView {
+    emoji: String,
+    entries: ReactionTooltipEntries,
+    popover_bg: u32,
+    border: u32,
+    fg: u32,
+    muted_fg: u32,
+}
+
+impl Render for ReactionTooltipView {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let extra = match self.entries.extra_count {
+            0 => None,
+            1 => Some("+1 other".to_owned()),
+            n => Some(format!("+{n} others")),
+        };
+        // GPUI lays tooltips out at their minimum size, so every line must refuse to wrap. The
+        // padding keeps the card clear of the pointer.
+        let card = div()
+            .id("reaction-tooltip")
+            .test_support()
+            .bg(rgb(self.popover_bg))
+            .border_1()
+            .border_color(rgb(self.border))
+            .rounded(px(8.0))
+            .px_2p5()
+            .py_1p5()
+            .shadow_md()
+            .flex()
+            .items_start()
+            .gap_2()
+            .text_color(rgb(self.fg))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(14.0))
+                    .line_height(px(18.0))
+                    .whitespace_nowrap()
+                    .child(self.emoji.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .text_size(px(TYPE_LABEL_PX))
+                    .line_height(px(16.0))
+                    .children(self.entries.names.iter().map(|name| {
+                        div()
+                            .max_w(px(220.0))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(name.clone())
+                    }))
+                    .when_some(extra, |el, extra| {
+                        el.child(
+                            div()
+                                .whitespace_nowrap()
+                                .text_color(rgb(self.muted_fg))
+                                .child(extra),
+                        )
+                    }),
+            );
+        div()
+            .pt_2()
+            .pl_1()
+            .font_family(crate::FONT_SANS)
+            .child(card)
+    }
+}
 
 fn format_byte_size(bytes: u64) -> String {
     if bytes < 1024 {
@@ -1904,6 +2013,14 @@ impl PostboxShell {
             } else {
                 p.foreground
             };
+            let tooltip = reaction_tooltip_entries(r).map(|entries| ReactionTooltipView {
+                emoji: emoji.clone(),
+                entries,
+                popover_bg: p.popover,
+                border: p.border,
+                fg: p.foreground,
+                muted_fg: p.muted_foreground,
+            });
             let shell_chip = shell.clone();
             let msg_id = msg.msg_id.clone();
             row = row.child(
@@ -1935,6 +2052,13 @@ impl PostboxShell {
                             this.vm.click_reaction_chip(&msg_id, seg_ix);
                             this.sync_after_vm_change(window, cx);
                         });
+                    })
+                    .tooltip_show_delay(REACTION_TOOLTIP_DELAY)
+                    .when_some(tooltip, |el, view| {
+                        el.tooltip(move |_, cx| {
+                            let view = view.clone();
+                            cx.new(|_| view).into()
+                        })
                     })
                     .child(
                         div()
@@ -3759,6 +3883,50 @@ fn viewport_px(window: &Window) -> (i32, i32) {
 #[cfg(test)]
 mod ram_diet_tests {
     use super::*;
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    fn tooltip(count: u32, from_me: bool, senders: &[&str]) -> Option<(Vec<String>, usize)> {
+        reaction_tooltip_entries(&Reaction {
+            emoji: "👍".into(),
+            count,
+            from_me,
+            senders: names(senders),
+        })
+        .map(|entries| (entries.names, entries.extra_count))
+    }
+
+    #[test]
+    fn reaction_tooltip_lists_reactors_and_counts_the_rest() {
+        assert_eq!(
+            tooltip(1, false, &["Paul Belaj"]),
+            Some((names(&["Paul Belaj"]), 0))
+        );
+        assert_eq!(
+            tooltip(2, false, &["Markus Dallapiazza", " ", "Paul Belaj"]),
+            Some((names(&["Markus Dallapiazza", "Paul Belaj"]), 0))
+        );
+        // Chips cached before names were kept still know about you.
+        assert_eq!(tooltip(1, true, &[]), Some((names(&["You"]), 0)));
+        assert_eq!(
+            tooltip(2, true, &["Paul Belaj"]),
+            Some((names(&["You", "Paul Belaj"]), 0))
+        );
+        // Slack can count more people than it names.
+        assert_eq!(tooltip(13, false, &["Ada"]), Some((names(&["Ada"]), 12)));
+        assert_eq!(tooltip(3, false, &[]), None);
+    }
+
+    #[test]
+    fn reaction_tooltip_caps_long_lists() {
+        let senders: Vec<String> = (0..12).map(|n| format!("Person {n}")).collect();
+        let refs: Vec<&str> = senders.iter().map(String::as_str).collect();
+        let (shown, extra) = tooltip(15, false, &refs).unwrap();
+        assert_eq!(shown, senders[..MAX_REACTION_TOOLTIP_NAMES]);
+        assert_eq!(extra, 5);
+    }
 
     #[test]
     fn attachment_sizes_are_readable() {

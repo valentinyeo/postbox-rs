@@ -1955,6 +1955,7 @@ fn t1_a10_reaction_add_and_remove_wire_and_store() {
         emoji: "👍".into(),
         count: 1,
         from_me: true,
+        senders: vec!["You".into()],
     });
     ws.store.upsert_message(&msg).unwrap();
 

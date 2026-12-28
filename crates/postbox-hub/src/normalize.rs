@@ -367,6 +367,7 @@ fn parse_reaction_emoji_string(raw: &str) -> Vec<Reaction> {
                 emoji: emoji.to_owned(),
                 count,
                 from_me: false,
+                senders: Vec::new(),
             });
         }
     }
@@ -455,6 +456,7 @@ pub fn normalize_messages(raw: &str, expected_chat: &str) -> Result<Vec<HubMessa
                             .get("from_me")
                             .and_then(Value::as_bool)
                             .unwrap_or(false),
+                        senders: Vec::new(),
                     });
                 }
                 if !formatted.is_empty() {

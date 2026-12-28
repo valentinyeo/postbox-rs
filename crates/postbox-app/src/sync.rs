@@ -34,9 +34,11 @@ use postbox_media::drain::{
     background_chat_due, background_may_start, effective_cached_mime, is_downloadable_message,
     is_oversized, media_cache_key,
 };
+use postbox_media::emoji::same_emoji;
 use postbox_media::giphy::{
     GIPHY_DEFAULT_LIMIT, GIPHY_MSG_NEEDS_KEY, GiphyClient, giphy_error_message,
 };
+use postbox_media::mrkdwn::reaction_display_emoji;
 use postbox_media::unfurl::{ClassifiedUrl, UnfurlCard, UnfurlService};
 use postbox_platform::{AudioBackend, FormatProviderConfig, NativePlatform, VideoBackend};
 use postbox_store::{MediaCacheEntry, PendingArchiveRow, Store};
@@ -71,6 +73,25 @@ pub(crate) fn normalize_confirmed_msg_id(
     raw_msg_id.to_owned()
 }
 
+/// The name shown for whoever sent a reaction row. Your own rows can carry a phone number, a
+/// UUID or `"me"`, so they are always `"You"`.
+fn reaction_sender_label(msg: &HubMessage) -> Option<String> {
+    if msg.from_me {
+        return Some("You".to_owned());
+    }
+    let name = msg.sender_name.trim();
+    let raw = if name.is_empty() {
+        msg.sender_id.trim()
+    } else {
+        name
+    };
+    let label = ["@s.whatsapp.net", "@lid", "@c.us", "@g.us"]
+        .into_iter()
+        .find_map(|suffix| raw.strip_suffix(suffix))
+        .unwrap_or(raw);
+    (!label.is_empty()).then(|| label.to_owned())
+}
+
 pub(crate) fn fold_hub_messages_and_reactions(
     hub_msgs: &[HubMessage],
     chat: &ChatKey,
@@ -96,7 +117,7 @@ pub(crate) fn fold_hub_messages_and_reactions(
     // Slack lets one person hold several reactions on a message, so each emoji is its own slot
     // there. The other providers keep one reaction per person.
     let slack = chat.provider == Provider::Slack;
-    let mut active: BTreeMap<(&str, &str, &str), (String, bool)> = BTreeMap::new();
+    let mut active: BTreeMap<(&str, &str, &str), _> = BTreeMap::new();
     // Messages with rows of your own: those rows, not the inline counts, say what is yours.
     let mut your_rows: HashSet<&str> = HashSet::new();
     let mut reactions_by_target_id: BTreeMap<String, Vec<postbox_core::Reaction>> = BTreeMap::new();
@@ -123,27 +144,38 @@ pub(crate) fn fold_hub_messages_and_reactions(
             let slot = if slack { emoji } else { "" };
             active.insert(
                 (target_id, sender_key, slot),
-                (emoji.to_owned(), msg.from_me),
+                (emoji.to_owned(), msg.from_me, reaction_sender_label(msg)),
             );
         }
     }
-    for ((target_id, _, _), (emoji, from_me)) in active {
+    for ((target_id, _, _), (emoji, from_me, sender)) in active {
         let reactions = reactions_by_target_id
             .entry(target_id.to_owned())
             .or_default();
         if let Some(reaction) = reactions.iter_mut().find(|r| r.emoji == emoji) {
             reaction.count += 1;
             reaction.from_me |= from_me;
+            if let Some(sender) = sender
+                && !reaction.senders.contains(&sender)
+            {
+                reaction.senders.push(sender);
+            }
         } else {
             reactions.push(postbox_core::Reaction {
                 emoji,
                 count: 1,
                 from_me,
+                senders: sender.into_iter().collect(),
             });
         }
     }
     for reactions in reactions_by_target_id.values_mut() {
         reactions.sort_by(|a, b| a.emoji.cmp(&b.emoji));
+        for reaction in reactions {
+            reaction
+                .senders
+                .sort_by_cached_key(|s| (s != "You", s.to_ascii_lowercase(), s.clone()));
+        }
     }
     for msg in &mut core_msgs {
         if let Some(reactions) = reactions_by_target_id.remove(&msg.msg_id) {
@@ -158,11 +190,16 @@ pub(crate) fn fold_hub_messages_and_reactions(
     (core_msgs, reaction_row_ids, reactions_by_target_id)
 }
 
+/// Per-user Slack rows can name an emoji by shortcode where the inline chip has the glyph.
+fn same_slack_reaction(a: &str, b: &str) -> bool {
+    a == b || same_emoji(&reaction_display_emoji(a), &reaction_display_emoji(b))
+}
+
 /// Slack supplies both inline counts (with your own `from_me`) and per-user rows for the same
 /// reactions. Each chip keeps the larger count, so nothing is counted twice. Your highlight
 /// comes from the inline chips only until rows of your own arrive (`yours_folded`): after
 /// that, an inline chip that still counts you on an emoji they do not is from before you
-/// took it off.
+/// took it off. Reactor names come from the per-user rows; inline chips carry none.
 fn merge_slack_reactions(
     inline: &[postbox_core::Reaction],
     folded: Vec<postbox_core::Reaction>,
@@ -170,7 +207,9 @@ fn merge_slack_reactions(
 ) -> Vec<postbox_core::Reaction> {
     let mut merged = folded;
     for chip in inline {
-        let slot = merged.iter_mut().find(|r| r.emoji == chip.emoji);
+        let slot = merged
+            .iter_mut()
+            .find(|r| same_slack_reaction(&r.emoji, &chip.emoji));
         let folded_mine = slot.as_ref().is_some_and(|r| r.from_me);
         let stale_you = yours_folded && chip.from_me && !folded_mine;
         let count = if stale_you {
@@ -180,13 +219,25 @@ fn merge_slack_reactions(
         };
         let from_me = chip.from_me && !stale_you;
         if let Some(slot) = slot {
+            slot.emoji.clone_from(&chip.emoji);
             slot.count = slot.count.max(count);
             slot.from_me |= from_me;
+            if stale_you {
+                slot.senders.retain(|s| s != "You");
+            }
+            if slot.from_me && !slot.senders.iter().any(|s| s == "You") {
+                slot.senders.insert(0, "You".to_owned());
+            }
         } else if count > 0 {
             merged.push(postbox_core::Reaction {
                 emoji: chip.emoji.clone(),
                 count,
                 from_me,
+                senders: if from_me {
+                    vec!["You".to_owned()]
+                } else {
+                    Vec::new()
+                },
             });
         }
     }
@@ -3037,6 +3088,7 @@ mod tests {
                 emoji: "😍".into(),
                 count: 1,
                 from_me: false,
+                senders: vec!["alice".into()],
             }]
         );
         assert_eq!(reaction_ids, vec!["personal:r1"]);
@@ -3073,6 +3125,7 @@ mod tests {
                 emoji: "👍".into(),
                 count: 1,
                 from_me: false,
+                senders: vec!["alice".into()],
             }]
         );
         assert!(orphans.is_empty());
@@ -3114,6 +3167,7 @@ mod tests {
                 emoji: "😍".into(),
                 count: 2,
                 from_me: true,
+                senders: vec!["You".into(), "alice".into()],
             }]
         );
     }
@@ -3142,6 +3196,7 @@ mod tests {
                 emoji: "😍".into(),
                 count: 2,
                 from_me: false,
+                senders: Vec::new(),
             }]
         );
     }
@@ -3166,6 +3221,7 @@ mod tests {
                 emoji: "👍".into(),
                 count: 2,
                 from_me: true,
+                senders: vec!["You".into(), "U1".into()],
             }]
         );
         assert_eq!(
@@ -3174,6 +3230,7 @@ mod tests {
                 emoji: "👍".into(),
                 count: 3,
                 from_me: false,
+                senders: Vec::new(),
             }]
         );
         assert_eq!(ids, vec!["reaction:aaa", "reaction:bbb"]);
@@ -3198,16 +3255,19 @@ mod tests {
                 emoji: "👍".into(),
                 count: 1,
                 from_me: true,
+                senders: vec!["You".into()],
             },
             postbox_core::Reaction {
                 emoji: "🎉".into(),
                 count: 2,
                 from_me: false,
+                senders: vec!["U1".into(), "U2".into()],
             },
             postbox_core::Reaction {
                 emoji: "😂".into(),
                 count: 1,
                 from_me: false,
+                senders: vec!["U1".into()],
             },
         ];
         expected.sort_by(|a, b| a.emoji.cmp(&b.emoji));
@@ -3233,8 +3293,94 @@ mod tests {
                 emoji: "👍".into(),
                 count: 1,
                 from_me: false,
+                senders: vec!["U1".into()],
             }]
         );
+    }
+
+    /// Each chip as `(emoji, count, from_me, senders)`.
+    fn chips(message: &Message) -> Vec<(&str, u32, bool, Vec<&str>)> {
+        message
+            .reactions
+            .iter()
+            .map(|r| {
+                let senders = r.senders.iter().map(String::as_str).collect();
+                (r.emoji.as_str(), r.count, r.from_me, senders)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn whatsapp_group_reactions_name_every_reactor_and_follow_emoji_changes() {
+        let chat = ChatKey::new(Provider::Whatsapp, "personal", "personal:123@g.us");
+        let mut hub_msgs = postbox_hub::normalize_messages(
+            r#"[
+                {"MsgID":"m1","ChatJID":"personal:123@g.us","Text":"Hello"},
+                {"MsgID":"r1","ChatJID":"personal:123@g.us","SenderJID":"1@s.whatsapp.net","SenderName":"Paul Belaj","Timestamp":"2026-11-26T10:01:00Z","ReactionToID":"m1","ReactionEmoji":"👍"},
+                {"MsgID":"r2","ChatJID":"personal:123@g.us","SenderJID":"2@s.whatsapp.net","SenderName":"Markus Dallapiazza","Timestamp":"2026-11-26T10:02:00Z","ReactionToID":"m1","ReactionEmoji":"👍"},
+                {"MsgID":"r3","ChatJID":"personal:123@g.us","FromMe":true,"SenderJID":"3@s.whatsapp.net","SenderName":"+44 1","Timestamp":"2026-11-26T10:03:00Z","ReactionToID":"m1","ReactionEmoji":"👍"},
+                {"MsgID":"r4","ChatJID":"personal:123@g.us","SenderJID":"4@lid","Timestamp":"2026-11-26T10:04:00Z","ReactionToID":"m1","ReactionEmoji":"👍"}
+            ]"#,
+            &chat.id,
+        )
+        .unwrap();
+        let (messages, _, _) = fold_hub_messages_and_reactions(&hub_msgs, &chat, true);
+        let everyone = vec!["You", "4", "Markus Dallapiazza", "Paul Belaj"];
+        assert_eq!(chips(&messages[0]), vec![("👍", 4, true, everyone)]);
+
+        // Paul moves to another emoji and Markus takes theirs off.
+        for (row, msg_id, emoji) in [(1, "r5", "😂"), (2, "r6", "")] {
+            let mut change = hub_msgs[row].clone();
+            change.msg_id = msg_id.into();
+            change.ts = "2026-11-26T10:05:00Z".into();
+            change.reaction_emoji = emoji.into();
+            hub_msgs.push(change);
+        }
+        let (messages, _, _) = fold_hub_messages_and_reactions(&hub_msgs, &chat, true);
+        assert_eq!(
+            chips(&messages[0]),
+            vec![
+                ("👍", 2, true, vec!["You", "4"]),
+                ("😂", 1, false, vec!["Paul Belaj"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn slack_merge_keeps_reactor_names_with_the_larger_inline_count() {
+        let chat = ChatKey::new(Provider::Slack, "T1", "slack:T1:C1");
+        let hub_msgs = postbox_hub::normalize_messages(
+            r#"[
+                {"MsgID":"m1","ChatJID":"slack:T1:C1","Text":"Hello","reactions":[{"name":"orange_heart","count":13},{"name":"thumbsup","count":2,"from_me":true}]},
+                {"MsgID":"reaction:a","ChatJID":"slack:T1:C1","SenderJID":"U1","SenderName":"Kamil Grzegorzewicz","ReactionToID":"m1","ReactionEmoji":":orange_heart:"},
+                {"MsgID":"reaction:b","ChatJID":"slack:T1:C1","SenderJID":"U1","SenderName":"Kamil Grzegorzewicz","ReactionToID":"m1","ReactionEmoji":":thumbsup:"}
+            ]"#,
+            &chat.id,
+        )
+        .unwrap();
+        let (messages, _, _) = fold_hub_messages_and_reactions(&hub_msgs, &chat, true);
+        assert_eq!(
+            chips(&messages[0]),
+            vec![
+                (":orange_heart:", 13, false, vec!["Kamil Grzegorzewicz"]),
+                ("👍", 2, true, vec!["You", "Kamil Grzegorzewicz"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn signal_own_reaction_with_a_raw_uuid_name_reads_you() {
+        let chat = ChatKey::new(Provider::Signal, "main", "signal:g1");
+        let hub_msgs = postbox_hub::normalize_messages(
+            r#"[
+                {"MsgID":"m1","ChatJID":"signal:g1","Text":"Hello"},
+                {"MsgID":"r1","ChatJID":"signal:g1","FromMe":true,"SenderJID":"u-1","SenderName":"0b9f7c1e-52ab-4c0e-9d55-0c6f2f1f7a11","ReactionToID":"m1","ReactionEmoji":"👍"}
+            ]"#,
+            &chat.id,
+        )
+        .unwrap();
+        let (messages, _, _) = fold_hub_messages_and_reactions(&hub_msgs, &chat, true);
+        assert_eq!(chips(&messages[0]), vec![("👍", 1, true, vec!["You"])]);
     }
 
     #[tokio::test]
@@ -3283,6 +3429,7 @@ mod tests {
                     emoji: "😍".into(),
                     count: 1,
                     from_me: false,
+                    senders: vec!["alice".into()],
                 }]
             );
             assert!(
@@ -3324,6 +3471,7 @@ mod tests {
                         emoji: emoji.into(),
                         count: 1,
                         from_me: false,
+                        senders: vec!["alice".into()],
                     }]
                 };
                 assert_eq!(

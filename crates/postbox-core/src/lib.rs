@@ -273,6 +273,9 @@ pub struct Reaction {
     pub emoji: String,
     pub count: u32,
     pub from_me: bool,
+    /// Who reacted, `"You"` first. Can be shorter than `count` when the Hub sent no names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub senders: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

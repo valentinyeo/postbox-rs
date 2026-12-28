@@ -479,6 +479,7 @@ mod tests {
             emoji: "👍".into(),
             count: 1,
             from_me: false,
+            senders: Vec::new(),
         });
         let mut deleted = base("m_del", false, "gone");
         deleted.deleted = true;

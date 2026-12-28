@@ -17,10 +17,10 @@ use gpui_kit::{
     AnyElement, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, TestSupportExt, div, px, rgb,
 };
-use postbox_core::Message;
 use postbox_core::voice::{
     TranscriptStatus, VoicePlaybackStatus, VoiceRecordState, VoiceSummary, format_voice_clock,
 };
+use postbox_core::{Message, ReadStatus};
 
 const PILL_WAVE_BUCKETS: usize = 32;
 /// Clickable seek segments in the persistent top voice playback bar.
@@ -401,8 +401,9 @@ impl PostboxShell {
     }
 
     /// Voice-note pill: one row of play/pause, clickable waveform scrubber, clock, `Played` check
-    /// and speed, then the collapsible inline transcript (`Ctrl+T`) under a hairline. With a
-    /// summary, the headline and bullets lead and the full transcript waits behind a toggle.
+    /// (incoming) or `Listened` badge (own note the recipient played) and speed, then the
+    /// collapsible inline transcript (`Ctrl+T`) under a hairline. With a summary, the headline and
+    /// bullets lead and the full transcript waits behind a toggle.
     pub(crate) fn render_voice_note_pill(
         &self,
         msg: &Message,
@@ -428,6 +429,7 @@ impl PostboxShell {
         let is_playing = active_pb.is_some_and(|pb| pb.status == VoicePlaybackStatus::Playing);
         let has_local = self.vm.media_path_for(&msg.chat, &msg.msg_id).is_some();
         let played = self.vm.is_voice_played(&msg.chat, &msg.msg_id);
+        let recipient_listened = msg.from_me && msg.read_status == ReadStatus::Played;
         let saved_pos = self.vm.voice_resume_position(&msg.chat, &msg.msg_id);
 
         let probed_dur_ms = self.vm.voice_duration_ms(&msg.chat, &msg.msg_id);
@@ -566,7 +568,9 @@ impl PostboxShell {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(2.0))
+                    .overflow_hidden()
+                    // Tighter bars make room for the `Listened` badge beside the clock.
+                    .gap(px(if recipient_listened { 1.0 } else { 2.0 }))
                     .children(bar_elements),
             )
             .child(
@@ -583,7 +587,27 @@ impl PostboxShell {
                     .child(clock_text),
             );
 
-        if !is_active && played {
+        if recipient_listened {
+            controls = controls.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "{id_prefix}-voice-listened-{ix}"
+                    )))
+                    .test_support()
+                    .aria_label("Listened")
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_0p5()
+                    .text_size(px(label_px))
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(rgb(p.link_color(p.bubble_outgoing)))
+                    .child(Icon::new(IconName::CheckCheck).w(px(12.0)).h(px(12.0)))
+                    .child("Listened"),
+            );
+        } else if !msg.from_me && !is_active && played {
+            // Local playback only: on an own note it would read as "they listened".
             controls = controls.child(
                 div()
                     .id(SharedString::from(format!("{id_prefix}-voice-played-{ix}")))

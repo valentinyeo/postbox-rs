@@ -1362,6 +1362,7 @@ fn t1_a06_read_status_progression_variants() {
         (ReadStatus::Sent, "\"sent\""),
         (ReadStatus::Delivered, "\"delivered\""),
         (ReadStatus::Read, "\"read\""),
+        (ReadStatus::Played, "\"played\""),
         (ReadStatus::Failed, "\"failed\""),
     ] {
         let raw = serde_json::to_string(&variant).unwrap();

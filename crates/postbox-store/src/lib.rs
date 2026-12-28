@@ -1106,6 +1106,9 @@ impl Store {
                     reactions_json = excluded.reactions_json,
                     read_status = CASE
                         WHEN excluded.deleted != 0 THEN excluded.read_status
+                        WHEN messages.read_status = 'played'
+                             AND excluded.read_status IN ('none', 'sent', 'delivered', 'read')
+                             THEN 'played'
                         WHEN messages.read_status = 'read'
                              AND excluded.read_status IN ('none', 'sent', 'delivered') THEN 'read'
                         WHEN messages.read_status = 'delivered'
@@ -3199,6 +3202,20 @@ mod tests {
             store.upsert_message(&msg).unwrap();
             let loaded = store.list_messages(&chat, 10, None).unwrap();
             assert_eq!(loaded[0].read_status, ReadStatus::Read);
+        }
+
+        // Played upgrades Read, and no older receipt takes it back.
+        for next in [
+            ReadStatus::Played,
+            ReadStatus::Read,
+            ReadStatus::Delivered,
+            ReadStatus::Sent,
+            ReadStatus::None,
+        ] {
+            msg.read_status = next;
+            store.upsert_message(&msg).unwrap();
+            let loaded = store.list_messages(&chat, 10, None).unwrap();
+            assert_eq!(loaded[0].read_status, ReadStatus::Played);
         }
 
         // Revocation (deleted = true) resets status cleanly.

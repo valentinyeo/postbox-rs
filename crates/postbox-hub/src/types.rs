@@ -231,6 +231,7 @@ pub struct HubMessage {
     pub revoked: bool,
     pub delivered_count: i64,
     pub read_by_count: i64,
+    pub played_by_count: i64,
     pub raw: Value,
 }
 
@@ -256,13 +257,14 @@ impl HubMessage {
         let media_kind = parse_hub_media_kind(&self.media_type, self.mime_type.as_deref());
 
         let cap = postbox_core::read::ReceiptCapability::for_chat(chat_key.provider, is_group);
-        let tick = postbox_core::read::compute_tick(
+        let tick = postbox_core::read::compute_tick_with_played(
             cap,
             self.from_me,
             true,
             self.revoked,
             self.delivered_count,
             self.read_by_count,
+            self.played_by_count,
         );
         let read_status = if self.from_me && !self.revoked {
             let s = tick.to_read_status();

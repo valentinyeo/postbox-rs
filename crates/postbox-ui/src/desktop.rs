@@ -11298,7 +11298,11 @@ mod desktop_tests {
                     .unwrap()
             })
         });
-        let [(incoming_ix, ..), (heard_ix, _, heard_next), (unheard_ix, unheard_prev, _)] = rows;
+        let [
+            (incoming_ix, ..),
+            (heard_ix, _, heard_next),
+            (unheard_ix, unheard_prev, _),
+        ] = rows;
         assert!(heard_next && unheard_prev, "own notes are grouped");
 
         cx.update_window(handle.into(), |_, window, cx| {

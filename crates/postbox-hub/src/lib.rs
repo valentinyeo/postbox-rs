@@ -326,7 +326,11 @@ mod tests {
         // PlayedBy marks a voice message the recipient listened to; 0 falls back to ReadBy.
         for (played_json, count, status) in [
             (r#""PlayedBy":1"#, 1, postbox_core::ReadStatus::Played),
-            (r#""played_by_count":1"#, 1, postbox_core::ReadStatus::Played),
+            (
+                r#""played_by_count":1"#,
+                1,
+                postbox_core::ReadStatus::Played,
+            ),
             (r#""PlayedBy":0"#, 0, postbox_core::ReadStatus::Read),
             (r#""PlayedBy":9999"#, 1000, postbox_core::ReadStatus::Played),
             (r#""PlayedBy":-5"#, 0, postbox_core::ReadStatus::Read),

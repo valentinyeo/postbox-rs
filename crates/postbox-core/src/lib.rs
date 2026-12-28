@@ -9,7 +9,6 @@ pub mod hibernate;
 pub mod mime;
 pub mod os_integration;
 pub mod outbox;
-pub mod predict;
 pub mod read;
 pub mod threads;
 pub mod toast;

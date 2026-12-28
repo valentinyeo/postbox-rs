@@ -559,7 +559,7 @@ impl TranscriptFormatter {
     }
 }
 
-pub(crate) fn parse_anthropic_response(body: &str) -> Result<String, FormatError> {
+fn parse_anthropic_response(body: &str) -> Result<String, FormatError> {
     let parsed: Value = serde_json::from_str(body).map_err(|_| FormatError::BadResponse)?;
     let content = parsed
         .get("content")
@@ -578,7 +578,7 @@ pub(crate) fn parse_anthropic_response(body: &str) -> Result<String, FormatError
     Err(FormatError::BadResponse)
 }
 
-pub(crate) fn parse_openrouter_response(body: &str) -> Result<String, FormatError> {
+fn parse_openrouter_response(body: &str) -> Result<String, FormatError> {
     let parsed: Value = serde_json::from_str(body).map_err(|_| FormatError::BadResponse)?;
     let text = parsed
         .get("choices")

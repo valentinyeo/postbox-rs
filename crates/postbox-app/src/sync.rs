@@ -1,11 +1,9 @@
 use crate::audio_service::{
     AudioWorkerCmd, AudioWorkerHandle, LiveDictationController, persist_dictation_language_pref,
     persist_microphone_pref, persist_transcript_to_store, spawn_format_task,
-    spawn_predict_reply_task, spawn_transcription_task,
+    spawn_transcription_task,
 };
-use postbox_audio::{
-    CohereTranscribeClient, ReplyPredictor, TranscriptFormatter, VoiceTranscribeTarget,
-};
+use postbox_audio::{CohereTranscribeClient, TranscriptFormatter, VoiceTranscribeTarget};
 use postbox_core::archive::{IncomingProbeMessage, PendingArchiveIntent, unix_seconds};
 use postbox_core::deep_link::normalize_slack_workspace_url;
 use postbox_core::outbox::{
@@ -564,7 +562,6 @@ struct SyncEngine {
     cohere_client: CohereTranscribeClient,
     format_provider: Option<FormatProviderConfig>,
     formatter: TranscriptFormatter,
-    predictor: ReplyPredictor,
     audio_worker: AudioWorkerHandle,
     dictation_controller: LiveDictationController,
     /// Milestone 6: Media Foundation + Intel Arc DXVA thumbnail extraction for downloaded videos.
@@ -687,7 +684,6 @@ impl SyncEngine {
             cohere_client: CohereTranscribeClient::new(),
             format_provider,
             formatter: TranscriptFormatter::new(),
-            predictor: ReplyPredictor::new(),
             audio_worker,
             dictation_controller,
             video_backend: Arc::new(NativePlatform::default()),
@@ -1496,22 +1492,6 @@ impl SyncEngine {
                     raw_text,
                     speaker,
                     local_path,
-                    self.worker.event_tx.clone(),
-                );
-            }
-            SyncCommand::PredictReply {
-                chat,
-                last_msg_id,
-                request_id,
-                context,
-            } => {
-                spawn_predict_reply_task(
-                    self.predictor.clone(),
-                    self.format_provider.clone(),
-                    chat,
-                    last_msg_id,
-                    request_id,
-                    context,
                     self.worker.event_tx.clone(),
                 );
             }

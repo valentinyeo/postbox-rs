@@ -865,6 +865,14 @@ impl VideoBackend for super::WindowsPlatform {
         Ok(Box::new(MfVideoSession::open(&media_path, allow_hardware)?))
     }
 
+    fn open_software_session(
+        &self,
+        path: &Path,
+    ) -> Result<Box<dyn VideoPlaybackSession>, PlatformError> {
+        let media_path = alias_path_for_mf(path);
+        Ok(Box::new(MfVideoSession::open(&media_path, false)?))
+    }
+
     fn hardware_acceleration_available(&self) -> bool {
         d3d_device().is_some()
     }

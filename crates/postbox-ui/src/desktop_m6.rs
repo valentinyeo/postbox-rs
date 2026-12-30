@@ -11,7 +11,7 @@
 //! the render stream and releases the frame buffer.
 
 use crate::desktop::{PostboxShell, RADIUS_BUBBLE_PX, RADIUS_CHIP_PX, RADIUS_MODAL_PX};
-use crate::desktop_m3::{lightbox_control_fg, lightbox_icon, sized_icon};
+use crate::desktop_m3::{INLINE_MEDIA_KEY_PREFIX, lightbox_control_fg, lightbox_icon, sized_icon};
 use crate::m6::{
     VIDEO_CONTROL_BAR_PX, VIDEO_PLAYER_TICK_MS, VideoPlayerUiState, VideoSizeStep, VideoThumbReady,
 };
@@ -28,11 +28,14 @@ use gpui_kit::{
 use postbox_core::Message;
 use postbox_media::decode::{DecodedFrame, DecodedImage};
 use postbox_media::video::VideoThumbnailCache;
-use postbox_media::{PREVIEW_MAX_H, PREVIEW_MAX_W};
+use postbox_media::{
+    INLINE_VIDEO_MAX_H, INLINE_VIDEO_MAX_W, MAX_INLINE_VIDEO_BYTES, PREVIEW_MAX_H, PREVIEW_MAX_W,
+};
 use postbox_platform::{
     AudioBackend, AudioRenderStream, PlatformError, VideoFrame, VideoPlaybackSession,
 };
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Texture key prefix for video bubble thumbnails (transient: purged on chat switch/minimize).
@@ -44,6 +47,10 @@ pub(crate) const VIDEO_SCRUB_SEGMENTS: usize = 20;
 /// Most PCM chunks handed to the render stream in one presentation tick (0.5 s at 20 ms each).
 pub(crate) const MAX_AUDIO_CHUNKS_PER_TICK: usize = 25;
 const AUDIO_BUFFER_TARGET_MS: u64 = 120;
+/// Texture bytes inline loops may hold at once. The rest of the 16 MiB LRU stays free for photos
+/// and avatars. A loop counts as `MAX_INLINE_VIDEO_BYTES` until it is decoded, so this also caps
+/// wanted decodes at two at a time.
+const INLINE_LOOP_BUDGET_BYTES: usize = 2 * MAX_INLINE_VIDEO_BYTES;
 const MAX_VIDEO_DECODE_PER_TICK: usize = 8;
 /// Control bar buttons, as in the photo lightbox bar.
 const VIDEO_BUTTON_PX: f32 = 32.0;
@@ -76,6 +83,25 @@ pub(crate) fn video_thumb_tex_key(chat_id: &str, msg_id: &str, path: &std::path:
         "{VIDEO_THUMB_KEY_PREFIX}{chat_id}:{msg_id}:{}",
         path.display()
     )
+}
+
+/// Lives under the inline-media prefix, so a chat switch evicts loops with the chat's photos.
+pub(crate) fn video_loop_tex_key(chat_id: &str, msg_id: &str, path: &Path) -> String {
+    format!(
+        "{INLINE_MEDIA_KEY_PREFIX}{chat_id}:{msg_id}:loop:{}",
+        path.display()
+    )
+}
+
+/// Where one inline video loop stands. No entry means it has not been looked at yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InlineLoopState {
+    Decoding,
+    /// Decoded once, with its byte size. Not decoded again if photos push it out of the LRU.
+    Loaded(usize),
+    Failed,
+    /// More wanted loops use up `INLINE_LOOP_BUDGET_BYTES`.
+    OverBudget,
 }
 
 pub(crate) fn video_player_tex_key(msg_id: &str, pts_ms: u64) -> String {
@@ -277,6 +303,32 @@ pub(crate) fn video_frame_to_decoded(frame: VideoFrame) -> Option<DecodedImage> 
     })
 }
 
+/// One video frame at its bubble size. A thread column is narrower than a preview, so the frame
+/// shrinks to the room the row has and keeps its aspect ratio.
+fn video_frame_box(
+    frame: Arc<gpui_kit::RenderImage>,
+    (natural_w, natural_h): (f32, f32),
+    id_prefix: &str,
+) -> gpui_kit::Div {
+    let w = crate::desktop::media_width_cap(id_prefix, natural_w);
+    let shrink = if natural_w > 0.0 { w / natural_w } else { 1.0 };
+    let h = (natural_h * shrink).round();
+    div()
+        .relative()
+        .w(px(w))
+        .max_w_full()
+        .flex_shrink_0()
+        .rounded(px(RADIUS_BUBBLE_PX))
+        .overflow_hidden()
+        .child(
+            img(frame)
+                .w(px(w))
+                .h(px(h))
+                .object_fit(ObjectFit::Contain)
+                .rounded(px(RADIUS_BUBBLE_PX)),
+        )
+}
+
 impl PostboxShell {
     // ---------------------------------------------------------------------
     // Open / close
@@ -344,6 +396,7 @@ impl PostboxShell {
     ) -> bool {
         let closed = self.vm.close_video_player();
         self.release_video_runtime(window, cx);
+        self.pump_inline_video_loops(window, cx);
         cx.notify();
         closed
     }
@@ -363,6 +416,7 @@ impl PostboxShell {
             }
             crate::m6::VideoEscapeOutcome::Closed => {
                 self.release_video_runtime(window, cx);
+                self.pump_inline_video_loops(window, cx);
                 cx.notify();
                 true
             }
@@ -748,8 +802,9 @@ impl PostboxShell {
                     let prepared = bg.await;
                     let _ = this.update_in(cx, |shell, window, cx| {
                         shell.finish_video_thumbnail(&cache, &chat, &msg_id, &sha, prepared);
+                        // The metadata may have just shown that this video is an inline loop.
+                        shell.refresh_visible_gpu_textures(window, cx);
                         cx.notify();
-                        let _ = window;
                     });
                 },
             )
@@ -822,12 +877,110 @@ impl PostboxShell {
         }
     }
 
+    /// Decodes the most wanted inline loops off the UI thread, within
+    /// `INLINE_LOOP_BUDGET_BYTES`. The rest keep their still thumbnail and play badge.
+    /// Returns the most wanted loaded loop, which photos must not push out. Only one is
+    /// protected, so a photo-heavy chat keeps most of the texture budget.
+    pub(crate) fn pump_inline_video_loops(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        // A full-size photo or player frame needs the texture budget; loops return afterwards.
+        if self.vm.lightbox().is_some() || self.vm.video_player_is_open() {
+            for key in self.inline_video_loops.keys() {
+                self.gpu_textures.remove_key(key, window, cx);
+            }
+            self.inline_video_loops
+                .retain(|_, state| *state == InlineLoopState::Failed);
+            return None;
+        }
+        let backend = self.video_backend.clone()?;
+        let mut kept_loop = None;
+        let mut reserved = 0usize;
+        for (chat, msg_id, path) in self.vm.inline_video_loops_to_decode() {
+            let key = video_loop_tex_key(&chat.id, &msg_id, &path);
+            let state = self.inline_video_loops.get(&key).copied();
+            let bytes = match state {
+                Some(InlineLoopState::Failed) => continue,
+                Some(InlineLoopState::Loaded(bytes)) => bytes,
+                _ => MAX_INLINE_VIDEO_BYTES,
+            };
+            if reserved + bytes > INLINE_LOOP_BUDGET_BYTES {
+                self.gpu_textures.remove_key(&key, window, cx);
+                self.inline_video_loops
+                    .insert(key, InlineLoopState::OverBudget);
+                continue;
+            }
+            reserved += bytes;
+            match state {
+                Some(InlineLoopState::Loaded(_)) => {
+                    self.gpu_textures.touch_or_needs_decode(&key);
+                    kept_loop.get_or_insert(key);
+                    continue;
+                }
+                Some(InlineLoopState::Decoding) => continue,
+                _ if !window.is_window_active() => continue,
+                _ => {}
+            }
+            self.inline_video_loops
+                .insert(key.clone(), InlineLoopState::Decoding);
+            let backend = backend.clone();
+            let bg = cx.background_executor().spawn(async move {
+                postbox_media::video::extract_inline_video_loop(
+                    backend.as_ref(),
+                    &path,
+                    INLINE_VIDEO_MAX_W,
+                    INLINE_VIDEO_MAX_H,
+                )
+            });
+            cx.spawn_in(
+                window,
+                async move |this: gpui_kit::WeakEntity<PostboxShell>,
+                            cx: &mut gpui_kit::AsyncWindowContext| {
+                    let decoded = bg.await.ok().flatten();
+                    let _ = this.update_in(cx, |shell, window, cx| {
+                        shell.finish_inline_video_loop(&key, decoded, window, cx);
+                    });
+                },
+            )
+            .detach();
+        }
+        kept_loop
+    }
+
+    fn finish_inline_video_loop(
+        &mut self,
+        key: &str,
+        decoded: Option<DecodedImage>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The chat was left, the window went idle or the loop lost its slot while decoding.
+        if self.inline_video_loops.get(key) != Some(&InlineLoopState::Decoding) {
+            return;
+        }
+        let state = match decoded {
+            Some(image) if image.is_animated_gif => {
+                self.gpu_textures
+                    .ensure_decoded_inserted(key, &image, window, cx);
+                InlineLoopState::Loaded(image.byte_size())
+            }
+            _ => InlineLoopState::Failed,
+        };
+        self.inline_video_loops.insert(key.to_owned(), state);
+        // Reloads any photo the loop pushed out, starts the next loop and arms the GIF timer.
+        self.refresh_visible_gpu_textures(window, cx);
+        cx.notify();
+    }
+
     // ---------------------------------------------------------------------
     // Rendering
     // ---------------------------------------------------------------------
 
-    /// Video bubble: cached thumbnail + play badge + duration chip, or a clean fallback card
-    /// while the thumbnail is still being extracted.
+    /// Video bubble: a muted inline loop for GIFs and short silent clips, else the cached
+    /// thumbnail + play badge + duration chip, or a clean fallback card while the thumbnail is
+    /// still being extracted.
     pub(crate) fn render_video_bubble(
         &self,
         msg: &Message,
@@ -840,45 +993,54 @@ impl PostboxShell {
         let chip_px = scaled_px(11.0, scale);
         let state = self.vm.video_thumb_state(&msg.chat, &msg.msg_id).cloned();
 
-        let frame_el: AnyElement = match &state {
-            Some(crate::m6::VideoThumbState::Ready(thumb)) => {
-                let key = video_thumb_tex_key(&msg.chat.id, &msg.msg_id, &thumb.path);
-                match self.gpu_textures.peek(&key).and_then(|e| e.frame_at(0)) {
-                    Some(frame) => {
-                        let entry = self.gpu_textures.peek(&key);
-                        let (natural_w, natural_h) = entry
-                            .map(|e| (e.width as f32, e.height as f32))
-                            .unwrap_or((PREVIEW_MAX_W as f32, PREVIEW_MAX_H as f32));
-                        // A thread column is narrower than a preview, so the frame shrinks to the
-                        // room the row has and keeps its aspect ratio.
-                        let w = crate::desktop::media_width_cap(id_prefix, natural_w);
-                        let shrink = if natural_w > 0.0 { w / natural_w } else { 1.0 };
-                        let h = (natural_h * shrink).round();
-                        div()
-                            .relative()
-                            .w(px(w))
-                            .max_w_full()
-                            .flex_shrink_0()
-                            .rounded(px(RADIUS_BUBBLE_PX))
-                            .overflow_hidden()
-                            .child(
-                                img(frame)
-                                    .w(px(w))
-                                    .h(px(h))
-                                    .object_fit(ObjectFit::Contain)
-                                    .rounded(px(RADIUS_BUBBLE_PX)),
-                            )
-                            .child(self.render_video_play_badge(thumb, chip_px))
-                            .into_any_element()
-                    }
-                    None => self.render_video_fallback_card(p, chip_px, "Loading thumbnail"),
+        let loop_key = self
+            .vm
+            .media_path_for(&msg.chat, &msg.msg_id)
+            .filter(|_| self.vm.is_inline_loop_video(msg))
+            .map(|path| video_loop_tex_key(&msg.chat.id, &msg.msg_id, path));
+        let loop_entry = loop_key.as_deref().and_then(|k| self.gpu_textures.peek(k));
+        let loop_frame = loop_entry.and_then(|e| Some((e, e.loop_frame_at(self.gif_tick)?)));
+
+        let frame_el: AnyElement = if let Some((entry, frame)) = loop_frame {
+            // Drawn at the still's size, so the bubble does not jump when the loop takes over.
+            let natural = match &state {
+                Some(crate::m6::VideoThumbState::Ready(thumb)) if thumb.width > 0 => {
+                    (thumb.width as f32, thumb.height as f32)
                 }
-            }
-            Some(crate::m6::VideoThumbState::Extracting) => {
-                self.render_video_fallback_card(p, chip_px, "Extracting thumbnail")
-            }
-            Some(crate::m6::VideoThumbState::Failed { .. }) | None => {
-                return None;
+                _ => (entry.width as f32, entry.height as f32),
+            };
+            video_frame_box(frame, natural, id_prefix)
+                .id(gpui_kit::SharedString::from(format!(
+                    "{id_prefix}-video-loop-{ix}"
+                )))
+                .test_support()
+                .into_any_element()
+        } else {
+            // No badge flash while a loop is on its way; one that will not play keeps its badge.
+            let loop_state = loop_key.map(|k| self.inline_video_loops.get(&k));
+            let loop_pending = matches!(loop_state, Some(None | Some(InlineLoopState::Decoding)));
+            match &state {
+                Some(crate::m6::VideoThumbState::Ready(thumb)) => {
+                    let key = video_thumb_tex_key(&msg.chat.id, &msg.msg_id, &thumb.path);
+                    let still = self.gpu_textures.peek(&key);
+                    match still.and_then(|e| Some((e, e.frame_at(0)?))) {
+                        Some((entry, frame)) => {
+                            let natural = (entry.width as f32, entry.height as f32);
+                            video_frame_box(frame, natural, id_prefix)
+                                .when(!loop_pending, |el| {
+                                    el.child(self.render_video_play_badge(thumb, chip_px))
+                                })
+                                .into_any_element()
+                        }
+                        None => self.render_video_fallback_card(p, chip_px, "Loading thumbnail"),
+                    }
+                }
+                Some(crate::m6::VideoThumbState::Extracting) => {
+                    self.render_video_fallback_card(p, chip_px, "Extracting thumbnail")
+                }
+                Some(crate::m6::VideoThumbState::Failed { .. }) | None => {
+                    return None;
+                }
             }
         };
 
@@ -1496,7 +1658,6 @@ mod tests {
 
     use postbox_media::video::VideoThumbMeta;
     use postbox_platform::{AudioBackend, VideoBackend};
-    use std::sync::Arc;
 
     #[test]
     fn thumb_ready_helpers_are_exposed_to_the_bubble() {
@@ -1506,6 +1667,7 @@ mod tests {
             height: 236,
             duration_ms: 65_000,
             hardware_accelerated: true,
+            has_audio: true,
         };
         assert_eq!(thumb.duration_label(), "1:05");
         let _ = VideoThumbMeta {
@@ -1513,6 +1675,7 @@ mod tests {
             height: 236,
             duration_ms: 65_000,
             hardware_accelerated: true,
+            has_audio: Some(true),
         };
         let _ = std::mem::size_of::<Arc<dyn VideoBackend>>();
         let _ = std::mem::size_of::<Arc<dyn AudioBackend>>();
@@ -1537,7 +1700,6 @@ mod desktop_tests {
         VideoMetadata,
     };
     use postbox_store::{MediaCacheEntry, Store};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const VIDEO_SHA: &str = "aabbccdd11223344";
@@ -1598,6 +1760,14 @@ mod desktop_tests {
     }
 
     fn open_harness_with(cx: &mut TestAppContext, video_config: MockVideoConfig) -> Harness {
+        open_harness_for(cx, video_config, MediaKind::Video)
+    }
+
+    fn open_harness_for(
+        cx: &mut TestAppContext,
+        video_config: MockVideoConfig,
+        media_kind: MediaKind,
+    ) -> Harness {
         let data_dir = unique_dir("shell");
         let mut store = Store::open_in_memory().unwrap();
         store
@@ -1623,7 +1793,9 @@ mod desktop_tests {
             avatar_hash: None,
         };
         store.upsert_chat(&chat, 100).unwrap();
-        store.upsert_message(&video_message(&chat.key)).unwrap();
+        let mut message = video_message(&chat.key);
+        message.media_kind = Some(media_kind);
+        store.upsert_message(&message).unwrap();
         // A second chat proves that switching chats stops the player and drops its frame.
         store
             .upsert_account(&Account {
@@ -1768,6 +1940,81 @@ mod desktop_tests {
         .unwrap()
     }
 
+    fn loop_is_painted(window: &mut gpui_kit::Window) -> bool {
+        (0..8).any(|ix| window.try_find(format!("msg-video-loop-{ix}")).is_some())
+    }
+
+    #[gpui_kit::test]
+    fn gifs_and_short_silent_videos_loop_in_place_without_a_badge(cx: &mut TestAppContext) {
+        for media_kind in [MediaKind::Gif, MediaKind::Video] {
+            let config = MockVideoConfig {
+                width: 320,
+                height: 180,
+                duration_ms: 2_000,
+                has_audio: false,
+                ..MockVideoConfig::default()
+            };
+            let h = open_harness_for(cx, config, media_kind);
+            let key = video_loop_tex_key(&h.chat.id, "vid1", &h.video_path);
+            cx.update(|cx| {
+                let shell = h.shell.read(cx);
+                let entry = shell.gpu_textures.peek(&key).expect("decoded loop");
+                assert!(entry.is_animated);
+                assert!(shell.has_visible_animated_gif());
+            });
+            cx.update_window(h.handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                assert!(loop_is_painted(window));
+                assert!(window.try_find("video-play-badge").is_none());
+            })
+            .unwrap();
+
+            // More photos than the texture budget holds must not push the loop out.
+            cx.update_window(h.handle.into(), |_, window, cx| {
+                h.shell.update(cx, |this, cx| {
+                    let frame = VideoFrame::new(420, 250, 0, vec![0; 420 * 250 * 4]).unwrap();
+                    let photo = video_frame_to_decoded(frame).unwrap();
+                    for ix in 0..45 {
+                        let photo_key = format!("{INLINE_MEDIA_KEY_PREFIX}filler:{ix}");
+                        this.gpu_textures
+                            .ensure_decoded_inserted(&photo_key, &photo, window, cx);
+                    }
+                    assert!(this.gpu_textures.peek(&key).is_some());
+                });
+            })
+            .unwrap();
+
+            // The full player takes the texture budget; closing it brings the loop back.
+            cx.update_window(h.handle.into(), |_, window, cx| {
+                h.shell.update(cx, |this, cx| {
+                    assert!(this.open_video_player_for("vid1", window, cx));
+                    assert!(this.gpu_textures.peek(&key).is_none());
+                    assert!(this.close_video_player_ui(window, cx));
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update(|cx| assert!(h.shell.read(cx).gpu_textures.peek(&key).is_some()));
+
+            // Leaving the chat drops the loop.
+            cx.update_window(h.handle.into(), |_, window, cx| {
+                h.shell.update(cx, |this, cx| {
+                    let bob = ChatKey::new(Provider::Slack, "T1", "slack:T1:C-bob");
+                    this.vm.select_chat_key(&bob);
+                    this.sync_after_vm_change(window, cx);
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update(|cx| {
+                let shell = h.shell.read(cx);
+                assert!(shell.gpu_textures.peek(&key).is_none());
+                assert!(shell.inline_video_loops.is_empty());
+            });
+            let _ = std::fs::remove_dir_all(&h.data_dir);
+        }
+    }
+
     #[gpui_kit::test]
     fn video_thumbnail_is_extracted_once_cached_and_painted_with_badge(cx: &mut TestAppContext) {
         let h = open_harness(cx);
@@ -1832,8 +2079,14 @@ mod desktop_tests {
             window.render_frame(cx);
             assert!(window.try_find("video-play-badge").is_some());
             assert!(window.try_find("video-duration-chip").is_some());
+            assert!(!loop_is_painted(window), "a clip with sound never loops");
         })
         .unwrap();
+        cx.update(|cx| {
+            let shell = h.shell.read(cx);
+            assert!(shell.inline_video_loops.is_empty());
+            assert!(!shell.has_visible_animated_gif());
+        });
 
         let _ = std::fs::remove_dir_all(&h.data_dir);
     }

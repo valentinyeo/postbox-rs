@@ -16,10 +16,13 @@ pub mod video;
 use thiserror::Error;
 
 pub use video::{
-    CachedVideoThumbnail, PreparedVideoThumb, VIDEO_THUMB_CACHE_PREFIX, VIDEO_THUMB_DIR,
-    VIDEO_THUMB_MIME, VideoThumbMeta, VideoThumbnailCache, encode_png, format_duration_chip,
-    is_video_mime, mp4_alias_path, needs_mp4_alias, prepare_video_thumbnail,
-    video_thumbnail_cache_key, video_thumbnail_meta_rel_path, video_thumbnail_rel_path,
+    CachedVideoThumbnail, INLINE_VIDEO_MAX_H, INLINE_VIDEO_MAX_W, INLINE_VIDEO_MIN_STEP_MS,
+    MAX_INLINE_LOOP_DURATION_MS, MAX_INLINE_VIDEO_BYTES, MAX_INLINE_VIDEO_FRAMES,
+    PreparedVideoThumb, VIDEO_THUMB_CACHE_PREFIX, VIDEO_THUMB_DIR, VIDEO_THUMB_MIME,
+    VideoThumbMeta, VideoThumbnailCache, encode_png, extract_inline_video_loop,
+    format_duration_chip, is_video_mime, mp4_alias_path, needs_mp4_alias, prepare_video_thumbnail,
+    should_autoplay_inline_video, video_thumbnail_cache_key, video_thumbnail_meta_rel_path,
+    video_thumbnail_rel_path,
 };
 
 /// Maximum automatic media download size (100 MiB, `media_drain.zig:7`).

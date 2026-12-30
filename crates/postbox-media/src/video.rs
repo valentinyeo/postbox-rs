@@ -10,8 +10,12 @@
 //! cache uses, and the small JSON sidecar carries the duration chip and the hardware badge
 //! without re-probing the container.
 
+use crate::decode::{DecodedFrame, DecodedImage, rgba_to_bgra_in_place};
 use crate::{MediaError, PREVIEW_MAX_H, PREVIEW_MAX_W};
-use postbox_platform::{VideoBackend, VideoFrame};
+use postbox_core::MediaKind;
+use postbox_platform::{
+    VideoBackend, VideoFrame, VideoPlaybackSession, downscale_rgba, fit_thumbnail_box,
+};
 pub use postbox_store::VIDEO_THUMB_CACHE_PREFIX;
 use postbox_store::{MediaCacheEntry, Store};
 use serde::{Deserialize, Serialize};
@@ -23,6 +27,35 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const VIDEO_THUMB_DIR: &str = "video-thumbs-v2";
 /// Encoded thumbnail format (lossless, tiny at preview size).
 pub const VIDEO_THUMB_MIME: &str = "image/png";
+
+/// Longest silent video that auto-plays inline as a loop. Longer silent files are treated as
+/// films and keep the click-to-play thumbnail.
+pub const MAX_INLINE_LOOP_DURATION_MS: u64 = 60_000;
+/// Max frames decoded for one inline looping video/GIF clip.
+pub const MAX_INLINE_VIDEO_FRAMES: usize = 48;
+/// Shortest gap between two kept frames of an inline loop.
+pub const INLINE_VIDEO_MIN_STEP_MS: u64 = 100;
+/// RAM cap per inline looping video clip, so two loops fit inside the 16 MiB GPU texture LRU.
+pub const MAX_INLINE_VIDEO_BYTES: usize = 6 * 1024 * 1024;
+/// Bounding box for inline looping video frames.
+pub const INLINE_VIDEO_MAX_W: u32 = 280;
+pub const INLINE_VIDEO_MAX_H: u32 = 220;
+/// Source frames read for one loop (60 s at 60 fps), so a corrupt stream cannot spin forever.
+const MAX_INLINE_VIDEO_SOURCE_FRAMES: usize = 3_600;
+
+/// Whether a video attachment plays inline as a muted loop instead of showing a play button.
+/// MP4 GIFs always do. Other videos do when they are silent and at most
+/// `MAX_INLINE_LOOP_DURATION_MS` long (`0` means the container omits the duration).
+pub fn should_autoplay_inline_video(
+    media_kind: Option<MediaKind>,
+    has_audio: bool,
+    duration_ms: u64,
+) -> bool {
+    if media_kind == Some(MediaKind::Gif) {
+        return true;
+    }
+    !has_audio && duration_ms <= MAX_INLINE_LOOP_DURATION_MS
+}
 
 /// Stable `media_cache` key for one video's thumbnail.
 pub fn video_thumbnail_cache_key(video_sha256: &str) -> String {
@@ -87,6 +120,9 @@ pub struct VideoThumbMeta {
     pub height: u32,
     pub duration_ms: u64,
     pub hardware_accelerated: bool,
+    /// `None` only in sidecars written before inline loops existed.
+    #[serde(default)]
+    pub has_audio: Option<bool>,
 }
 
 /// A thumbnail that is ready to feed into the GPU texture pipeline.
@@ -134,8 +170,112 @@ pub fn prepare_video_thumbnail(
         height: frame.height,
         duration_ms: metadata.duration_ms,
         hardware_accelerated: metadata.hardware_accelerated,
+        has_audio: Some(metadata.has_audio),
     };
     Ok(Some(PreparedVideoThumb { frame, meta }))
+}
+
+/// Decodes a clip into a bounded set of evenly spaced frames covering its whole length. Every
+/// frame carries the measured spacing as `delay_ms`, so the loop runs at real speed however few
+/// frames fit the byte cap. Blocking: run it off the UI thread.
+pub fn extract_inline_video_loop(
+    backend: &dyn VideoBackend,
+    video_path: &Path,
+    max_w: u32,
+    max_h: u32,
+) -> Result<Option<DecodedImage>, MediaError> {
+    let mut session = backend
+        .open_software_session(video_path)
+        .map_err(|e| MediaError::DecodeFailed(format!("open_software_session: {e}")))?;
+    let decoded = decode_inline_loop(session.as_mut(), max_w, max_h);
+    session.close();
+    decoded
+}
+
+fn decode_inline_loop(
+    session: &mut dyn VideoPlaybackSession,
+    max_w: u32,
+    max_h: u32,
+) -> Result<Option<DecodedImage>, MediaError> {
+    let metadata = session.metadata();
+    let (fit_w, fit_h) = fit_thumbnail_box(metadata.width, metadata.height, max_w, max_h);
+    let frame_bytes = fit_w as usize * fit_h as usize * 4;
+    let frame_cap = (MAX_INLINE_VIDEO_BYTES / frame_bytes).clamp(1, MAX_INLINE_VIDEO_FRAMES);
+    let step_ms = metadata
+        .duration_ms
+        .min(MAX_INLINE_LOOP_DURATION_MS)
+        .div_ceil(frame_cap as u64)
+        .max(INLINE_VIDEO_MIN_STEP_MS);
+
+    let mut frames: Vec<DecodedFrame> = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut first_pts_ms = 0u64;
+    let mut last_kept_pts_ms = 0u64;
+    let mut last_read_pts_ms = None;
+    for _ in 0..MAX_INLINE_VIDEO_SOURCE_FRAMES {
+        let frame = match session.next_video_frame() {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break,
+            // A broken tail still leaves a playable loop.
+            Err(_) if !frames.is_empty() => break,
+            Err(e) => return Err(MediaError::DecodeFailed(format!("next_video_frame: {e}"))),
+        };
+        if frame.pts_ms > MAX_INLINE_LOOP_DURATION_MS {
+            break;
+        }
+        // Streams without usable timestamps repeat one value; keep their frames in order.
+        let clock_stalled = last_read_pts_ms == Some(frame.pts_ms);
+        last_read_pts_ms = Some(frame.pts_ms);
+        let due = frames.is_empty() || frame.pts_ms >= last_kept_pts_ms.saturating_add(step_ms);
+        if !due && !clock_stalled {
+            continue;
+        }
+
+        let (width, height) = fit_thumbnail_box(frame.width, frame.height, max_w, max_h);
+        let mut bgra = downscale_rgba(&frame.rgba, frame.width, frame.height, width, height)
+            .ok_or_else(|| MediaError::DecodeFailed("inline_loop_frame_shape".into()))?;
+        if !frames.is_empty() && total_bytes + bgra.len() > MAX_INLINE_VIDEO_BYTES {
+            break;
+        }
+        rgba_to_bgra_in_place(&mut bgra);
+        total_bytes += bgra.len();
+        if frames.is_empty() {
+            first_pts_ms = frame.pts_ms;
+        }
+        last_kept_pts_ms = frame.pts_ms;
+        frames.push(DecodedFrame {
+            width,
+            height,
+            bgra,
+            delay_ms: 0,
+        });
+        if frames.len() >= frame_cap {
+            break;
+        }
+    }
+
+    let Some(first) = frames.first() else {
+        return Ok(None);
+    };
+    let (width, height) = (first.width, first.height);
+    let gaps = frames.len() as u64 - 1;
+    let delay_ms = last_kept_pts_ms
+        .saturating_sub(first_pts_ms)
+        .checked_div(gaps)
+        .filter(|gap_ms| *gap_ms > 0)
+        .unwrap_or(step_ms);
+    let delay_ms = u32::try_from(delay_ms).unwrap_or(u32::MAX);
+    for frame in &mut frames {
+        frame.delay_ms = delay_ms;
+    }
+    Ok(Some(DecodedImage {
+        src_width: metadata.width.max(width),
+        src_height: metadata.height.max(height),
+        width,
+        height,
+        is_animated_gif: frames.len() > 1,
+        frames,
+    }))
 }
 
 /// Content-addressed on-disk thumbnail cache rooted at the Hub media cache directory.
@@ -153,7 +293,9 @@ impl VideoThumbnailCache {
         &self.root
     }
 
-    /// Cached thumbnail for `video_sha256`, touching its 14-day LRU row and file mtime.
+    /// Cached thumbnail for `video_sha256`, touching its 14-day LRU row and file mtime. A sidecar
+    /// that is missing or predates `has_audio` is a miss, so the caller's background extraction
+    /// rewrites it once.
     pub fn lookup(&self, store: &Store, video_sha256: &str) -> Option<CachedVideoThumbnail> {
         let key = video_thumbnail_cache_key(video_sha256);
         let entry = store.get_media_cache(&key).ok().flatten()?;
@@ -162,12 +304,9 @@ impl VideoThumbnailCache {
             let _ = store.delete_media_cache(&key);
             return None;
         }
-        let meta = self.read_meta(video_sha256).unwrap_or(VideoThumbMeta {
-            width: 0,
-            height: 0,
-            duration_ms: 0,
-            hardware_accelerated: false,
-        });
+        let meta = self
+            .read_meta(video_sha256)
+            .filter(|meta| meta.has_audio.is_some())?;
         let _ = store.touch_media_cache(&key, crate::age::now_unix_secs());
         crate::age::touch_file_mtime(&path);
         Some(CachedVideoThumbnail {
@@ -438,6 +577,127 @@ mod tests {
         let decoded = image::open(&first.path).unwrap().to_rgba8();
         assert_eq!((decoded.width(), decoded.height()), (420, 236));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inline_autoplay_covers_gifs_and_short_silent_videos_only() {
+        let gif = Some(MediaKind::Gif);
+        let video = Some(MediaKind::Video);
+        for (kind, has_audio, duration_ms, expected) in [
+            (gif, false, 5_000, true),
+            (gif, true, 5_000, true),
+            (video, false, 12_000, true),
+            (video, false, 60_000, true),
+            (video, false, 0, true),
+            (video, false, 60_001, false),
+            (video, true, 5_000, false),
+            (None, true, 5_000, false),
+        ] {
+            assert_eq!(
+                should_autoplay_inline_video(kind, has_audio, duration_ms),
+                expected,
+                "{kind:?} has_audio={has_audio} duration_ms={duration_ms}"
+            );
+        }
+    }
+
+    fn mock_loop(width: u32, height: u32, duration_ms: u64) -> DecodedImage {
+        let mock = MockVideoBackend::with_config(MockVideoConfig {
+            width,
+            height,
+            duration_ms,
+            has_audio: false,
+            ..MockVideoConfig::default()
+        });
+        extract_inline_video_loop(
+            &mock,
+            Path::new("clip.mp4"),
+            INLINE_VIDEO_MAX_W,
+            INLINE_VIDEO_MAX_H,
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    #[test]
+    fn inline_loop_is_animated_and_bounded() {
+        let decoded = mock_loop(320, 180, 2_000);
+        assert!(decoded.is_animated_gif);
+        assert!((2..=MAX_INLINE_VIDEO_FRAMES).contains(&decoded.frames.len()));
+        assert_eq!((decoded.width, decoded.height), (280, 157));
+        assert_eq!((decoded.src_width, decoded.src_height), (320, 180));
+        assert!(decoded.byte_size() <= MAX_INLINE_VIDEO_BYTES);
+        assert_ne!(decoded.frames[0].bgra, decoded.frames[1].bgra);
+    }
+
+    #[test]
+    fn byte_capped_inline_loop_still_covers_the_whole_clip_at_real_speed() {
+        let decoded = mock_loop(320, 180, 12_000);
+        assert!(decoded.byte_size() <= MAX_INLINE_VIDEO_BYTES);
+        assert!(decoded.frames.len() < MAX_INLINE_VIDEO_FRAMES);
+        let loop_ms: u64 = decoded.frames.iter().map(|f| u64::from(f.delay_ms)).sum();
+        assert!(
+            (11_000..=13_000).contains(&loop_ms),
+            "a 12 s clip must loop in about 12 s, got {loop_ms} ms"
+        );
+    }
+
+    #[test]
+    fn inline_loop_without_frames_is_none_and_open_failures_are_errors() {
+        let extract = |config: MockVideoConfig| {
+            extract_inline_video_loop(
+                &MockVideoBackend::with_config(config),
+                Path::new("clip.mp4"),
+                INLINE_VIDEO_MAX_W,
+                INLINE_VIDEO_MAX_H,
+            )
+        };
+        let empty = MockVideoConfig {
+            duration_ms: 0,
+            ..MockVideoConfig::default()
+        };
+        assert!(extract(empty).unwrap().is_none());
+        let broken = MockVideoConfig {
+            fail_open: true,
+            ..MockVideoConfig::default()
+        };
+        assert!(extract(broken).is_err());
+    }
+
+    #[test]
+    fn legacy_sidecar_without_has_audio_is_upgraded_once() {
+        let root = temp_root("legacy");
+        let store = Store::open_in_memory().unwrap();
+        let cache = VideoThumbnailCache::new(&root);
+        let mock = MockVideoBackend::with_config(MockVideoConfig {
+            has_audio: false,
+            ..MockVideoConfig::default()
+        });
+        let sha = "5566778899aabbcc";
+        let first = cache
+            .ensure(&store, &mock, sha, Path::new("clip.mp4"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.meta.has_audio, Some(false));
+        let json = serde_json::to_vec(&first.meta).unwrap();
+        let round_trip: VideoThumbMeta = serde_json::from_slice(&json).unwrap();
+        assert_eq!(round_trip, first.meta);
+
+        let legacy =
+            br#"{"width":420,"height":236,"duration_ms":4000,"hardware_accelerated":true}"#;
+        let parsed: VideoThumbMeta = serde_json::from_slice(legacy).unwrap();
+        assert_eq!(parsed.has_audio, None);
+        std::fs::write(root.join(video_thumbnail_meta_rel_path(sha)), legacy).unwrap();
+        assert!(cache.lookup(&store, sha).is_none());
+
+        let upgraded = cache
+            .ensure(&store, &mock, sha, Path::new("clip.mp4"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(upgraded.meta.has_audio, Some(false));
+        assert_eq!(mock.extract_count(), 2);
+        assert!(cache.lookup(&store, sha).is_some());
         let _ = std::fs::remove_dir_all(&root);
     }
 

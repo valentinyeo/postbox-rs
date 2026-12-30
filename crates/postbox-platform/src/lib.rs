@@ -328,6 +328,13 @@ impl VideoBackend for NativePlatform {
         self.inner.open_session(path)
     }
 
+    fn open_software_session(
+        &self,
+        path: &Path,
+    ) -> Result<Box<dyn VideoPlaybackSession>, PlatformError> {
+        self.inner.open_software_session(path)
+    }
+
     fn hardware_acceleration_available(&self) -> bool {
         self.inner.hardware_acceleration_available()
     }

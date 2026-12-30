@@ -601,18 +601,8 @@ impl Keymap {
                 Action::ClosePalette,
                 "Close command palette",
             ),
-            b(
-                KeyContext::Palette,
-                "j",
-                Action::PaletteNext,
-                "Move palette selection down",
-            ),
-            b(
-                KeyContext::Palette,
-                "k",
-                Action::PalettePrev,
-                "Move palette selection up",
-            ),
+            // Bare `j`/`k` stay off `KeyContext::Palette` because every palette mode has a
+            // focused search box: binding them steals letters from queries like "karin" or "john".
             b(
                 KeyContext::Palette,
                 "ctrl-j",
@@ -1753,7 +1743,7 @@ mod tests {
             Some(Action::MoveViewUp)
         );
         assert_eq!(
-            map.resolve(KeyContext::Palette, "j"),
+            map.resolve(KeyContext::Palette, "ctrl-j"),
             Some(Action::PaletteNext)
         );
         assert_eq!(
@@ -1827,20 +1817,27 @@ mod tests {
     }
 
     #[test]
-    fn links_palette_moves_on_arrows_vim_and_emacs_keys() {
+    fn links_palette_moves_on_arrows_and_ctrl_keys_without_stealing_letters() {
         let map = Keymap::postbox_defaults();
-        for stroke in ["down", "j", "ctrl-j", "ctrl-n"] {
+        for stroke in ["down", "ctrl-j", "ctrl-n"] {
             assert_eq!(
                 map.resolve(KeyContext::Palette, stroke),
                 Some(Action::PaletteNext),
-                "{stroke} moves the Open palette selection down"
+                "{stroke} moves the palette selection down"
             );
         }
-        for stroke in ["up", "k", "ctrl-k", "ctrl-p"] {
+        for stroke in ["up", "ctrl-k", "ctrl-p"] {
             assert_eq!(
                 map.resolve(KeyContext::Palette, stroke),
                 Some(Action::PalettePrev),
-                "{stroke} moves the Open palette selection up"
+                "{stroke} moves the palette selection up"
+            );
+        }
+        for letter in ["j", "k"] {
+            assert_eq!(
+                map.resolve(KeyContext::Palette, letter),
+                None,
+                "bare `{letter}` must type into the palette search input"
             );
         }
         assert_eq!(
@@ -1851,6 +1848,33 @@ mod tests {
             map.resolve(KeyContext::Palette, "escape"),
             Some(Action::ClosePalette)
         );
+    }
+
+    #[test]
+    fn text_input_contexts_never_bind_bare_printable_characters() {
+        let map = Keymap::postbox_defaults();
+        for binding in map.bindings() {
+            let has_text_input = matches!(
+                binding.context,
+                KeyContext::Workspace
+                    | KeyContext::Composer
+                    | KeyContext::ComposerEmpty
+                    | KeyContext::Palette
+                    | KeyContext::EmojiPicker
+                    | KeyContext::GiphyPicker
+                    | KeyContext::ThreadPanel
+                    | KeyContext::ShortcodePopup
+            );
+            if has_text_input {
+                let bytes = binding.stroke.as_bytes();
+                assert!(
+                    !(bytes.len() == 1 && bytes[0].is_ascii_graphic()),
+                    "text-input context {:?} must not bind bare printable {:?}",
+                    binding.context,
+                    binding.stroke
+                );
+            }
+        }
     }
 
     #[test]

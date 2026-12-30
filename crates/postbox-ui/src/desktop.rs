@@ -1912,8 +1912,8 @@ impl PostboxShell {
         self.sync_after_vm_change(window, cx);
     }
 
-    /// Points the palette list widget at the view model's selected row, so a `j`/`k` move
-    /// repaints the same row the view model will act on.
+    /// Points the palette list widget at the view model's selected row, so a `Ctrl+J`/`Ctrl+K`
+    /// move repaints the same row the view model will act on.
     fn sync_palette_widget_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.vm.palette_open() || self.palette_state.read(cx).matched_count() == 0 {
             return;
@@ -1958,8 +1958,8 @@ impl PostboxShell {
                 }
                 self.sync_after_vm_change(window, cx);
             }
-            // `j`/`k`/`Ctrl+N`/`Ctrl+P` walk the open list whatever its mode, so they use the
-            // list's own cursor rather than the sort-views account reorder.
+            // `Ctrl+J`/`Ctrl+K`/`Ctrl+N`/`Ctrl+P` walk the open list whatever its mode, so they
+            // use the list's own cursor rather than the sort-views account reorder.
             PbAction::PaletteNext => {
                 self.vm.palette_next();
                 self.sync_palette_widget_selection(window, cx);
@@ -15106,7 +15106,7 @@ mod desktop_tests {
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find("open-palette-header").is_some());
-            window.press("j", cx);
+            window.press("ctrl-j", cx);
         })
         .unwrap();
         cx.run_until_parked();
@@ -15118,7 +15118,7 @@ mod desktop_tests {
 
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            window.press("k", cx);
+            window.press("ctrl-k", cx);
         })
         .unwrap();
         cx.run_until_parked();
@@ -15136,6 +15136,54 @@ mod desktop_tests {
             let vm = shell.read(cx).view_model();
             assert!(!vm.palette_open());
             assert!(vm.status_notice().is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn bare_j_and_k_in_ctrl_k_palette_do_not_hijack_typing(cx: &mut TestAppContext) {
+        let (handle, shell) = open_shell_with_ctx(cx, seeded_launch_ctx_with_links());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("ctrl-k", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("j", cx);
+            window.press("k", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let vm = shell.read(cx).view_model();
+            assert!(vm.palette_open());
+            assert_eq!(
+                vm.palette_selected_index(),
+                0,
+                "bare j and k must not move the palette selection while typing"
+            );
+        });
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("ctrl-j", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(shell.read(cx).view_model().palette_selected_index(), 1);
+        });
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("ctrl-k", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(shell.read(cx).view_model().palette_selected_index(), 0);
         });
     }
 

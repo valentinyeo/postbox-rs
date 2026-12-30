@@ -16,6 +16,11 @@ pub const MAX_IMAGE_FILE_BYTES: u64 = 32 * 1024 * 1024;
 pub const MAX_GIF_FRAMES: usize = 64;
 /// Decoded byte budget for one animated GIF/WebP.
 const MAX_ANIMATION_BYTES: usize = 8 * 1024 * 1024;
+/// Frames kept per Giphy picker tile.
+pub const GIPHY_PREVIEW_MAX_FRAMES: usize = 12;
+/// Decoded bytes kept per Giphy picker tile: 12 visible tiles take at most 6 MiB of the 16 MiB
+/// texture budget.
+pub const GIPHY_PREVIEW_MAX_BYTES: usize = 512 * 1024;
 
 /// Exact port of `webp.fitBox` (`webp.zig:12-24`): fits `(src_w, src_h)` inside `(max_w, max_h)`
 /// preserving aspect ratio with NO upscaling, clamping zero dimensions to `1`.
@@ -269,32 +274,43 @@ pub fn decode_image_bytes(
     })
 }
 
-fn decode_gif_bytes(
-    bytes: &[u8],
-    max_w: u32,
-    max_h: u32,
-    allow_upscale_2x: bool,
-) -> Result<DecodedImage, MediaError> {
+fn open_gif(bytes: &[u8]) -> Result<GifDecoder<Cursor<&[u8]>>, MediaError> {
     let decoder =
         GifDecoder::new(Cursor::new(bytes)).map_err(|e| MediaError::DecodeFailed(e.to_string()))?;
     let (src_w, src_h) = decoder.dimensions();
     if !decode_allowed(src_w, src_h) {
         return Err(MediaError::PixelBudgetExceeded);
     }
-    decode_animation(
-        decoder.into_frames(),
-        (src_w, src_h),
-        max_w,
-        max_h,
-        allow_upscale_2x,
-    )
+    Ok(decoder)
+}
+
+fn gif_frame_delay_ms(frame: &image::Frame) -> u32 {
+    let (num, den) = frame.delay().numer_denom_ms();
+    num.checked_div(den).map_or(120, |ms| ms.max(20))
+}
+
+fn gif_image_from_frames(
+    (src_width, src_height): (u32, u32),
+    frames: Vec<DecodedFrame>,
+) -> Result<DecodedImage, MediaError> {
+    let Some(first) = frames.first() else {
+        return Err(MediaError::DecodeFailed("empty animation".into()));
+    };
+    Ok(DecodedImage {
+        src_width,
+        src_height,
+        width: first.width,
+        height: first.height,
+        is_animated_gif: frames.len() > 1,
+        frames,
+    })
 }
 
 /// Decodes up to `MAX_GIF_FRAMES` frames within `MAX_ANIMATION_BYTES`. A broken later frame ends
 /// the animation early instead of losing the frames that did decode.
 fn decode_animation(
     source: image::Frames<'_>,
-    (src_width, src_height): (u32, u32),
+    src_dims: (u32, u32),
     max_w: u32,
     max_h: u32,
     allow_upscale_2x: bool,
@@ -307,8 +323,7 @@ fn decode_animation(
             Err(_) if !frames.is_empty() => break,
             Err(e) => return Err(MediaError::DecodeFailed(e.to_string())),
         };
-        let (num, den) = frame.delay().numer_denom_ms();
-        let delay_ms = num.checked_div(den).map_or(120, |ms| ms.max(20));
+        let delay_ms = gif_frame_delay_ms(&frame);
         let dyn_img = DynamicImage::ImageRgba8(frame.into_buffer());
         let decoded =
             downscale_rgba_to_bgra_frame(dyn_img, max_w, max_h, allow_upscale_2x, delay_ms);
@@ -318,17 +333,85 @@ fn decode_animation(
             break;
         }
     }
-    let Some(first) = frames.first() else {
-        return Err(MediaError::DecodeFailed("empty animation".into()));
-    };
-    Ok(DecodedImage {
-        src_width,
-        src_height,
-        width: first.width,
-        height: first.height,
-        is_animated_gif: frames.len() > 1,
-        frames,
-    })
+    gif_image_from_frames(src_dims, frames)
+}
+
+fn decode_gif_bytes(
+    bytes: &[u8],
+    max_w: u32,
+    max_h: u32,
+    allow_upscale_2x: bool,
+) -> Result<DecodedImage, MediaError> {
+    let decoder = open_gif(bytes)?;
+    let src_dims = decoder.dimensions();
+    decode_animation(
+        decoder.into_frames(),
+        src_dims,
+        max_w,
+        max_h,
+        allow_upscale_2x,
+    )
+}
+
+/// Drops every second frame and hands its delay to the frame before it.
+fn thin_frames(frames: &mut Vec<DecodedFrame>) {
+    let mut kept: Vec<DecodedFrame> = Vec::with_capacity(frames.len().div_ceil(2));
+    for (index, frame) in frames.drain(..).enumerate() {
+        if index.is_multiple_of(2) {
+            kept.push(frame);
+        } else if let Some(last) = kept.last_mut() {
+            last.delay_ms = last.delay_ms.saturating_add(frame.delay_ms);
+        }
+    }
+    *frames = kept;
+}
+
+/// Decodes a GIF to evenly spaced frames from its whole length, never more than `max_frames`
+/// frames or `max_anim_bytes` bytes. The first frame is always kept.
+fn decode_gif_bytes_with_budget(
+    bytes: &[u8],
+    max_w: u32,
+    max_h: u32,
+    allow_upscale_2x: bool,
+    max_frames: usize,
+    max_anim_bytes: usize,
+) -> Result<DecodedImage, MediaError> {
+    let decoder = open_gif(bytes)?;
+    let src_dims = decoder.dimensions();
+    let mut frames: Vec<DecodedFrame> = Vec::new();
+    let mut frame_cap = 1usize;
+    let mut stride = 1usize;
+    for (index, frame_res) in decoder.into_frames().enumerate() {
+        let frame = match frame_res {
+            Ok(frame) => frame,
+            // A damaged tail still leaves a usable preview.
+            Err(_) if !frames.is_empty() => break,
+            Err(e) => return Err(MediaError::DecodeFailed(e.to_string())),
+        };
+        if !frames.is_empty() && index.is_multiple_of(stride) && frames.len() >= frame_cap {
+            if frame_cap == 1 {
+                break;
+            }
+            thin_frames(&mut frames);
+            stride *= 2;
+        }
+        let delay_ms = gif_frame_delay_ms(&frame);
+        if !index.is_multiple_of(stride) {
+            if let Some(last) = frames.last_mut() {
+                last.delay_ms = last.delay_ms.saturating_add(delay_ms);
+            }
+            continue;
+        }
+        let dyn_img = DynamicImage::ImageRgba8(frame.into_buffer());
+        let decoded =
+            downscale_rgba_to_bgra_frame(dyn_img, max_w, max_h, allow_upscale_2x, delay_ms);
+        if frames.is_empty() {
+            let frames_in_budget = max_anim_bytes / decoded.byte_size().max(1);
+            frame_cap = frames_in_budget.min(max_frames).max(1);
+        }
+        frames.push(decoded);
+    }
+    gif_image_from_frames(src_dims, frames)
 }
 
 fn decode_webp_bytes(
@@ -401,6 +484,34 @@ pub fn decode_file_sync(
     }
     let bytes = std::fs::read(path)?;
     decode_image_bytes(&bytes, max_w, max_h, allow_upscale_2x)
+}
+
+/// Like `decode_file_sync`, but samples an animated GIF down to `max_frames` frames and
+/// `max_anim_bytes` bytes, so many small previews fit the texture budget together.
+pub fn decode_file_sync_with_anim_budget(
+    path: &Path,
+    max_w: u32,
+    max_h: u32,
+    allow_upscale_2x: bool,
+    max_frames: usize,
+    max_anim_bytes: usize,
+) -> Result<DecodedImage, MediaError> {
+    let meta = std::fs::metadata(path)?;
+    if meta.len() > MAX_IMAGE_FILE_BYTES {
+        return Err(MediaError::FileTooLarge);
+    }
+    let bytes = std::fs::read(path)?;
+    if !is_gif_bytes(&bytes) {
+        return decode_image_bytes(&bytes, max_w, max_h, allow_upscale_2x);
+    }
+    decode_gif_bytes_with_budget(
+        &bytes,
+        max_w,
+        max_h,
+        allow_upscale_2x,
+        max_frames,
+        max_anim_bytes,
+    )
 }
 
 /// Decodes a chat avatar image file and applies bilinear resample + AA circle mask
@@ -915,6 +1026,46 @@ mod tests {
         assert_eq!(decoded_gif.frames.len(), 2);
         assert_eq!(&decoded_gif.frames[0].bgra[0..4], &[0, 0, 255, 255]); // red in BGRA
         assert_eq!(&decoded_gif.frames[1].bgra[0..4], &[255, 0, 0, 255]); // blue in BGRA
+    }
+
+    #[test]
+    fn giphy_preview_budget_samples_the_whole_gif_within_frame_and_byte_caps() {
+        let mut gif = Vec::new();
+        {
+            let mut enc = image::codecs::gif::GifEncoder::new(&mut gif);
+            for shade in 0..24u8 {
+                let color = image::Rgba([shade * 10, 0, 0, 255]);
+                enc.encode_frame(image::Frame::new(RgbaImage::from_pixel(248, 192, color)))
+                    .unwrap();
+            }
+        }
+        let path = std::env::temp_dir().join(format!("pb_giphy_tile_{}.gif", std::process::id()));
+        std::fs::write(&path, &gif).unwrap();
+        let preview = |max_bytes: usize| {
+            let max_frames = GIPHY_PREVIEW_MAX_FRAMES;
+            decode_file_sync_with_anim_budget(&path, 124, 96, false, max_frames, max_bytes).unwrap()
+        };
+
+        let tile = preview(GIPHY_PREVIEW_MAX_BYTES);
+        assert!(tile.is_animated_gif);
+        assert_eq!((tile.width, tile.height), (124, 96));
+        assert!(tile.frames.len() <= GIPHY_PREVIEW_MAX_FRAMES);
+        assert!(tile.byte_size() <= GIPHY_PREVIEW_MAX_BYTES);
+        // Source frames 0, 4, 8, 12, 16 and 20: the loop covers the whole GIF.
+        assert_eq!(tile.frames.len(), 6);
+        assert!(tile.frames[5].bgra[2] >= 190);
+
+        // With bytes to spare the frame cap decides; with none, the first frame still shows.
+        let roomy = preview(usize::MAX);
+        assert_eq!(roomy.frames.len(), GIPHY_PREVIEW_MAX_FRAMES);
+        let still = preview(1);
+        assert_eq!(still.frames.len(), 1);
+        assert!(!still.is_animated_gif);
+
+        // Chat images keep their own, larger budget.
+        let chat = decode_file_sync(&path, 124, 96, false).unwrap();
+        assert_eq!(chat.frames.len(), 24);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

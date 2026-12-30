@@ -2037,14 +2037,18 @@ impl PostboxViewModel {
         let Some(target) = self.m3.giphy_picker.target.clone() else {
             return false;
         };
+        // A repeated click or Enter must not restart the download already running.
+        if self.m3.giphy_picker.downloading_index == Some(index) {
+            return true;
+        }
         let Some(download_generation) = self.m3.giphy_picker.begin_download(index) else {
             return false;
         };
         let gen_id = self.m3.giphy_picker.generation;
         self.set_status_notice(GIPHY_MSG_DOWNLOADING);
         self.emit_sync_command(SyncCommand::DownloadGiphyGif {
+            url: item.attach_url().to_owned(),
             gif_id: item.id,
-            url: item.original.url,
             index,
             generation: gen_id,
             download_generation,
@@ -2055,6 +2059,11 @@ impl PostboxViewModel {
 
     pub fn move_giphy_picker(&mut self, delta_rows: isize, delta_cols: isize) {
         self.m3.giphy_picker.move_grid(delta_rows, delta_cols);
+    }
+
+    /// Scrolls the visible tiles by whole rows. Returns `false` at either end.
+    pub fn scroll_giphy_picker(&mut self, delta_rows: isize) -> bool {
+        self.m3.giphy_picker.scroll_rows(delta_rows)
     }
 
     pub fn close_giphy_picker(&mut self) {

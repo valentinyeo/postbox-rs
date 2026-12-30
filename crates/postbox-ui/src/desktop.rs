@@ -785,6 +785,8 @@ pub struct PostboxShell {
     pub(crate) lightbox_dragged: bool,
     /// Wheel travel not yet turned into a zoom step: trackpads send many small deltas.
     pub(crate) lightbox_wheel_px: f32,
+    /// Wheel travel not yet turned into a row of GIF tiles.
+    pub(crate) giphy_wheel_px: f32,
     emoji_picker_focus: FocusHandle,
     pub(crate) emoji_picker_scroll: gpui_kit::ScrollHandle,
     shortcuts_scroll: gpui_kit::ScrollHandle,
@@ -1205,6 +1207,7 @@ impl PostboxShell {
             lightbox_drag_origin: None,
             lightbox_dragged: false,
             lightbox_wheel_px: 0.0,
+            giphy_wheel_px: 0.0,
             emoji_picker_focus,
             emoji_picker_scroll: gpui_kit::ScrollHandle::new(),
             shortcuts_scroll: gpui_kit::ScrollHandle::new(),
@@ -10386,6 +10389,287 @@ mod desktop_tests {
             assert!(!shell.read(cx).vm.giphy_picker().is_open());
         })
         .unwrap();
+    }
+
+    /// Opens the GIF picker on `count` results and returns its search generation.
+    fn open_ready_giphy_picker(shell: &mut PostboxShell, count: usize) -> u64 {
+        use postbox_media::giphy::{GiphyItem, GiphyPage, GiphyRendition};
+
+        assert!(shell.vm.open_giphy_picker());
+        let generation = shell.vm.giphy_picker().generation;
+        let target = shell.vm.giphy_picker().target.clone().unwrap();
+        let rendition = |name: &str, i: usize| GiphyRendition {
+            url: format!("https://media1.giphy.com/media/Gif{i}/{name}.gif"),
+            width: 200,
+            height: 150,
+            size: 1000,
+        };
+        let items = (0..count)
+            .map(|i| GiphyItem {
+                id: format!("Gif{i}"),
+                title: format!("Title {i}"),
+                preview: rendition("200w", i),
+                original: rendition("giphy", i),
+            })
+            .collect();
+        shell.vm.apply_sync_event(SyncEvent::GiphyResults {
+            generation,
+            target,
+            page: Some(GiphyPage {
+                items,
+                total_count: count as u64,
+                offset: 0,
+            }),
+            error: None,
+        });
+        generation
+    }
+
+    fn animated_gif_bytes(width: u32, height: u32, frames: u8) -> Vec<u8> {
+        let mut gif = Vec::new();
+        {
+            let mut enc = image::codecs::gif::GifEncoder::new(&mut gif);
+            for shade in 0..frames {
+                let color = image::Rgba([shade * 10, 0, 0, 255]);
+                let pixels = image::RgbaImage::from_pixel(width, height, color);
+                enc.encode_frame(image::Frame::new(pixels)).unwrap();
+            }
+        }
+        gif
+    }
+
+    /// PORU-104: chat images behind the picker used to push most GIF tiles out of the texture
+    /// budget, which left them blank.
+    #[gpui_kit::test]
+    fn giphy_picker_keeps_every_visible_tile_resident_and_frees_them_on_close(
+        cx: &mut TestAppContext,
+    ) {
+        let data_dir = unique_desktop_test_dir("giphy_tiles");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        // Three of these fill 15 MB of the 16 MiB texture budget.
+        let chat_gif = data_dir.join("chat.gif");
+        std::fs::write(&chat_gif, animated_gif_bytes(420, 250, 12)).unwrap();
+        let tile_gif = animated_gif_bytes(248, 192, 24);
+        let tile_path = |i: usize| data_dir.join(format!("Gif{i}.gif"));
+        for i in 0..25 {
+            std::fs::write(tile_path(i), &tile_gif).unwrap();
+        }
+
+        let mut ctx = seeded_launch_ctx();
+        let chat = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
+        let template = ctx.store.get_message(&chat, "m1").unwrap().unwrap();
+        for i in 0..3 {
+            let mut message = template.clone();
+            message.msg_id = format!("gif-{i}");
+            message.ts = format!("2025-01-15T12:01:0{i}Z");
+            message.media_kind = Some(postbox_core::MediaKind::Image);
+            message.mime_type = Some("image/gif".into());
+            ctx.store.upsert_message(&message).unwrap();
+        }
+        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+        let resident = |cx: &mut TestAppContext, prefix: &str| {
+            cx.update(|cx| {
+                let keys = shell.read(cx).gpu_textures.resident_keys();
+                keys.iter().filter(|key| key.starts_with(prefix)).count()
+            })
+        };
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                for i in 0..3 {
+                    this.vm.apply_sync_event(SyncEvent::MediaDownloaded {
+                        chat: chat.clone(),
+                        msg_id: format!("gif-{i}"),
+                        path: chat_gif.clone(),
+                        mime_type: "image/gif".into(),
+                        sha256: format!("chat-gif-{i}"),
+                    });
+                }
+                this.sync_after_vm_change(window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(resident(cx, "inline:"), 3);
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                let generation = open_ready_giphy_picker(this, 25);
+                for index in 0..25 {
+                    this.vm.apply_sync_event(SyncEvent::GiphyPreviewReady {
+                        generation,
+                        index,
+                        path: tile_path(index),
+                    });
+                }
+                this.sync_after_vm_change(window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let shell = shell.read(cx);
+            for index in 0..12 {
+                let key = crate::desktop_m3::giphy_tex_key(index, &tile_path(index));
+                let tile = shell.gpu_textures.peek(&key);
+                assert!(tile.is_some_and(|t| t.is_animated), "tile {index} is blank");
+            }
+            assert!(shell.gpu_vram_bytes() <= postbox_media::VRAM_TEXTURE_BUDGET_BYTES);
+        })
+        .unwrap();
+        assert_eq!(resident(cx, "giphy:"), 12, "hidden tiles must not decode");
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                this.vm.close_giphy_picker();
+                this.sync_after_vm_change(window, cx);
+            });
+        })
+        .unwrap();
+        assert_eq!(resident(cx, "giphy:"), 0);
+        cx.run_until_parked();
+        assert_eq!(resident(cx, "giphy:"), 0);
+        assert_eq!(resident(cx, "inline:"), 3, "chat images come back");
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    /// PORU-104: the wheel scrolls the GIF grid and never the chat behind it, and a clicked tile
+    /// reports its download, and a failure, inside the picker.
+    #[gpui_kit::test]
+    fn giphy_picker_wheel_scrolls_tiles_and_click_shows_download_state(cx: &mut TestAppContext) {
+        use gpui_kit::{ScrollDelta, point};
+
+        let mut ctx = seeded_launch_ctx();
+        let chat = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
+        let template = ctx.store.get_message(&chat, "m1").unwrap().unwrap();
+        for index in 1..60 {
+            let mut message = template.clone();
+            message.msg_id = format!("history-{index}");
+            message.ts = format!("2025-01-15T12:00:{index:02}Z");
+            message.body = format!("Message {index} behind the GIF picker");
+            ctx.store.upsert_message(&message).unwrap();
+        }
+        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+        cx.run_until_parked();
+
+        // Park the chat mid-history, where a leaked wheel event could move it either way.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let timeline_state = shell.read(cx).timeline_state.clone();
+            timeline_state.update(cx, |state, cx| {
+                state.scroll_to_offset(
+                    gpui_kit::ListOffset {
+                        item_ix: 20,
+                        offset_in_item: px(5.0),
+                    },
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            shell.update(cx, |this, cx| {
+                open_ready_giphy_picker(this, 25);
+                this.sync_after_vm_change(window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let chat_top = |cx: &App| shell.read(cx).timeline_state.read(cx).logical_scroll_top();
+            let chat_before = chat_top(cx);
+            assert!(window.try_find("giphy-tile-11").is_some());
+            assert!(window.try_find("giphy-tile-12").is_none());
+
+            // Short trackpad travel adds up instead of jumping a row per event.
+            let nudge = ScrollDelta::Pixels(point(px(0.0), px(-15.0)));
+            window.scroll("giphy-picker-card", nudge, cx);
+            window.render_frame(cx);
+            assert!(window.try_find("giphy-tile-12").is_none());
+
+            let notch = ScrollDelta::Lines(point(0.0, -3.0));
+            window.scroll("giphy-picker-card", notch, cx);
+            window.render_frame(cx);
+            for index in 4..16 {
+                let id = format!("giphy-tile-{index}");
+                assert!(window.try_find(id).is_some(), "tile {index}");
+            }
+            assert!(window.try_find("giphy-tile-3").is_none());
+            assert_eq!(chat_top(cx), chat_before);
+            let footer = window.find("giphy-picker-footer");
+            let label = footer.label().unwrap();
+            assert!(label.starts_with("Showing 5-16 of 25"), "{label}");
+
+            let notch_up = ScrollDelta::Lines(point(0.0, 3.0));
+            window.scroll("giphy-picker-card", notch_up, cx);
+            window.render_frame(cx);
+            assert!(window.try_find("giphy-tile-0").is_some());
+            window.scroll("giphy-picker-card", notch, cx);
+            window.render_frame(cx);
+            assert_eq!(chat_top(cx), chat_before);
+            window.click("giphy-tile-12", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("giphy-picker-footer").label(),
+                Some("Downloading GIF...")
+            );
+            assert!(window.try_find("giphy-tile-loading-12").is_some());
+            shell.update(cx, |this, cx| {
+                let picker = this.vm.giphy_picker();
+                assert_eq!(picker.downloading_index, Some(12));
+                let failed = SyncEvent::GiphyError {
+                    generation: picker.generation,
+                    index: 12,
+                    download_generation: picker.active_download_generation.unwrap(),
+                    message: "GIF download failed".into(),
+                };
+                this.vm.apply_sync_event(failed);
+                this.sync_after_vm_change(window, cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("giphy-picker-footer").label(),
+                Some("GIF download failed")
+            );
+            assert!(window.try_find("giphy-tile-loading-12").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn giphy_picker_enter_downloads_the_selected_gif_exactly_once(cx: &mut TestAppContext) {
+        let (handle, shell) = open_shell_with_ctx(cx, seeded_launch_ctx());
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                open_ready_giphy_picker(this, 25);
+                this.sync_after_vm_change(window, cx);
+                this.vm.take_emitted_sync_commands();
+            });
+            window.render_frame(cx);
+            window.press("right", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        shell.update(cx, |this, _| {
+            // One Enter starts exactly one download.
+            assert_eq!(this.vm.giphy_picker().download_generation, 1);
+            let commands = this.vm.take_emitted_sync_commands();
+            let downloads: Vec<usize> = commands
+                .iter()
+                .filter_map(|cmd| match cmd {
+                    SyncCommand::DownloadGiphyGif { index, .. } => Some(*index),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(downloads, [1]);
+        });
     }
 
     #[gpui_kit::test]

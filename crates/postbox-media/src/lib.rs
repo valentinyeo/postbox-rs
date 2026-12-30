@@ -15,6 +15,9 @@ pub mod video;
 
 use thiserror::Error;
 
+pub use decode::{
+    GIPHY_PREVIEW_MAX_BYTES, GIPHY_PREVIEW_MAX_FRAMES, decode_file_sync_with_anim_budget,
+};
 pub use video::{
     CachedVideoThumbnail, INLINE_VIDEO_MAX_H, INLINE_VIDEO_MAX_W, INLINE_VIDEO_MIN_STEP_MS,
     MAX_INLINE_LOOP_DURATION_MS, MAX_INLINE_VIDEO_BYTES, MAX_INLINE_VIDEO_FRAMES,

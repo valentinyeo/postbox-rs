@@ -1782,9 +1782,9 @@ impl SyncEngine {
         if !matches!(self.store.get_message(chat, msg_id), Ok(None)) {
             return false;
         }
-        let wiped = self
-            .store
-            .wipe_messages_completely(chat, &[media_id.to_owned()], media_cache_key);
+        let wiped =
+            self.store
+                .wipe_messages_completely(chat, &[media_id.to_owned()], media_cache_key);
         if let Ok((_, artifacts)) = wiped {
             unlink_wiped_media(self.downloader.cache_dir(), &artifacts);
         }

@@ -15,6 +15,7 @@ use crate::theme::ShadcnPalette;
 use crate::timeline::{
     TextSegment, is_safe_link_target, split_text_and_links, unescape_slack_entities,
 };
+use crate::viewmodel::PostboxViewModel;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::ObservedElement;
 use gpui_kit::base::SelectableText;
@@ -499,6 +500,22 @@ pub(crate) const VIDEO_PLAYER_KEY_PREFIX: &str = "videoplayer:";
 
 /// Messages on each side of the selected one whose images decode before the rest.
 const SELECTION_PRIORITY_RADIUS: usize = 10;
+/// Newest messages with images that stay resident whatever else decodes: the bottom of the
+/// chat is what the user looks at while typing. Also caps the scrolled-to rows.
+pub(crate) const MAX_PRIORITY_NEWEST_INLINE_IMAGES: usize = 8;
+/// Newest thread panel messages with images that stay resident.
+const MAX_PRIORITY_NEWEST_THREAD_IMAGES: usize = 4;
+/// Inline images decoded per refresh. Queueing the whole history would only make old photos
+/// evict the visible ones from the texture budget.
+pub(crate) const MAX_QUEUED_INLINE_IMAGES: usize = 16;
+/// Sidebar avatars decoded per refresh.
+pub(crate) const MAX_QUEUED_SIDEBAR_AVATARS: usize = 40;
+/// Sidebar rows above and below the selected chat, and at the top, whose avatars decode.
+const SIDEBAR_AVATAR_ROWS_ABOVE: usize = 12;
+const SIDEBAR_AVATAR_ROWS_BELOW: usize = 16;
+const SIDEBAR_AVATAR_TOP_ROWS: usize = 24;
+/// Link preview thumbnails decoded per refresh.
+const MAX_QUEUED_UNFURL_THUMBS: usize = 12;
 
 pub(crate) fn inline_media_tex_key(chat_id: &str, msg_id: &str, path: &Path) -> String {
     format!(
@@ -555,6 +572,31 @@ pub(crate) fn is_transient_chat_texture_key(key: &str, chat_id: &str) -> bool {
         || key.starts_with(&format!("{VIDEO_THUMB_KEY_PREFIX}{chat_id}:"))
         || key.starts_with(VIDEO_PLAYER_KEY_PREFIX)
         || key.starts_with(UNFURL_KEY_PREFIX)
+}
+
+/// Texture key and file of every downloaded image in a message, extra files included.
+fn inline_image_files(vm: &PostboxViewModel, msg: &Message) -> Vec<(String, PathBuf)> {
+    let mut media_ids: Vec<&str> = Vec::new();
+    if postbox_media::lightbox::is_viewer_image(msg) {
+        media_ids.push(msg.msg_id.as_str());
+    }
+    if !msg.deleted {
+        for extra in vm.extra_media_for(&msg.chat, &msg.msg_id) {
+            if extra.media_kind.is_viewer_image() {
+                media_ids.push(extra.media_id.as_str());
+            }
+        }
+    }
+    media_ids
+        .into_iter()
+        .filter_map(|media_id| {
+            let path = vm.media_path_for(&msg.chat, media_id)?;
+            Some((
+                inline_media_tex_key(&msg.chat.id, media_id, path),
+                path.clone(),
+            ))
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug)]
@@ -643,7 +685,7 @@ pub(crate) struct GpuTextureLru {
     pending_queue: VecDeque<DecodeJob>,
     queued_or_in_flight: HashSet<String>,
     failed_keys: HashSet<String>,
-    /// Textures that later decodes must not push out of the budget.
+    /// Textures that later decodes must not push out of the budget, most wanted first.
     priority_keys: Vec<String>,
     in_flight: usize,
     max_concurrent: usize,
@@ -680,6 +722,12 @@ impl GpuTextureLru {
         self.lru.keys()
     }
 
+    /// Keys protected from eviction, most wanted first (test observability).
+    #[cfg(test)]
+    pub fn priority_keys(&self) -> &[String] {
+        &self.priority_keys
+    }
+
     pub fn peek(&self, key: &str) -> Option<&GpuTextureEntry> {
         self.lru.peek(key)
     }
@@ -708,6 +756,14 @@ impl GpuTextureLru {
     /// Names the textures that stay resident while less important images decode after them.
     pub fn set_priority_keys(&mut self, keys: Vec<String>) {
         self.priority_keys = keys;
+    }
+
+    /// Priority images decode first, so without a touch they would also be evicted first. The
+    /// most wanted key is touched last, so it is the last one to go if they overflow the budget.
+    fn touch_priority_keys(&mut self) {
+        for priority_key in self.priority_keys.iter().rev() {
+            let _ = self.lru.get(priority_key);
+        }
     }
 
     pub fn pop_next_job(&mut self) -> Option<DecodeJob> {
@@ -743,10 +799,7 @@ impl GpuTextureLru {
             self.failed_keys.insert(key.to_owned());
             return false;
         };
-        // Priority images decode first, so without a touch they would also be evicted first.
-        for priority_key in &self.priority_keys {
-            let _ = self.lru.get(priority_key);
-        }
+        self.touch_priority_keys();
         let evicted = self.lru.insert(key.to_owned(), entry, byte_size);
         for (_k, old_entry) in evicted {
             for frame in old_entry.frames {
@@ -768,9 +821,7 @@ impl GpuTextureLru {
         }
         let byte_size = decoded.byte_size();
         let entry = decoded_to_gpu_entry(decoded.clone())?;
-        for priority_key in &self.priority_keys {
-            let _ = self.lru.get(priority_key);
-        }
+        self.touch_priority_keys();
         let evicted = self.lru.insert(key.to_owned(), entry.clone(), byte_size);
         for (_k, old_entry) in evicted {
             for frame in old_entry.frames {
@@ -1078,42 +1129,64 @@ impl PostboxShell {
             let thread_msgs: &[Message] = vm
                 .thread_panel()
                 .map_or(&[], |panel| panel.messages.as_slice());
-            // Quote thumbnails and the area around the selection (a jump target) decode first.
-            let mut priority: Vec<&Message> = vm.quoted_messages().values().collect();
-            if let Some(selected) = vm.selected_message() {
-                priority.push(selected);
-            }
+            let has_image = |m: &&Message| !inline_image_files(vm, m).is_empty();
+            // What is on screen decodes first and stays resident: the selection, the rows
+            // scrolled to, and the newest images. Then quote thumbnails and the area around
+            // the selection (a jump target).
+            let mut priority: Vec<&Message> = vm.selected_message().into_iter().collect();
+            priority.extend(
+                self.scrolled_to_messages(cx)
+                    .into_iter()
+                    .filter(has_image)
+                    .take(MAX_PRIORITY_NEWEST_INLINE_IMAGES),
+            );
+            priority.extend(
+                messages
+                    .iter()
+                    .rev()
+                    .filter(has_image)
+                    .take(MAX_PRIORITY_NEWEST_INLINE_IMAGES),
+            );
+            priority.extend(
+                thread_msgs
+                    .iter()
+                    .rev()
+                    .filter(has_image)
+                    .take(MAX_PRIORITY_NEWEST_THREAD_IMAGES),
+            );
+            // Quotes follow the replies that show them, so the cap drops off-screen ones first.
+            priority.extend(
+                self.scrolled_to_messages(cx)
+                    .into_iter()
+                    .chain(messages.iter().rev())
+                    .chain(thread_msgs.iter().rev())
+                    .filter_map(|m| vm.resolve_quoted_message(m.reply_to_id.as_deref()?))
+                    .filter(has_image)
+                    .take(MAX_QUEUED_INLINE_IMAGES),
+            );
             if let Some(idx) = vm.selected_message_idx() {
                 let end = (idx + SELECTION_PRIORITY_RADIUS + 1).min(messages.len());
                 let start = idx.saturating_sub(SELECTION_PRIORITY_RADIUS).min(end);
                 priority.extend(&messages[start..end]);
             }
+            let priority_len = priority.len();
             let rest = messages.iter().rev().chain(thread_msgs.iter().rev());
-            let mut seen: HashSet<(String, String)> = HashSet::new();
-            for (rank, m) in priority.iter().copied().chain(rest).enumerate() {
-                let mut media_ids: Vec<&str> = Vec::new();
-                if postbox_media::lightbox::is_viewer_image(m) {
-                    media_ids.push(m.msg_id.as_str());
+            let mut seen: HashSet<String> = HashSet::new();
+            for (rank, m) in priority.into_iter().chain(rest).enumerate() {
+                if jobs.len() >= MAX_QUEUED_INLINE_IMAGES {
+                    break;
                 }
-                if !m.deleted {
-                    for extra in vm.extra_media_for(&m.chat, &m.msg_id) {
-                        if extra.media_kind.is_viewer_image() {
-                            media_ids.push(extra.media_id.as_str());
-                        }
+                for (key, path) in inline_image_files(vm, m) {
+                    if jobs.len() >= MAX_QUEUED_INLINE_IMAGES {
+                        break;
                     }
-                }
-                for media_id in media_ids {
-                    let Some(path) = vm.media_path_for(&m.chat, media_id) else {
-                        continue;
-                    };
-                    if !seen.insert((m.chat.id.clone(), media_id.to_owned())) {
+                    if !seen.insert(key.clone()) {
                         continue;
                     }
-                    let key = inline_media_tex_key(&m.chat.id, media_id, path);
-                    if rank < priority.len() {
+                    if rank < priority_len {
                         priority_keys.push(key.clone());
                     }
-                    jobs.push((key, path.clone()));
+                    jobs.push((key, path));
                 }
             }
         }
@@ -1190,14 +1263,24 @@ impl PostboxShell {
             self.gpu_textures.enqueue(job);
         }
 
-        // 5. Sidebar chat avatars (circle masked)
+        // 5. Sidebar chat avatars (circle masked): the rows on screen, then the neighborhood of
+        //    the selected chat, then the top of the list.
+        let around_selected = self.vm.selected_chat_idx().map_or(0..0, |ix| {
+            ix.saturating_sub(SIDEBAR_AVATAR_ROWS_ABOVE)..ix + SIDEBAR_AVATAR_ROWS_BELOW
+        });
+        let mut seen_rows: HashSet<usize> = HashSet::new();
         let avatar_jobs: Vec<(String, PathBuf)> = self
-            .sidebar_rows_cache
-            .iter()
-            .filter_map(|row| {
+            .sidebar_visible_rows
+            .clone()
+            .chain(around_selected)
+            .chain(0..SIDEBAR_AVATAR_TOP_ROWS)
+            .filter(|ix| seen_rows.insert(*ix))
+            .filter_map(|ix| {
+                let row = self.sidebar_rows_cache.get(ix)?;
                 let path = self.vm.avatar_path_for(&row.chat.key)?;
                 Some((avatar_tex_key(&row.chat.key, path), path.clone()))
             })
+            .take(MAX_QUEUED_SIDEBAR_AVATARS)
             .collect();
         for (key, path) in avatar_jobs {
             self.gpu_textures.enqueue(DecodeJob {
@@ -1256,17 +1339,18 @@ impl PostboxShell {
             }
         }
 
-        // 8. Visible link unfurl card thumbnails and direct-image unfurl previews, unless the
-        //    Giphy picker covers them
+        // 8. Visible link unfurl card thumbnails and direct-image unfurl previews, newest first,
+        //    unless the Giphy picker covers them
         let unfurl_thread_msgs: &[Message] = self
             .vm
             .thread_panel()
             .map_or(&[], |panel| panel.messages.as_slice());
+        let mut seen_unfurls: HashSet<String> = HashSet::new();
         let unfurl_jobs: Vec<(String, PathBuf, (u32, u32))> = self
-            .vm
-            .messages()
-            .iter()
-            .chain(unfurl_thread_msgs.iter())
+            .scrolled_to_messages(cx)
+            .into_iter()
+            .chain(self.vm.messages().iter().rev())
+            .chain(unfurl_thread_msgs.iter().rev())
             .filter(|_| !giphy_open)
             .filter_map(|msg| {
                 let (card, _) = self.vm.unfurl_card_for_message(msg)?;
@@ -1282,6 +1366,8 @@ impl PostboxShell {
                     max_dims,
                 ))
             })
+            .filter(|(key, _, _)| seen_unfurls.insert(key.clone()))
+            .take(MAX_QUEUED_UNFURL_THUMBS)
             .collect();
         for (key, path, max_dims) in unfurl_jobs {
             self.gpu_textures.enqueue(DecodeJob {

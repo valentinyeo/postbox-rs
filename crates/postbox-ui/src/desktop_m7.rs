@@ -16,7 +16,9 @@ use gpui_kit::{
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Task,
     WeakEntity, Window, div, px, rgb,
 };
-use postbox_core::control::{ControlRequest, ControlResponse, decode_request, encode_response};
+use postbox_core::control::{
+    ControlRequest, ControlResponse, FpsMeter, decode_request, encode_response,
+};
 use postbox_core::crash::ExitKind;
 use postbox_platform::control_pipe::Transport;
 use postbox_platform::os_integration::route_line;
@@ -602,7 +604,7 @@ impl PostboxShell {
                     if let Some(reply) = job.reply {
                         reply.set(encode_response(&response));
                     }
-                    changed = true;
+                    changed |= control_request_mutates_ui(&request);
                 }
             }
         }
@@ -631,7 +633,7 @@ impl PostboxShell {
             counters.working_set_kb = stats.working_set_kb();
             counters.private_usage_kb = stats.private_usage_kb();
         }
-        LiveTelemetry::new(counters, self.fps_meter.fps())
+        LiveTelemetry::new(counters, self.fps_meter.fps(now_millis()))
     }
 
     /// Records the clean exit, so the next run knows the last one ended normally.
@@ -1058,7 +1060,7 @@ fn native_replacer() -> Box<dyn postbox_platform::AtomicReplacer> {
 /// Frames-per-second meter shared between the render tick and `postboxctl status`.
 #[derive(Debug, Clone, Default)]
 pub struct SharedFpsMeter {
-    inner: Arc<Mutex<postbox_core::control::FpsMeter>>,
+    inner: Arc<Mutex<FpsMeter>>,
     frames: Arc<std::sync::atomic::AtomicU64>,
     opened_ms: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -1075,13 +1077,36 @@ impl SharedFpsMeter {
             .store(now_ms, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Completed-window frames per second; `0.0` while nothing has painted twice.
-    pub fn fps(&self) -> f64 {
+    /// Completed-window frames per second; `0.0` before the first window closes and once no
+    /// frame has painted for a whole window, so an idle shell never reports its last busy rate.
+    pub fn fps(&self, now_ms: u64) -> f64 {
+        let last_frame_ms = self.opened_ms.load(std::sync::atomic::Ordering::Relaxed);
+        if now_ms.saturating_sub(last_frame_ms) >= FpsMeter::WINDOW_MS {
+            return 0.0;
+        }
         self.inner.lock().map(|meter| meter.fps()).unwrap_or(0.0)
     }
 }
 
-/// Spawns the timer that turns the OS queue into UI work.
+/// Whether a control request can change what the shell shows. Read-only queries are answered
+/// without a sync or a repaint, so polling `postboxctl status` costs no frames.
+fn control_request_mutates_ui(request: &ControlRequest) -> bool {
+    match request {
+        ControlRequest::Status
+        | ControlRequest::Chats { .. }
+        | ControlRequest::Search { .. }
+        | ControlRequest::Messages { .. } => false,
+        ControlRequest::Theme { .. }
+        | ControlRequest::Font { .. }
+        | ControlRequest::View { .. }
+        | ControlRequest::Select { .. }
+        | ControlRequest::Archive { .. }
+        | ControlRequest::Unarchive { .. }
+        | ControlRequest::ArchiveMany { .. } => true,
+    }
+}
+
+/// Spawns the timer that turns the OS queue into UI work. An idle tick paints nothing.
 pub fn spawn_os_pump(window: &mut Window, cx: &mut Context<PostboxShell>) -> Task<()> {
     cx.spawn_in(
         window,
@@ -1092,7 +1117,10 @@ pub fn spawn_os_pump(window: &mut Window, cx: &mut Context<PostboxShell>) -> Tas
             if this
                 .update_in(cx, |shell, window, cx| {
                     shell.pump_os_commands(window, cx);
-                    cx.notify();
+                    // No frame is painted while idle, so an old status card folds from here.
+                    if shell.vm.tick_status_card(now_millis()) {
+                        cx.notify();
+                    }
                 })
                 .is_err()
             {
@@ -1182,5 +1210,60 @@ mod update_scheduling_tests {
         assert_eq!(UPDATE_CHECK_INTERVAL_MS, 2 * 60 * 1000);
         // A first check would otherwise land inside the cold-start measurement window.
         const { assert!(UPDATE_FIRST_CHECK_DELAY_MS >= 10_000) };
+    }
+
+    #[test]
+    fn only_control_requests_that_change_the_shell_mutate_the_ui() {
+        let id = || "c1".to_owned();
+        let read_only = [
+            ControlRequest::Status,
+            ControlRequest::Chats {
+                provider: None,
+                archived: false,
+                all: false,
+                limit: None,
+            },
+            ControlRequest::Search { text: "hi".into() },
+            ControlRequest::Messages {
+                id: None,
+                limit: None,
+            },
+        ];
+        for request in &read_only {
+            assert!(!control_request_mutates_ui(request), "{request:?}");
+        }
+        let mutating = [
+            ControlRequest::Theme {
+                theme: postbox_core::ThemeChoice::ZincDark,
+            },
+            ControlRequest::Font { percent: 110 },
+            ControlRequest::View {
+                target: "inbox".into(),
+            },
+            ControlRequest::Select {
+                id: id(),
+                provider: None,
+                account: None,
+            },
+            ControlRequest::Archive { id: id() },
+            ControlRequest::Unarchive { id: id() },
+            ControlRequest::ArchiveMany {
+                ids: vec![id()],
+                archived: true,
+            },
+        ];
+        for request in &mutating {
+            assert!(control_request_mutates_ui(request), "{request:?}");
+        }
+    }
+
+    #[test]
+    fn the_fps_meter_reads_zero_once_painting_stops() {
+        let meter = SharedFpsMeter::default();
+        for frame in 0..=20u64 {
+            meter.on_frame(1_000 + frame * 50, frame);
+        }
+        assert!(meter.fps(2_100) > 0.0, "a painting shell reports its rate");
+        assert_eq!(meter.fps(2_000 + FpsMeter::WINDOW_MS), 0.0);
     }
 }

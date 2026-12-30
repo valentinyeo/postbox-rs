@@ -42,6 +42,8 @@ pub struct EmojiCatalog {
     /// Entries whose glyph carries `U+FE0F`, keyed without it.
     by_bare_emoji: HashMap<String, usize>,
     gemoji_aliases: Vec<(&'static str, &'static str)>, // (code, emoji)
+    /// Per entry, the short alias to show people; `None` falls back to `normalized_code`.
+    preferred_aliases: Vec<Option<&'static str>>,
 }
 
 static CATALOG: OnceLock<EmojiCatalog> = OnceLock::new();
@@ -99,12 +101,48 @@ impl EmojiCatalog {
             }
         }
 
-        Self {
+        let mut catalog = Self {
             entries,
             by_emoji,
             by_bare_emoji,
             gemoji_aliases,
+            preferred_aliases: Vec::new(),
+        };
+        catalog.preferred_aliases = catalog.pick_preferred_aliases();
+        catalog
+    }
+
+    /// First alias of each entry that opens the composer autocomplete and resolves back to the
+    /// same emoji. `:dog:` types 🐕, so 🐶 must not advertise it.
+    fn pick_preferred_aliases(&self) -> Vec<Option<&'static str>> {
+        // An exact code is always the shortest prefix match, so `resolve_shortcode` returns its
+        // first owner in this order.
+        let mut owners: HashMap<&str, &str> =
+            HashMap::with_capacity(self.entries.len() + self.gemoji_aliases.len());
+        for entry in &self.entries {
+            owners.entry(&entry.normalized_code).or_insert(entry.emoji);
         }
+        for &(alias, emoji) in &self.gemoji_aliases {
+            owners.entry(alias).or_insert(emoji);
+        }
+
+        let mut preferred = vec![None; self.entries.len()];
+        for &(alias, emoji) in &self.gemoji_aliases {
+            let Some(idx) = self.index_of(emoji) else {
+                continue;
+            };
+            let typeable = alias.starts_with(|c: char| c.is_ascii_alphabetic())
+                && alias.bytes().all(is_shortcode_char);
+            if preferred[idx].is_none()
+                && typeable
+                && owners
+                    .get(alias)
+                    .is_some_and(|owner| same_emoji(owner, emoji))
+            {
+                preferred[idx] = Some(alias);
+            }
+        }
+        preferred
     }
 
     pub fn len(&self) -> usize {
@@ -130,6 +168,23 @@ impl EmojiCatalog {
             .get(&*bare)
             .or_else(|| self.by_bare_emoji.get(&*bare))
             .copied()
+    }
+
+    /// The short code to show for an entry, without colons: `laughing` for 😆.
+    pub fn preferred_shortcode(&self, index: usize) -> Option<&str> {
+        let entry = self.entries.get(index)?;
+        let alias = self.preferred_aliases.get(index).copied().flatten();
+        Some(alias.unwrap_or(&entry.normalized_code))
+    }
+
+    /// `preferred_shortcode` by glyph. The catalog holds no skin tones, so a toned emoji shows
+    /// the code of its base.
+    pub fn preferred_shortcode_for_emoji(&self, emoji: &str) -> Option<&str> {
+        let index = self.index_of(emoji).or_else(|| {
+            let base = emoji.replace(|c: char| ('\u{1F3FB}'..='\u{1F3FF}').contains(&c), "");
+            self.index_of(&base)
+        })?;
+        self.preferred_shortcode(index)
     }
 
     /// Every entry of `category` in catalog order. `Recent` has no entries of its own.
@@ -1154,6 +1209,51 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn preferred_shortcodes_are_short_typeable_and_resolve_back() {
+        let cat = EmojiCatalog::global();
+        for (emoji, code) in [
+            ("😆", "laughing"),
+            ("😂", "joy"),
+            ("👍", "thumbsup"),
+            ("👎", "thumbsdown"),
+            ("❤️", "heart"),
+            ("❤", "heart"),
+        ] {
+            assert_eq!(cat.preferred_shortcode_for_emoji(emoji), Some(code));
+            let resolved = cat.resolve_shortcode(code).unwrap();
+            assert!(same_emoji(resolved, emoji), "{code} gave {resolved}");
+        }
+        let typing = detect_shortcode_at_caret(":laughing:", 10).unwrap();
+        assert!(typing.closed);
+        assert_eq!(cat.resolve_shortcode(&typing.query), Some("😆"));
+
+        // Every alias picked over the CLDR name types the emoji it is shown for.
+        for (entry, alias) in cat.entries.iter().zip(&cat.preferred_aliases) {
+            if let Some(alias) = alias {
+                let resolved = cat.resolve_shortcode(alias).unwrap();
+                assert!(same_emoji(resolved, entry.emoji), "{alias}");
+            }
+        }
+    }
+
+    #[test]
+    fn preferred_shortcode_falls_back_to_the_cldr_name() {
+        let cat = EmojiCatalog::global();
+        // No alias at all.
+        assert_eq!(
+            cat.preferred_shortcode_for_emoji("🙂"),
+            Some("slightly_smiling_face")
+        );
+        // `:dog:` types 🐕, so 🐶 keeps its own name.
+        assert_eq!(cat.resolve_shortcode("dog"), Some("🐕"));
+        assert_eq!(cat.preferred_shortcode_for_emoji("🐶"), Some("dog_face"));
+        assert_eq!(cat.preferred_shortcode_for_emoji("👍🏽"), Some("thumbsup"));
+        assert_eq!(cat.preferred_shortcode_for_emoji(":custom_fixture:"), None);
+        assert_eq!(cat.preferred_shortcode_for_emoji(""), None);
+        assert_eq!(cat.preferred_shortcode(cat.len()), None);
     }
 
     #[test]

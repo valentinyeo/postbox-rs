@@ -95,22 +95,154 @@ pub(crate) fn reaction_tooltip_entries(reaction: &Reaction) -> Option<ReactionTo
     })
 }
 
-#[derive(Clone)]
-struct ReactionTooltipView {
-    emoji: String,
-    entries: ReactionTooltipEntries,
+/// The `:name:` to type for a reaction, or `None` when the glyph has no known code. Loads the
+/// emoji catalog, so call it on hover and never while the message list renders.
+pub(crate) fn reaction_shortcode_label(raw_emoji: &str, display_emoji: &str) -> Option<String> {
+    if let Some(code) = EmojiCatalog::global().preferred_shortcode_for_emoji(display_emoji) {
+        return Some(format!(":{code}:"));
+    }
+    let raw = raw_emoji.trim();
+    (raw.len() > 2 && raw.starts_with(':') && raw.ends_with(':')).then(|| raw.to_owned())
+}
+
+/// The CLDR name, unless it only repeats the shortcode in words.
+fn emoji_name_line(code: &str, name: &'static str) -> Option<&'static str> {
+    let repeats = code.replace('_', " ").eq_ignore_ascii_case(name);
+    (!repeats).then_some(name)
+}
+
+/// Hover card naming one emoji: the glyph, its `:shortcode:` and its full name.
+struct EmojiShortcodeTooltipView {
+    /// `None` for custom emoji, whose image is already under the pointer.
+    glyph: Option<&'static str>,
+    /// With both colons.
+    label: String,
+    name: Option<&'static str>,
     popover_bg: u32,
     border: u32,
     fg: u32,
     muted_fg: u32,
 }
 
+impl EmojiShortcodeTooltipView {
+    fn for_catalog_emoji(index: usize, p: &ShadcnPalette) -> Self {
+        let catalog = EmojiCatalog::global();
+        let code = catalog.preferred_shortcode(index).unwrap_or_default();
+        let entry = catalog.get(index);
+        Self {
+            glyph: entry.map(|e| e.emoji),
+            name: entry.and_then(|e| emoji_name_line(code, e.name)),
+            ..Self::for_label(format!(":{code}:"), p)
+        }
+    }
+
+    fn for_label(label: String, p: &ShadcnPalette) -> Self {
+        Self {
+            glyph: None,
+            label,
+            name: None,
+            popover_bg: p.popover,
+            border: p.border,
+            fg: p.foreground,
+            muted_fg: p.muted_foreground,
+        }
+    }
+}
+
+impl Render for EmojiShortcodeTooltipView {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        // Laid out at minimum size like the reaction tooltip: no line may wrap.
+        let card = div()
+            .id("emoji-shortcode-tooltip")
+            .test_support()
+            .bg(rgb(self.popover_bg))
+            .border_1()
+            .border_color(rgb(self.border))
+            .rounded(px(8.0))
+            .px_2p5()
+            .py_1p5()
+            .shadow_md()
+            .flex()
+            .items_center()
+            .gap_2()
+            .when_some(self.glyph, |el, glyph| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(16.0))
+                        .line_height(px(20.0))
+                        .whitespace_nowrap()
+                        .child(glyph),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .font_family(crate::FONT_MONO)
+                            .text_size(px(TYPE_LABEL_PX))
+                            .line_height(px(16.0))
+                            .text_color(rgb(self.fg))
+                            .whitespace_nowrap()
+                            .child(self.label.clone()),
+                    )
+                    .when_some(self.name, |el, name| {
+                        el.child(
+                            div()
+                                .max_w(px(220.0))
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .text_size(px(11.0))
+                                .line_height(px(14.0))
+                                .text_color(rgb(self.muted_fg))
+                                .child(name),
+                        )
+                    }),
+            );
+        div()
+            .pt_2()
+            .pl_1()
+            .font_family(crate::FONT_SANS)
+            .child(card)
+    }
+}
+
+#[derive(Clone)]
+struct ReactionTooltipView {
+    emoji: String,
+    /// With both colons.
+    shortcode: Option<String>,
+    /// `None` when nobody is known by name.
+    entries: Option<ReactionTooltipEntries>,
+    popover_bg: u32,
+    border: u32,
+    fg: u32,
+    muted_fg: u32,
+}
+
+impl ReactionTooltipView {
+    /// A custom emoji has no glyph, only its code, which must not show twice.
+    fn glyph(&self) -> Option<String> {
+        (self.shortcode.as_ref() != Some(&self.emoji)).then(|| self.emoji.clone())
+    }
+}
+
 impl Render for ReactionTooltipView {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let extra = match self.entries.extra_count {
+        let names = self.entries.iter().flat_map(|entries| &entries.names);
+        let extra = match self.entries.as_ref().map_or(0, |e| e.extra_count) {
             0 => None,
             1 => Some("+1 other".to_owned()),
             n => Some(format!("+{n} others")),
+        };
+        let code_fg = if self.entries.is_some() {
+            self.muted_fg
+        } else {
+            self.fg
         };
         // GPUI lays tooltips out at their minimum size, so every line must refuse to wrap. The
         // padding keeps the card clear of the pointer.
@@ -128,14 +260,16 @@ impl Render for ReactionTooltipView {
             .items_start()
             .gap_2()
             .text_color(rgb(self.fg))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(14.0))
-                    .line_height(px(18.0))
-                    .whitespace_nowrap()
-                    .child(self.emoji.clone()),
-            )
+            .when_some(self.glyph(), |el, glyph| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(14.0))
+                        .line_height(px(18.0))
+                        .whitespace_nowrap()
+                        .child(glyph),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -143,7 +277,15 @@ impl Render for ReactionTooltipView {
                     .gap_0p5()
                     .text_size(px(TYPE_LABEL_PX))
                     .line_height(px(16.0))
-                    .children(self.entries.names.iter().map(|name| {
+                    .when_some(self.shortcode.clone(), |el, code| {
+                        el.child(
+                            div()
+                                .whitespace_nowrap()
+                                .text_color(rgb(code_fg))
+                                .child(code),
+                        )
+                    })
+                    .children(names.map(|name| {
                         div()
                             .max_w(px(220.0))
                             .overflow_hidden()
@@ -1474,6 +1616,7 @@ impl PostboxShell {
         }
         // Custom emoji images match Unicode emoji: 16px at 100%, scaled with the text.
         let emoji_px = (EMOJI_INLINE_PX * style.body_px / crate::BASE_FONT_PX).round();
+        let p = ShadcnPalette::for_choice(self.vm.theme());
         let mut parts: Vec<AnyElement> = Vec::new();
         let mut cursor = 0usize;
         for (piece_ix, (range, frame)) in textures.into_iter().enumerate() {
@@ -1483,6 +1626,7 @@ impl PostboxShell {
             }
             // Emoji ids stay `{id_prefix}-slack-emoji-{row}-{n}` wherever the image lands.
             let emoji_id = format!("{}-slack-emoji-{ix}-{emoji_ix}", style.id_prefix);
+            let label = rich.text[range.clone()].to_owned();
             parts.push(
                 div()
                     .id(SharedString::from(emoji_id))
@@ -1490,6 +1634,11 @@ impl PostboxShell {
                     .w(px(emoji_px))
                     .h(px(emoji_px))
                     .flex_shrink_0()
+                    .tooltip_show_delay(REACTION_TOOLTIP_DELAY)
+                    .tooltip(move |_, cx| {
+                        let view = EmojiShortcodeTooltipView::for_label(label.clone(), &p);
+                        cx.new(|_| view).into()
+                    })
                     .child(
                         img(frame)
                             .w(px(emoji_px))
@@ -2013,14 +2162,16 @@ impl PostboxShell {
             } else {
                 p.foreground
             };
-            let tooltip = reaction_tooltip_entries(r).map(|entries| ReactionTooltipView {
+            let tooltip = ReactionTooltipView {
                 emoji: emoji.clone(),
-                entries,
+                shortcode: None,
+                entries: reaction_tooltip_entries(r),
                 popover_bg: p.popover,
                 border: p.border,
                 fg: p.foreground,
                 muted_fg: p.muted_foreground,
-            });
+            };
+            let raw_emoji = r.emoji.clone();
             let shell_chip = shell.clone();
             let msg_id = msg.msg_id.clone();
             row = row.child(
@@ -2054,11 +2205,11 @@ impl PostboxShell {
                         });
                     })
                     .tooltip_show_delay(REACTION_TOOLTIP_DELAY)
-                    .when_some(tooltip, |el, view| {
-                        el.tooltip(move |_, cx| {
-                            let view = view.clone();
-                            cx.new(|_| view).into()
-                        })
+                    .tooltip(move |_, cx| {
+                        // Resolved on hover, so the message list never loads the catalog.
+                        let mut view = tooltip.clone();
+                        view.shortcode = reaction_shortcode_label(&raw_emoji, &view.emoji);
+                        cx.new(|_| view).into()
                     })
                     .child(
                         div()
@@ -3253,6 +3404,7 @@ impl PostboxShell {
             return None;
         };
         let catalog = EmojiCatalog::global();
+        let theme = *p;
         let searching = !picker.query.trim_matches(' ').is_empty();
 
         let mut tabs = div()
@@ -3347,6 +3499,12 @@ impl PostboxShell {
                                 this.vm.activate_emoji_picker_index(match_idx);
                                 this.sync_after_vm_change(window, cx);
                             }))
+                            .tooltip_show_delay(REACTION_TOOLTIP_DELAY)
+                            .tooltip(move |_, cx| {
+                                let view =
+                                    EmojiShortcodeTooltipView::for_catalog_emoji(cat_idx, &theme);
+                                cx.new(|_| view).into()
+                            })
                             .child(emoji),
                     );
                 }
@@ -3399,6 +3557,9 @@ impl PostboxShell {
             .child(Scrollbar::vertical(&self.emoji_picker_scroll).mode(ScrollbarMode::Always));
 
         let preview = picker.selected_entry().map(|entry| {
+            let code = catalog
+                .preferred_shortcode(entry.index)
+                .unwrap_or(&entry.normalized_code);
             div()
                 .flex()
                 .items_center()
@@ -3409,7 +3570,7 @@ impl PostboxShell {
                         .child(entry.emoji),
                 )
                 .child(div().text_color(rgb(p.foreground)).child(entry.name))
-                .child(format!(":{}:", entry.normalized_code))
+                .child(format!(":{code}:"))
         });
 
         Some(
@@ -3926,6 +4087,52 @@ mod ram_diet_tests {
         let (shown, extra) = tooltip(15, false, &refs).unwrap();
         assert_eq!(shown, senders[..MAX_REACTION_TOOLTIP_NAMES]);
         assert_eq!(extra, 5);
+    }
+
+    #[test]
+    fn reaction_shortcode_labels_are_typeable() {
+        let label = reaction_shortcode_label;
+        assert_eq!(label("👍", "👍").as_deref(), Some(":thumbsup:"));
+        assert_eq!(label("😆", "😆").as_deref(), Some(":laughing:"));
+        assert_eq!(label(":+1:", "👍").as_deref(), Some(":thumbsup:"));
+        let custom = ":custom_fixture:";
+        assert_eq!(label(custom, custom).as_deref(), Some(custom));
+        assert_eq!(label("", ""), None);
+        assert_eq!(label("::", "::"), None);
+    }
+
+    #[test]
+    fn emoji_tooltips_never_repeat_themselves() {
+        assert_eq!(emoji_name_line("fire", "fire"), None);
+        assert_eq!(emoji_name_line("melting_face", "Melting face"), None);
+        assert_eq!(
+            emoji_name_line("laughing", "grinning squinting face"),
+            Some("grinning squinting face")
+        );
+
+        let p = ShadcnPalette::for_choice(postbox_core::ThemeChoice::ZincDark);
+        let index = EmojiCatalog::global().index_of("😆").unwrap();
+        let view = EmojiShortcodeTooltipView::for_catalog_emoji(index, &p);
+        assert_eq!(view.glyph, Some("😆"));
+        assert_eq!(view.label, ":laughing:");
+        assert_eq!(view.name, Some("grinning squinting face"));
+
+        // A custom emoji chip shows its code once; a Unicode one keeps its glyph.
+        let glyph = |emoji: &str, shortcode: Option<&str>| {
+            let view = ReactionTooltipView {
+                emoji: emoji.to_owned(),
+                shortcode: shortcode.map(str::to_owned),
+                entries: None,
+                popover_bg: p.popover,
+                border: p.border,
+                fg: p.foreground,
+                muted_fg: p.muted_foreground,
+            };
+            view.glyph()
+        };
+        assert_eq!(glyph(":shipit:", Some(":shipit:")), None);
+        assert_eq!(glyph("😂", Some(":joy:")).as_deref(), Some("😂"));
+        assert_eq!(glyph("?", None).as_deref(), Some("?"));
     }
 
     #[test]

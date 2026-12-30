@@ -73,6 +73,19 @@ pub struct GiphyItem {
     pub original: GiphyRendition,
 }
 
+impl GiphyItem {
+    /// The rendition to attach: the original, or the smaller preview when the original is over
+    /// the download or attachment limit and could never be sent.
+    pub fn attach_url(&self) -> &str {
+        let limit = postbox_core::outbox::MAX_FILE_BYTES.min(GIPHY_MAX_ORIGINAL_BYTES as u64);
+        if self.original.size > limit {
+            &self.preview.url
+        } else {
+            &self.original.url
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GiphyPage {
     pub items: Vec<GiphyItem>,
@@ -190,6 +203,7 @@ impl GiphyPickerState {
         self.selected = index;
         self.downloading_index = Some(index);
         self.active_download_generation = Some(dl_gen);
+        self.error_message = None;
         Some(dl_gen)
     }
 
@@ -208,18 +222,21 @@ impl GiphyPickerState {
     }
 
     /// Clears the active download state only if `(generation, index, download_generation)` matches
-    /// the in-flight download, returning `true` when the error applies to the current tile.
+    /// the in-flight download, returning `true` when the error applies to the current tile. The
+    /// picker stays open and shows `message`.
     pub fn fail_download(
         &mut self,
         generation: u64,
         index: usize,
         download_generation: u64,
+        message: String,
     ) -> bool {
         if !self.is_active_download(generation, index, download_generation) {
             return false;
         }
         self.downloading_index = None;
         self.active_download_generation = None;
+        self.error_message = Some(message);
         true
     }
 
@@ -267,6 +284,26 @@ impl GiphyPickerState {
         let delta = delta_rows * (GIPHY_GRID_COLUMNS as isize) + delta_cols;
         let next = (self.selected as isize + delta).clamp(0, (self.items.len() - 1) as isize);
         self.selected = next as usize;
+    }
+
+    /// Moves the visible window by `delta_rows` rows, carrying the selection along in its bottom
+    /// row. Returns `false` at either end. Unlike `move_grid`, the first row down already
+    /// reveals new tiles.
+    pub fn scroll_rows(&mut self, delta_rows: isize) -> bool {
+        let max_start = self
+            .items
+            .len()
+            .div_ceil(GIPHY_GRID_COLUMNS)
+            .saturating_sub(GIPHY_GRID_ROWS);
+        let start = (self.selected / GIPHY_GRID_COLUMNS).saturating_sub(GIPHY_GRID_ROWS - 1);
+        let next = start.saturating_add_signed(delta_rows).min(max_start);
+        if next == start {
+            return false;
+        }
+        let row = next + GIPHY_GRID_ROWS - 1;
+        let col = self.selected % GIPHY_GRID_COLUMNS;
+        self.selected = (row * GIPHY_GRID_COLUMNS + col).min(self.items.len() - 1);
+        true
     }
 
     /// Returns `(start_index, visible_items)` for the 4×3 viewport tracking `self.selected`
@@ -919,5 +956,79 @@ mod tests {
             Err(GIPHY_MSG_TARGET_CHANGED)
         );
         assert_eq!(st.status, GiphyStatus::Closed);
+    }
+
+    fn ready_picker(count: usize) -> GiphyPickerState {
+        let chat = ChatKey::new(Provider::Whatsapp, "main", "a@s.whatsapp.net");
+        let target = GiphyTarget::new(chat, None, None);
+        let rendition = |name: &str, i: usize| GiphyRendition {
+            url: format!("https://media1.giphy.com/media/Gif{i}/{name}.gif"),
+            width: 200,
+            height: 150,
+            size: 1000,
+        };
+        let items = (0..count)
+            .map(|i| GiphyItem {
+                id: format!("Gif{i}"),
+                title: format!("Title {i}"),
+                preview: rendition("200w", i),
+                original: rendition("giphy", i),
+            })
+            .collect();
+        let mut st = GiphyPickerState::default();
+        let generation = st.begin(target.clone(), true, String::new());
+        let page = GiphyPage {
+            items,
+            total_count: count as u64,
+            offset: 0,
+        };
+        assert!(st.accept(generation, &target, page));
+        st
+    }
+
+    #[test]
+    fn scroll_rows_moves_the_visible_window_one_row_at_a_time() {
+        // 25 results: six full rows and one with a single tile.
+        let mut st = ready_picker(25);
+        assert!(!st.scroll_rows(-1));
+        for expected in [4, 8, 12, 16] {
+            assert!(st.scroll_rows(1));
+            let (start, visible) = st.visible_slice();
+            assert_eq!(start, expected);
+            assert!((start..start + visible.len()).contains(&st.selected));
+        }
+        assert_eq!(st.selected, 24);
+        assert!(!st.scroll_rows(1));
+        for expected in [12, 8, 4, 0] {
+            assert!(st.scroll_rows(-1));
+            assert_eq!(st.visible_slice().0, expected);
+        }
+        assert!(!st.scroll_rows(-1));
+
+        // Everything already fits, so there is nothing to scroll.
+        for count in [0, 5, 12] {
+            assert!(!ready_picker(count).scroll_rows(1), "{count} items");
+        }
+    }
+
+    #[test]
+    fn failed_download_keeps_its_message_until_the_next_attempt() {
+        let mut st = ready_picker(3);
+        let generation = st.generation;
+        let download = st.begin_download(1).unwrap();
+        assert!(st.fail_download(generation, 1, download, "no luck".into()));
+        assert_eq!(st.status, GiphyStatus::Ready);
+        assert_eq!(st.error_message.as_deref(), Some("no luck"));
+        assert!(st.begin_download(1).is_some());
+        assert_eq!(st.error_message, None);
+    }
+
+    #[test]
+    fn attach_url_uses_the_preview_when_the_original_is_over_the_limit() {
+        let mut item = ready_picker(1).items.remove(0);
+        item.original.size = GIPHY_MAX_ORIGINAL_BYTES as u64;
+        assert_eq!(item.attach_url(), item.original.url);
+        item.original.size += 1;
+        assert_eq!(item.attach_url(), item.preview.url);
     }
 }

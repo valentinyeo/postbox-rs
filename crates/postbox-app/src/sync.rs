@@ -51,6 +51,71 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, watch};
 
+/// Giphy preview downloads in flight at once.
+const GIPHY_PREVIEW_CONCURRENCY: usize = 6;
+
+/// Cancels the request in `slot` when it belongs to `generation`; `0` matches any generation.
+fn cancel_giphy_request(slot: &mut Option<(u64, watch::Sender<bool>)>, generation: u64) {
+    let matching = slot.take_if(|(current, _)| generation == 0 || *current == generation);
+    if let Some((_, cancel_tx)) = matching {
+        let _ = cancel_tx.send(true);
+    }
+}
+
+/// Reports every `(index, gif_id, url)` preview as it becomes available: files already on disk
+/// first, then the rest downloaded side by side.
+async fn fetch_giphy_previews(
+    giphy: GiphyClient,
+    event_tx: async_channel::Sender<SyncEvent>,
+    preview_dir: PathBuf,
+    generation: u64,
+    previews: Vec<(usize, String, String)>,
+    cancel_rx: watch::Receiver<bool>,
+) {
+    let mut missing = Vec::new();
+    for (index, gif_id, url) in previews {
+        let path = preview_dir.join(format!("{gif_id}.gif"));
+        if std::fs::metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
+            let ready = SyncEvent::GiphyPreviewReady {
+                generation,
+                index,
+                path,
+            };
+            let _ = event_tx.send(ready).await;
+        } else {
+            missing.push((index, gif_id, url, path));
+        }
+    }
+    let permits = Arc::new(tokio::sync::Semaphore::new(GIPHY_PREVIEW_CONCURRENCY));
+    let mut downloads = tokio::task::JoinSet::new();
+    for (index, gif_id, url, path) in missing {
+        let giphy = giphy.clone();
+        let event_tx = event_tx.clone();
+        let permits = Arc::clone(&permits);
+        let mut cancel_rx = cancel_rx.clone();
+        downloads.spawn(async move {
+            let Ok(_permit) = permits.acquire_owned().await else {
+                return;
+            };
+            let downloaded = giphy
+                .download_gif(&gif_id, &url, true, &mut cancel_rx)
+                .await;
+            let Ok(bytes) = downloaded else {
+                return;
+            };
+            if atomic_write_file(&path, &bytes).is_ok() {
+                let ready = SyncEvent::GiphyPreviewReady {
+                    generation,
+                    index,
+                    path,
+                };
+                let _ = event_tx.send(ready).await;
+            }
+        });
+    }
+    while downloads.join_next().await.is_some() {}
+}
+
 pub(crate) fn normalize_confirmed_msg_id(
     chat: &ChatKey,
     raw_msg_id: &str,
@@ -570,7 +635,10 @@ struct SyncEngine {
     unfurl_service: Option<Arc<UnfurlService>>,
     giphy_client: Option<GiphyClient>,
     giphy_api_key: Option<String>,
-    giphy_cancel_tx: Option<(u64, watch::Sender<bool>)>,
+    /// Running search and its preview downloads.
+    giphy_search_cancel_tx: Option<(u64, watch::Sender<bool>)>,
+    /// Running download of the clicked tile. Separate, so a click never stops the previews.
+    giphy_download_cancel_tx: Option<(u64, watch::Sender<bool>)>,
     slack_emoji_cache: HashMap<String, SlackEmojiIndex>,
     workspace_icon_in_flight: HashSet<String>,
     slack_emoji_index_in_flight: HashSet<String>,
@@ -699,7 +767,8 @@ impl SyncEngine {
             unfurl_service,
             giphy_client,
             giphy_api_key,
-            giphy_cancel_tx: None,
+            giphy_search_cancel_tx: None,
+            giphy_download_cancel_tx: None,
             slack_emoji_cache: HashMap::new(),
             workspace_icon_in_flight: HashSet::new(),
             slack_emoji_index_in_flight: HashSet::new(),
@@ -1411,10 +1480,8 @@ impl SyncEngine {
                 generation,
                 target,
             } => {
-                // Cancel any prior in-flight GIPHY search.
-                if let Some((_prev_gen, prev_tx)) = self.giphy_cancel_tx.take() {
-                    let _ = prev_tx.send(true);
-                }
+                cancel_giphy_request(&mut self.giphy_search_cancel_tx, 0);
+                cancel_giphy_request(&mut self.giphy_download_cancel_tx, 0);
                 if self.giphy_api_key.is_none() {
                     let plat = NativePlatform::default();
                     if let postbox_platform::GiphyKeyOutcome::Ready(key) =
@@ -1436,7 +1503,7 @@ impl SyncEngine {
                     return;
                 };
                 let (cancel_tx, mut cancel_rx) = watch::channel(false);
-                self.giphy_cancel_tx = Some((generation, cancel_tx));
+                self.giphy_search_cancel_tx = Some((generation, cancel_tx));
                 let event_tx = self.worker.event_tx.clone();
                 let preview_dir = self.data_dir.join("giphy-previews");
                 tokio::spawn(async move {
@@ -1457,40 +1524,35 @@ impl SyncEngine {
                                 .enumerate()
                                 .map(|(i, item)| (i, item.id.clone(), item.preview.url.clone()))
                                 .collect();
-                            let _ = event_tx.try_send(SyncEvent::GiphyResults {
+                            let results = SyncEvent::GiphyResults {
                                 generation,
                                 target,
                                 page: Some(page),
                                 error: None,
-                            });
-                            for (idx, gif_id, url) in preview_urls {
-                                if *cancel_rx.borrow() {
-                                    break;
-                                }
-                                if let Ok(bytes) = giphy
-                                    .download_gif(&gif_id, &url, true, &mut cancel_rx)
-                                    .await
-                                {
-                                    let p = preview_dir.join(format!("{gif_id}.gif"));
-                                    if atomic_write_file(&p, &bytes).is_ok() {
-                                        let _ = event_tx.try_send(SyncEvent::GiphyPreviewReady {
-                                            generation,
-                                            index: idx,
-                                            path: p,
-                                        });
-                                    }
-                                }
+                            };
+                            // The picker ignores previews until it has the results.
+                            if event_tx.send(results).await.is_ok() {
+                                fetch_giphy_previews(
+                                    giphy,
+                                    event_tx,
+                                    preview_dir,
+                                    generation,
+                                    preview_urls,
+                                    cancel_rx,
+                                )
+                                .await;
                             }
                         }
                         Err(postbox_media::MediaError::Cancelled) => {}
                         Err(err) => {
                             let msg = giphy_error_message(&err, false).to_owned();
-                            let _ = event_tx.try_send(SyncEvent::GiphyResults {
+                            let failed = SyncEvent::GiphyResults {
                                 generation,
                                 target,
                                 page: None,
                                 error: Some(msg),
-                            });
+                            };
+                            let _ = event_tx.send(failed).await;
                         }
                     }
                 });
@@ -1507,11 +1569,8 @@ impl SyncEngine {
                     return;
                 };
                 let (cancel_tx, mut cancel_rx) = watch::channel(false);
-                if let Some((_prev_gen, prev_tx)) =
-                    self.giphy_cancel_tx.replace((generation, cancel_tx))
-                {
-                    let _ = prev_tx.send(true);
-                }
+                cancel_giphy_request(&mut self.giphy_download_cancel_tx, 0);
+                self.giphy_download_cancel_tx = Some((generation, cancel_tx));
                 let event_tx = self.worker.event_tx.clone();
                 tokio::spawn(async move {
                     match giphy
@@ -1519,36 +1578,33 @@ impl SyncEngine {
                         .await
                     {
                         Ok(bytes) => {
-                            let _ = event_tx.try_send(SyncEvent::GiphyDownloadReady {
+                            let ready = SyncEvent::GiphyDownloadReady {
                                 generation,
                                 download_generation,
                                 target,
                                 index,
                                 gif_id,
                                 bytes,
-                            });
+                            };
+                            let _ = event_tx.send(ready).await;
                         }
                         Err(postbox_media::MediaError::Cancelled) => {}
                         Err(err) => {
                             let msg = giphy_error_message(&err, true).to_owned();
-                            let _ = event_tx.try_send(SyncEvent::GiphyError {
+                            let failed = SyncEvent::GiphyError {
                                 generation,
                                 index,
                                 download_generation,
                                 message: msg,
-                            });
+                            };
+                            let _ = event_tx.send(failed).await;
                         }
                     }
                 });
             }
             SyncCommand::CancelGiphy { generation } => {
-                if let Some((cur_gen, tx)) = self.giphy_cancel_tx.take() {
-                    if cur_gen == generation || generation == 0 {
-                        let _ = tx.send(true);
-                    } else {
-                        self.giphy_cancel_tx = Some((cur_gen, tx));
-                    }
-                }
+                cancel_giphy_request(&mut self.giphy_search_cancel_tx, generation);
+                cancel_giphy_request(&mut self.giphy_download_cancel_tx, generation);
             }
             SyncCommand::TranscribeAudio {
                 chat,
@@ -6872,5 +6928,44 @@ mod tests {
         assert!(engine.background_swept_chats.contains_key(&bg_chat));
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn giphy_previews_reuse_files_already_on_disk() {
+        let dir = std::env::temp_dir().join(format!("pb_giphy_cache_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Cached1.gif"), b"GIF89a").unwrap();
+        std::fs::write(dir.join("Empty1.gif"), b"").unwrap();
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        // The URLs fail validation, so a preview can only come from disk.
+        let previews = vec![
+            (0, "Empty1".to_owned(), "invalid".to_owned()),
+            (1, "Cached1".to_owned(), "invalid".to_owned()),
+        ];
+        let giphy = GiphyClient::new().unwrap();
+        fetch_giphy_previews(giphy, event_tx, dir.clone(), 7, previews, cancel_rx).await;
+
+        let event = event_rx.recv().await.unwrap();
+        assert!(matches!(
+            event,
+            SyncEvent::GiphyPreviewReady { generation: 7, index: 1, path }
+                if path == dir.join("Cached1.gif")
+        ));
+        // The empty file is not a cached preview.
+        assert!(event_rx.recv().await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancelling_giphy_only_touches_the_matching_generation() {
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let mut slot = Some((3, cancel_tx));
+        cancel_giphy_request(&mut slot, 2);
+        assert!(slot.is_some());
+        assert!(!*cancel_rx.borrow());
+        cancel_giphy_request(&mut slot, 3);
+        assert!(slot.is_none());
+        assert!(*cancel_rx.borrow());
     }
 }

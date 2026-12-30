@@ -33,12 +33,15 @@ use gpui_kit::{
 use postbox_core::{ChatKey, MediaKind, Message, Provider, Reaction};
 use postbox_keymap::Action as PbAction;
 use postbox_media::decode::{
-    BitmapLru, DecodedImage, decode_circle_avatar_file, decode_file_sync,
+    BitmapLru, DecodedImage, GIPHY_PREVIEW_MAX_BYTES, GIPHY_PREVIEW_MAX_FRAMES,
+    decode_circle_avatar_file, decode_file_sync, decode_file_sync_with_anim_budget,
     decode_workspace_icon_file, recommended_decode_workers,
 };
 use postbox_media::drain::{AttachmentState, MediaItemStatus, is_oversized};
 use postbox_media::emoji::{EMOJI_GRID_COLUMNS, EmojiCatalog, EmojiCategory};
-use postbox_media::giphy::{GIPHY_GRID_COLUMNS, GiphyStatus};
+use postbox_media::giphy::{
+    GIPHY_GRID_COLUMNS, GIPHY_MSG_DOWNLOADING, GiphyPickerState, GiphyStatus,
+};
 use postbox_media::lightbox::LightboxState;
 use postbox_media::mrkdwn::{
     MrkdwnBlock, MrkdwnBlockKind, MrkdwnStyle, parse_chat_markdown, parse_mrkdwn,
@@ -560,6 +563,10 @@ pub(crate) enum DecodeKind {
         max_dims: (u32, u32),
         allow_upscale_2x: bool,
     },
+    /// A picker tile: few enough frames that every visible tile stays resident.
+    GiphyPreview {
+        max_dims: (u32, u32),
+    },
     CircleAvatar {
         target_size: usize,
     },
@@ -582,6 +589,15 @@ fn execute_decode_job(job: DecodeJob) -> Option<DecodedImage> {
             max_dims,
             allow_upscale_2x,
         } => decode_file_sync(&job.path, max_dims.0, max_dims.1, allow_upscale_2x).ok(),
+        DecodeKind::GiphyPreview { max_dims } => decode_file_sync_with_anim_budget(
+            &job.path,
+            max_dims.0,
+            max_dims.1,
+            false,
+            GIPHY_PREVIEW_MAX_FRAMES,
+            GIPHY_PREVIEW_MAX_BYTES,
+        )
+        .ok(),
         DecodeKind::CircleAvatar { target_size } => {
             decode_circle_avatar_file(&job.path, target_size).ok()
         }
@@ -781,6 +797,30 @@ impl GpuTextureLru {
             }
         }
         dropped
+    }
+
+    /// Drops every texture whose key starts with `prefix`, along with its queued decodes and
+    /// remembered failures.
+    pub fn evict_prefix(
+        &mut self,
+        prefix: &str,
+        window: &mut Window,
+        cx: &mut Context<PostboxShell>,
+    ) {
+        let queued = &mut self.queued_or_in_flight;
+        self.pending_queue.retain(|job| {
+            let keep = !job.key.starts_with(prefix);
+            if !keep {
+                queued.remove(&job.key);
+            }
+            keep
+        });
+        self.failed_keys.retain(|key| !key.starts_with(prefix));
+        for entry in self.lru.remove_where(|key| key.starts_with(prefix)) {
+            for frame in entry.frames {
+                cx.drop_image(frame, Some(window));
+            }
+        }
     }
 
     pub fn clear_all(&mut self, window: &mut Window, cx: &mut Context<PostboxShell>) {
@@ -1016,14 +1056,20 @@ impl PostboxShell {
     ) {
         // 0. Only the active chat's media stays resident: drop the chat we just left first.
         self.evict_previous_chat_media(window, cx);
-        // 0b. Milestone 6: cached video thumbnails join the same bounded decode queue.
-        self.queue_video_thumb_textures();
+        let giphy_open = self.vm.giphy_picker().is_open();
+        if !giphy_open {
+            self.giphy_wheel_px = 0.0;
+            let textures = &mut self.gpu_textures;
+            textures.evict_prefix(GIPHY_KEY_PREFIX, window, cx);
+            // 0b. Milestone 6: cached video thumbnails join the same bounded decode queue.
+            self.queue_video_thumb_textures();
+        }
         self.pump_video_thumbnails(window, cx);
         let kept_loop = self.pump_inline_video_loops(window, cx);
 
-        // 1. Inline message images/GIFs/stickers. While the lightbox covers the chat they are
-        //    hidden, so they leave the texture budget to the full-size photo.
-        let inline_visible = self.vm.lightbox().is_none();
+        // 1. Inline message images/GIFs/stickers. While the lightbox or the Giphy picker covers
+        //    the chat they are hidden, so they leave the texture budget to what is on top.
+        let inline_visible = self.vm.lightbox().is_none() && !giphy_open;
         let mut jobs: Vec<(String, PathBuf)> = Vec::new();
         let mut priority_keys: Vec<String> = kept_loop.into_iter().collect();
         if inline_visible {
@@ -1071,6 +1117,24 @@ impl PostboxShell {
                 }
             }
         }
+        let giphy_jobs: Vec<DecodeJob> = if giphy_open {
+            let (start, visible) = self.vm.giphy_picker().visible_slice();
+            (start..start + visible.len())
+                .filter_map(|tile_idx| {
+                    let path = self.vm.giphy_preview_path(tile_idx)?;
+                    Some(DecodeJob {
+                        key: giphy_tex_key(tile_idx, path),
+                        path: path.clone(),
+                        kind: DecodeKind::GiphyPreview {
+                            max_dims: GIPHY_TILE_IMAGE_DIMS,
+                        },
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        priority_keys.extend(giphy_jobs.iter().map(|job| job.key.clone()));
         self.gpu_textures.set_priority_keys(priority_keys);
         for (key, path) in jobs {
             self.gpu_textures.enqueue(DecodeJob {
@@ -1121,26 +1185,9 @@ impl PostboxShell {
                 .ensure_decoded_inserted(&key, &thumb, window, cx);
         }
 
-        // 4. Giphy preview tiles
-        if self.vm.giphy_picker().is_open() {
-            let giphy_paths: Vec<(usize, PathBuf)> = self
-                .vm
-                .m3()
-                .giphy_preview_paths
-                .iter()
-                .map(|(k, v)| (*k, v.clone()))
-                .collect();
-            for (idx, path) in giphy_paths {
-                let key = giphy_tex_key(idx, &path);
-                self.gpu_textures.enqueue(DecodeJob {
-                    key,
-                    path,
-                    kind: DecodeKind::Standard {
-                        max_dims: (124, 96),
-                        allow_upscale_2x: false,
-                    },
-                });
-            }
+        // 4. Visible Giphy preview tiles, in grid order
+        for job in giphy_jobs {
+            self.gpu_textures.enqueue(job);
         }
 
         // 5. Sidebar chat avatars (circle masked)
@@ -1209,7 +1256,8 @@ impl PostboxShell {
             }
         }
 
-        // 8. Visible link unfurl card thumbnails and direct-image unfurl previews
+        // 8. Visible link unfurl card thumbnails and direct-image unfurl previews, unless the
+        //    Giphy picker covers them
         let unfurl_thread_msgs: &[Message] = self
             .vm
             .thread_panel()
@@ -1219,6 +1267,7 @@ impl PostboxShell {
             .messages()
             .iter()
             .chain(unfurl_thread_msgs.iter())
+            .filter(|_| !giphy_open)
             .filter_map(|msg| {
                 let (card, _) = self.vm.unfurl_card_for_message(msg)?;
                 let path = card.thumb_path.as_ref()?;
@@ -3671,6 +3720,30 @@ impl PostboxShell {
         )
     }
 
+    /// The wheel anywhere on the picker card scrolls the GIF grid, one row per notch.
+    fn on_giphy_picker_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        self.giphy_wheel_px += match event.delta {
+            ScrollDelta::Lines(lines) => lines.y * GIPHY_WHEEL_STEP_PX,
+            ScrollDelta::Pixels(delta) => f32::from(delta.y),
+        };
+        if self.giphy_wheel_px.abs() < GIPHY_WHEEL_STEP_PX {
+            return;
+        }
+        // Wheel down arrives as a negative delta.
+        let delta_rows = if self.giphy_wheel_px < 0.0 { 1 } else { -1 };
+        self.giphy_wheel_px = 0.0;
+        if self.vm.scroll_giphy_picker(delta_rows) {
+            self.refresh_visible_gpu_textures(window, cx);
+            cx.notify();
+        }
+    }
+
     pub(crate) fn render_giphy_picker_overlay(
         &self,
         p: &ShadcnPalette,
@@ -3699,6 +3772,8 @@ impl PostboxShell {
                 for (col_idx, item) in chunk.iter().enumerate() {
                     let tile_idx = start + row_idx * GIPHY_GRID_COLUMNS + col_idx;
                     let selected = tile_idx == gp.selected;
+                    let loading = gp.downloading_index == Some(tile_idx);
+                    let highlighted = selected || loading;
                     let preview_el = if let Some(path) = self.vm.giphy_preview_path(tile_idx)
                         && let Some(entry) = self.gpu_textures.peek(&giphy_tex_key(tile_idx, path))
                         && let Some(frame) = entry.frame_at(self.gif_tick)
@@ -3726,35 +3801,47 @@ impl PostboxShell {
                         div()
                             .id(SharedString::from(format!("giphy-tile-{tile_idx}")))
                             .test_support()
+                            .relative()
                             .w(px(132.0))
                             .h(px(104.0))
                             .p_1()
                             .rounded(px(RADIUS_BUBBLE_PX))
                             .bg(rgb(p.secondary))
                             .border_1()
-                            .border_color(rgb(if selected { p.ring } else { p.border }))
+                            .border_color(rgb(if highlighted { p.ring } else { p.border }))
                             .hover(|s| s.border_color(rgb(p.ring)))
                             .flex()
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.vm.request_giphy_tile_download(tile_idx);
                                 this.sync_after_vm_change(window, cx);
                             }))
-                            .child(preview_el),
+                            .child(preview_el)
+                            .when(loading, |el| el.child(giphy_tile_loading_overlay(tile_idx))),
                     );
                 }
                 grid = grid.child(row_el);
             }
         }
 
+        let footer_text = giphy_footer_text(gp);
+        let footer_color = if gp.downloading_index.is_some() || gp.error_message.is_some() {
+            p.foreground
+        } else {
+            p.muted_foreground
+        };
+
         Some(
             div()
                 .id("giphy-picker-overlay")
                 .test_support()
+                .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .track_focus(focus)
                 .key_context("PostboxGiphyPicker")
                 .absolute()
@@ -3781,6 +3868,7 @@ impl PostboxShell {
                         .flex_col()
                         .gap_2()
                         .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                        .on_scroll(cx.listener(Self::on_giphy_picker_scroll))
                         .child(
                             div()
                                 .flex()
@@ -3836,11 +3924,71 @@ impl PostboxShell {
                                         .child("Search"),
                                 ),
                         )
-                        .child(grid),
+                        .child(grid)
+                        .child(
+                            div()
+                                .id("giphy-picker-footer")
+                                .test_support()
+                                .aria_label(footer_text.clone())
+                                .h(px(28.0))
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(rgb(p.border))
+                                .text_size(px(TYPE_LABEL_PX))
+                                .text_color(rgb(footer_color))
+                                .truncate()
+                                .child(footer_text),
+                        ),
                 )
                 .into_any_element(),
         )
     }
+}
+
+/// Box a Giphy preview is decoded into; the tile draws it at the same size.
+const GIPHY_TILE_IMAGE_DIMS: (u32, u32) = (124, 96);
+/// One mouse-wheel notch, or this much trackpad travel, scrolls the GIF grid by one row.
+const GIPHY_WHEEL_STEP_PX: f32 = 40.0;
+
+/// Status line under the GIF grid. The app's own notice bar sits behind the dimmed backdrop, so
+/// download progress and errors have to show here.
+fn giphy_footer_text(gp: &GiphyPickerState) -> String {
+    if gp.downloading_index.is_some() {
+        return GIPHY_MSG_DOWNLOADING.to_owned();
+    }
+    if let Some(error) = &gp.error_message
+        && error.as_str() != gp.empty_state_text()
+    {
+        return error.clone();
+    }
+    if gp.status != GiphyStatus::Ready || gp.items.is_empty() {
+        return String::new();
+    }
+    let (start, visible) = gp.visible_slice();
+    format!(
+        "Showing {}-{} of {} · Click or Enter to attach · Scroll or arrows for more",
+        start + 1,
+        start + visible.len(),
+        gp.items.len()
+    )
+}
+
+/// Dark scrim over the clicked tile while its full GIF downloads.
+fn giphy_tile_loading_overlay(tile_idx: usize) -> AnyElement {
+    div()
+        .id(SharedString::from(format!("giphy-tile-loading-{tile_idx}")))
+        .test_support()
+        .absolute()
+        .inset_0()
+        .rounded(px(RADIUS_BUBBLE_PX))
+        .bg(hsla(0.0, 0.0, 0.0, 0.6))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(TYPE_LABEL_PX))
+        .text_color(rgb(0xffffff))
+        .child("Loading...")
+        .into_any_element()
 }
 
 /// Lightbox decode box: at most `1792 x 1792 x 4 B` = 12.25 MiB, so the photo fits the 16 MiB

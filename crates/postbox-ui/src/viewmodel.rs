@@ -830,11 +830,8 @@ impl PostboxViewModel {
                 download_generation,
                 message,
             } => {
-                if self
-                    .m3
-                    .giphy_picker
-                    .fail_download(generation, index, download_generation)
-                {
+                let picker = &mut self.m3.giphy_picker;
+                if picker.fail_download(generation, index, download_generation, message.clone()) {
                     self.status_notice = Some(message);
                 }
                 0

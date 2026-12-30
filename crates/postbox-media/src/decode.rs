@@ -12,8 +12,10 @@ use tokio::sync::Semaphore;
 
 /// Maximum raw image file read size (32 MiB, `main.zig:7056`).
 pub const MAX_IMAGE_FILE_BYTES: u64 = 32 * 1024 * 1024;
-/// Maximum animated GIF decoded frames kept in RAM per bubble so a single GIF cannot blow budget.
+/// Maximum animated GIF/WebP decoded frames kept in RAM per bubble so one cannot blow budget.
 pub const MAX_GIF_FRAMES: usize = 64;
+/// Decoded byte budget for one animated GIF/WebP.
+const MAX_ANIMATION_BYTES: usize = 8 * 1024 * 1024;
 
 /// Exact port of `webp.fitBox` (`webp.zig:12-24`): fits `(src_w, src_h)` inside `(max_w, max_h)`
 /// preserving aspect ratio with NO upscaling, clamping zero dimensions to `1`.
@@ -135,7 +137,7 @@ impl DecodedFrame {
     }
 }
 
-/// Decoded image or animated GIF with exact byte accounting.
+/// Decoded still, animated GIF/WebP, or inline video loop with exact byte accounting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedImage {
     pub src_width: u32,
@@ -199,7 +201,7 @@ fn downscale_rgba_to_bgra_frame(
     }
 }
 
-/// Decodes raw PNG, JPEG, WebP (static + animated first frame), GIF (static + animated), BMP, or
+/// Decodes raw PNG, JPEG, WebP (static + animated), GIF (static + animated), BMP, or
 /// ICO bytes using 100% pure-Rust codecs, enforcing `decode_allowed` BEFORE full allocation.
 pub fn decode_image_bytes(
     bytes: &[u8],
@@ -279,14 +281,32 @@ fn decode_gif_bytes(
     if !decode_allowed(src_w, src_h) {
         return Err(MediaError::PixelBudgetExceeded);
     }
-    let mut frames = Vec::new();
+    decode_animation(
+        decoder.into_frames(),
+        (src_w, src_h),
+        max_w,
+        max_h,
+        allow_upscale_2x,
+    )
+}
+
+/// Decodes up to `MAX_GIF_FRAMES` frames within `MAX_ANIMATION_BYTES`. A broken later frame ends
+/// the animation early instead of losing the frames that did decode.
+fn decode_animation(
+    source: image::Frames<'_>,
+    (src_width, src_height): (u32, u32),
+    max_w: u32,
+    max_h: u32,
+    allow_upscale_2x: bool,
+) -> Result<DecodedImage, MediaError> {
+    let mut frames: Vec<DecodedFrame> = Vec::new();
     let mut total_bytes = 0usize;
-    let max_anim_bytes = 8 * 1024 * 1024;
-    for frame_res in decoder.into_frames() {
-        if frames.len() >= MAX_GIF_FRAMES {
-            break;
-        }
-        let frame = frame_res.map_err(|e| MediaError::DecodeFailed(e.to_string()))?;
+    for frame_res in source.take(MAX_GIF_FRAMES) {
+        let frame = match frame_res {
+            Ok(frame) => frame,
+            Err(_) if !frames.is_empty() => break,
+            Err(e) => return Err(MediaError::DecodeFailed(e.to_string())),
+        };
         let (num, den) = frame.delay().numer_denom_ms();
         let delay_ms = num.checked_div(den).map_or(120, |ms| ms.max(20));
         let dyn_img = DynamicImage::ImageRgba8(frame.into_buffer());
@@ -294,22 +314,20 @@ fn decode_gif_bytes(
             downscale_rgba_to_bgra_frame(dyn_img, max_w, max_h, allow_upscale_2x, delay_ms);
         total_bytes = total_bytes.saturating_add(decoded.byte_size());
         frames.push(decoded);
-        if total_bytes >= max_anim_bytes {
+        if total_bytes >= MAX_ANIMATION_BYTES {
             break;
         }
     }
-    if frames.is_empty() {
-        return Err(MediaError::DecodeFailed("empty gif".into()));
-    }
-    let (w, h) = (frames[0].width, frames[0].height);
-    let is_animated = frames.len() > 1;
+    let Some(first) = frames.first() else {
+        return Err(MediaError::DecodeFailed("empty animation".into()));
+    };
     Ok(DecodedImage {
-        src_width: src_w,
-        src_height: src_h,
-        width: w,
-        height: h,
+        src_width,
+        src_height,
+        width: first.width,
+        height: first.height,
+        is_animated_gif: frames.len() > 1,
         frames,
-        is_animated_gif: is_animated,
     })
 }
 
@@ -326,17 +344,18 @@ fn decode_webp_bytes(
         return Err(MediaError::PixelBudgetExceeded);
     }
 
-    let img = if decoder.has_animation() {
-        // Extract first frame of animated WebP safely (`webp.zig:26-56`).
-        let mut frames = decoder.into_frames();
-        let first = frames
-            .next()
-            .ok_or_else(|| MediaError::DecodeFailed("empty animated webp".into()))?
-            .map_err(|e| MediaError::DecodeFailed(e.to_string()))?;
-        DynamicImage::ImageRgba8(first.into_buffer())
-    } else {
-        DynamicImage::from_decoder(decoder).map_err(|e| MediaError::DecodeFailed(e.to_string()))?
-    };
+    if decoder.has_animation() {
+        return decode_animation(
+            decoder.into_frames(),
+            (src_w, src_h),
+            max_w,
+            max_h,
+            allow_upscale_2x,
+        );
+    }
+
+    let img =
+        DynamicImage::from_decoder(decoder).map_err(|e| MediaError::DecodeFailed(e.to_string()))?;
 
     let frame = downscale_rgba_to_bgra_frame(img, max_w, max_h, allow_upscale_2x, 0);
     let (w, h) = (frame.width, frame.height);
@@ -780,6 +799,73 @@ mod tests {
         );
     }
 
+    fn push_riff_chunk(out: &mut Vec<u8>, fourcc: &[u8; 4], payload: &[u8]) {
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            out.push(0);
+        }
+    }
+
+    fn u24(value: u32) -> [u8; 3] {
+        let [a, b, c, _] = value.to_le_bytes();
+        [a, b, c]
+    }
+
+    /// Wraps lossless stills into an animated WebP (`VP8X` + `ANIM` + one `ANMF` per still).
+    fn make_animated_webp(w: u32, h: u32, blues: &[u8]) -> Vec<u8> {
+        let mut chunks = Vec::new();
+        let mut vp8x = vec![0x12, 0, 0, 0];
+        vp8x.extend_from_slice(&u24(w - 1));
+        vp8x.extend_from_slice(&u24(h - 1));
+        push_riff_chunk(&mut chunks, b"VP8X", &vp8x);
+        push_riff_chunk(&mut chunks, b"ANIM", &[0; 6]);
+        for blue in blues {
+            let still = RgbaImage::from_fn(w, h, |x, y| {
+                image::Rgba([(x * 5) as u8, (y * 7) as u8, *blue, 255])
+            });
+            let mut webp = Vec::new();
+            DynamicImage::ImageRgba8(still)
+                .write_to(&mut Cursor::new(&mut webp), ImageFormat::WebP)
+                .unwrap();
+            let mut anmf = Vec::new();
+            for field in [0, 0, w - 1, h - 1, 100] {
+                anmf.extend_from_slice(&u24(field));
+            }
+            anmf.push(0x02);
+            anmf.extend_from_slice(&webp[12..]);
+            push_riff_chunk(&mut chunks, b"ANMF", &anmf);
+        }
+        let mut out = b"RIFF".to_vec();
+        out.extend_from_slice(&(chunks.len() as u32 + 4).to_le_bytes());
+        out.extend_from_slice(b"WEBP");
+        out.extend_from_slice(&chunks);
+        out
+    }
+
+    #[test]
+    fn animated_webp_decodes_every_frame() {
+        let bytes = make_animated_webp(40, 30, &[10, 200]);
+        let decoded = decode_image_bytes(&bytes, 420, 250, false).unwrap();
+        assert!(decoded.is_animated_gif);
+        assert_eq!(decoded.frames.len(), 2);
+        assert_eq!((decoded.width, decoded.height), (40, 30));
+        assert_eq!(&decoded.frames[0].bgra[0..4], &[10, 0, 0, 255]);
+        assert_eq!(&decoded.frames[1].bgra[0..4], &[200, 0, 0, 255]);
+        assert_eq!(decoded.frames[0].delay_ms, 100);
+    }
+
+    #[test]
+    fn a_broken_later_webp_frame_keeps_the_frames_before_it() {
+        let mut bytes = make_animated_webp(40, 30, &[10, 200]);
+        let last_vp8l = bytes.windows(4).rposition(|w| w == b"VP8L").unwrap();
+        bytes[last_vp8l..last_vp8l + 4].copy_from_slice(b"JUNK");
+        let decoded = decode_image_bytes(&bytes, 420, 250, false).unwrap();
+        assert_eq!(decoded.frames.len(), 1);
+        assert!(!decoded.is_animated_gif);
+    }
+
     #[test]
     fn decodes_png_jpeg_webp_and_animated_gif_to_bgra() {
         // PNG (red pixel -> BGRA [0, 0, 255, 255])
@@ -810,6 +896,8 @@ mod tests {
         assert!(is_webp_bytes(&webp));
         let decoded_webp = decode_image_bytes(&webp, 420, 250, false).unwrap();
         assert_eq!((decoded_webp.width, decoded_webp.height), (120, 80));
+        assert_eq!(decoded_webp.frames.len(), 1);
+        assert!(!decoded_webp.is_animated_gif);
 
         // 2-frame Animated GIF
         let mut gif_bytes = Vec::new();

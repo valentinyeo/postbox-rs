@@ -827,6 +827,9 @@ pub struct PostboxShell {
     pub(crate) audio_backend: Option<std::sync::Arc<dyn postbox_platform::AudioBackend>>,
     pub(crate) video_thumb_cache: Option<postbox_media::VideoThumbnailCache>,
     pub(crate) video_runtime: Option<crate::desktop_m6::VideoRuntime>,
+    /// Inline video loops of the open chat by texture key. Cleared on chat switch and idle trim.
+    pub(crate) inline_video_loops:
+        std::collections::HashMap<String, crate::desktop_m6::InlineLoopState>,
     /// The player put the OS window into fullscreen, so leaving the player's fullscreen
     /// must undo it. A window the user made fullscreen is left alone.
     pub(crate) video_entered_os_fullscreen: bool,
@@ -1237,6 +1240,7 @@ impl PostboxShell {
             audio_backend: None,
             video_thumb_cache: None,
             video_runtime: None,
+            inline_video_loops: std::collections::HashMap::new(),
             video_entered_os_fullscreen: false,
             external_launcher: crate::desktop_m6::launch_with_os,
             resident_chat_id,
@@ -1448,6 +1452,7 @@ impl PostboxShell {
         let active_chat = self.vm.selected_chat().map(|c| c.key.clone());
         self.vm.cleanup_video_player_for_chat(active_chat.as_ref());
         self.release_video_runtime(window, cx);
+        self.inline_video_loops.clear();
         self.gpu_textures.evict_chat_media(&previous_id, window, cx)
     }
 
@@ -1456,6 +1461,7 @@ impl PostboxShell {
     /// Returns the number of textures released.
     pub fn trim_memory_for_idle(&mut self, window: &mut Window, cx: &mut Context<Self>) -> usize {
         self.gif_timer_task = None;
+        self.inline_video_loops.clear();
         self.memory_trim_count = self.memory_trim_count.saturating_add(1);
         let dropped = self.gpu_textures.purge_transient_textures(window, cx);
         let _ = self.vm.shrink_store_memory();

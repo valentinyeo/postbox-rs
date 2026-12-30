@@ -134,6 +134,15 @@ pub trait VideoBackend: Send + Sync {
 
     fn open_session(&self, path: &Path) -> Result<Box<dyn VideoPlaybackSession>, PlatformError>;
 
+    /// Opens a session that never touches the GPU video driver. Decodes the user did not ask for
+    /// (probes, inline loops) use it, because they also run during startup.
+    fn open_software_session(
+        &self,
+        path: &Path,
+    ) -> Result<Box<dyn VideoPlaybackSession>, PlatformError> {
+        self.open_session(path)
+    }
+
     /// Whether this backend would use the GPU media engine for `path` (drives the UI badge).
     fn hardware_acceleration_available(&self) -> bool {
         false
@@ -142,7 +151,7 @@ pub trait VideoBackend: Send + Sync {
     /// Opens the file just long enough to read width, height, duration and audio presence.
     /// Used once per video, right before the thumbnail is extracted and cached.
     fn probe_metadata(&self, path: &Path) -> Result<VideoMetadata, PlatformError> {
-        let mut session = self.open_session(path)?;
+        let mut session = self.open_software_session(path)?;
         let metadata = session.metadata();
         session.close();
         Ok(metadata)

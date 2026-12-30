@@ -4,7 +4,7 @@ use crate::desktop::{
     ATTACHMENT_RADIUS_PX, INLINE_IMAGE_RADIUS_PX, PostboxShell, RADIUS_BUBBLE_PX, RADIUS_CHIP_PX,
     RADIUS_MODAL_PX, RADIUS_ROW_PX, SLACK_AVATAR_GUTTER_PX,
 };
-use crate::desktop_m6::ExternalMedia;
+use crate::desktop_m6::{ExternalMedia, video_loop_tex_key};
 use crate::geometry::{EMOJI_INLINE_PX, EMOJI_PICKER_GLYPH_PX, TYPE_LABEL_PX, TYPE_TIME_PX};
 use crate::m3::ComposerTarget;
 use crate::rich_text::{
@@ -598,9 +598,18 @@ pub(crate) struct GpuTextureEntry {
     pub width: u32,
     pub height: u32,
     pub is_animated: bool,
+    /// How long one frame of an inline video loop stays up (see `loop_frame_at`).
+    pub frame_delay_ms: u32,
 }
 
 impl GpuTextureEntry {
+    /// Frame of an inline video loop at real playback speed. `frame_at` steps one frame per tick,
+    /// which only suits GIFs; loops space their frames by clip length.
+    pub fn loop_frame_at(&self, tick: usize) -> Option<Arc<RenderImage>> {
+        let elapsed_ms = (tick as u64).wrapping_mul(postbox_media::GIF_FRAME_INTERVAL_MS);
+        self.frame_at((elapsed_ms / u64::from(self.frame_delay_ms.max(1))) as usize)
+    }
+
     pub fn frame_at(&self, tick: usize) -> Option<Arc<RenderImage>> {
         if self.frames.is_empty() {
             None
@@ -743,6 +752,9 @@ impl GpuTextureLru {
         }
         let byte_size = decoded.byte_size();
         let entry = decoded_to_gpu_entry(decoded.clone())?;
+        for priority_key in &self.priority_keys {
+            let _ = self.lru.get(priority_key);
+        }
         let evicted = self.lru.insert(key.to_owned(), entry.clone(), byte_size);
         for (_k, old_entry) in evicted {
             for frame in old_entry.frames {
@@ -844,6 +856,7 @@ impl GpuTextureLru {
 
 /// Converts a BGRA `DecodedImage` into GPUI `RenderImage` frames (R/B already swapped to BGRA).
 pub(crate) fn decoded_to_gpu_entry(decoded: DecodedImage) -> Option<GpuTextureEntry> {
+    let frame_delay_ms = decoded.first_frame()?.delay_ms;
     let mut frames = Vec::with_capacity(decoded.frames.len());
     for frame in decoded.frames {
         let img_buf = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra)?;
@@ -857,6 +870,7 @@ pub(crate) fn decoded_to_gpu_entry(decoded: DecodedImage) -> Option<GpuTextureEn
         width: decoded.width,
         height: decoded.height,
         is_animated: decoded.is_animated_gif && frames.len() > 1,
+        frame_delay_ms,
         frames,
     })
 }
@@ -899,7 +913,7 @@ impl PostboxShell {
         self.gif_timer_task = Some(task);
     }
 
-    fn has_visible_animated_gif(&self) -> bool {
+    pub(crate) fn has_visible_animated_gif(&self) -> bool {
         if let Some(lb) = self.vm.lightbox()
             && lb.current().is_some_and(|c| c.is_animated_gif)
         {
@@ -911,9 +925,13 @@ impl PostboxShell {
             .map_or(&[], |panel| panel.messages.as_slice());
         for msg in self.vm.messages().iter().chain(thread_msgs.iter()) {
             if let Some(path) = self.vm.media_path_for(&msg.chat, &msg.msg_id) {
-                let key = inline_media_tex_key(&msg.chat.id, &msg.msg_id, path);
-                if self.gpu_textures.peek(&key).is_some_and(|e| e.is_animated) {
-                    return true;
+                for key in [
+                    inline_media_tex_key(&msg.chat.id, &msg.msg_id, path),
+                    video_loop_tex_key(&msg.chat.id, &msg.msg_id, path),
+                ] {
+                    if self.gpu_textures.peek(&key).is_some_and(|e| e.is_animated) {
+                        return true;
+                    }
                 }
             }
             for extra in self.vm.extra_media_for(&msg.chat, &msg.msg_id) {
@@ -1001,12 +1019,13 @@ impl PostboxShell {
         // 0b. Milestone 6: cached video thumbnails join the same bounded decode queue.
         self.queue_video_thumb_textures();
         self.pump_video_thumbnails(window, cx);
+        let kept_loop = self.pump_inline_video_loops(window, cx);
 
         // 1. Inline message images/GIFs/stickers. While the lightbox covers the chat they are
         //    hidden, so they leave the texture budget to the full-size photo.
         let inline_visible = self.vm.lightbox().is_none();
         let mut jobs: Vec<(String, PathBuf)> = Vec::new();
-        let mut priority_keys: Vec<String> = Vec::new();
+        let mut priority_keys: Vec<String> = kept_loop.into_iter().collect();
         if inline_visible {
             let vm = &self.vm;
             let messages = vm.messages();
@@ -2048,7 +2067,7 @@ impl PostboxShell {
                 return Some(self.render_voice_note_pill(msg, p, ix, id_prefix, shell));
             }
             // Milestone 6: videos render their cached thumbnail + play badge + duration chip.
-            if self.vm.is_video_message_id(&msg.msg_id)
+            if crate::m6::is_video_message(msg)
                 && let Some(el) = self.render_video_bubble(msg, p, ix, id_prefix, shell)
             {
                 return Some(el);
@@ -2074,7 +2093,7 @@ impl PostboxShell {
         if let Some(kind) = msg.media_kind {
             if kind.is_voice_or_audio() {
                 cards.push(self.render_voice_note_pill(msg, p, ix, id_prefix, shell));
-            } else if self.vm.is_video_message_id(&msg.msg_id)
+            } else if crate::m6::is_video_message(msg)
                 && let Some(el) = self.render_video_bubble(msg, p, ix, id_prefix, shell)
             {
                 cards.push(el);
@@ -4145,6 +4164,30 @@ mod ram_diet_tests {
     }
 
     #[test]
+    fn video_loops_play_at_real_speed_on_the_shared_tick() {
+        let frame = |value: u8| postbox_media::decode::DecodedFrame {
+            width: 1,
+            height: 1,
+            bgra: vec![value; 4],
+            delay_ms: 240,
+        };
+        let entry = decoded_to_gpu_entry(DecodedImage {
+            src_width: 1,
+            src_height: 1,
+            width: 1,
+            height: 1,
+            frames: vec![frame(1), frame(2)],
+            is_animated_gif: true,
+        })
+        .unwrap();
+        // 240 ms per frame is two 120 ms ticks.
+        for (tick, expected) in [(0, 0), (1, 0), (2, 1), (3, 1), (4, 0)] {
+            let shown = entry.loop_frame_at(tick).unwrap();
+            assert!(Arc::ptr_eq(&shown, &entry.frames[expected]), "tick {tick}");
+        }
+    }
+
+    #[test]
     fn transient_and_persistent_texture_keys_partition_by_prefix() {
         let chat = ChatKey::new(
             postbox_core::Provider::Whatsapp,
@@ -4176,6 +4219,13 @@ mod ram_diet_tests {
 
         // Inline media of a different chat must not be evicted by this chat's switch.
         assert!(!is_transient_chat_texture_key(&inline, "someone-else"));
+
+        // Inline video loops leave with their chat too.
+        let video_loop = video_loop_tex_key(&chat.id, "msg1", p);
+        assert_ne!(video_loop, inline);
+        assert!(is_transient_chat_texture_key(&video_loop, &chat.id));
+        assert!(!is_transient_chat_texture_key(&video_loop, "someone-else"));
+        assert!(!is_persistent_texture_key(&video_loop));
 
         // Lightbox and Giphy tiles are transient but not chat-scoped.
         assert!(!is_persistent_texture_key(&lightbox_tex_key("msg1", p)));

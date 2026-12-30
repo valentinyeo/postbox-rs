@@ -8,10 +8,10 @@
 //! it and pumps frames/audio from the open `VideoPlaybackSession`.
 
 use crate::viewmodel::{PostboxViewModel, now_epoch_millis_public};
-use postbox_core::{ChatKey, Message};
+use postbox_core::{ChatKey, MediaKind, Message};
 use postbox_media::drain::media_cache_key;
 use postbox_media::lightbox::{SavedMediaKind, save_media_to_dir};
-use postbox_media::{CachedVideoThumbnail, format_duration_chip};
+use postbox_media::{CachedVideoThumbnail, format_duration_chip, should_autoplay_inline_video};
 use postbox_platform::{PlatformError, VideoMetadata, external_video_extension_allowed};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -53,6 +53,7 @@ pub struct VideoThumbReady {
     pub height: u32,
     pub duration_ms: u64,
     pub hardware_accelerated: bool,
+    pub has_audio: bool,
 }
 
 impl VideoThumbReady {
@@ -68,6 +69,7 @@ impl VideoThumbReady {
             height: cached.meta.height,
             duration_ms: cached.meta.duration_ms,
             hardware_accelerated: cached.meta.hardware_accelerated,
+            has_audio: cached.meta.has_audio.unwrap_or(true),
         }
     }
 }
@@ -298,7 +300,7 @@ impl M6State {
 
 pub(crate) fn is_video_message(message: &Message) -> bool {
     if let Some(kind) = message.media_kind
-        && kind == postbox_core::MediaKind::Video
+        && kind == MediaKind::Video
     {
         return true;
     }
@@ -328,6 +330,42 @@ impl PostboxViewModel {
             .chain(self.quoted_messages.values())
             .find(|m| m.msg_id == msg_id)
             .is_some_and(is_video_message)
+    }
+
+    /// Whether the bubble plays in place on a muted loop. MP4 GIFs qualify at once; other videos
+    /// need their cached metadata to prove they are short and silent.
+    pub fn is_inline_loop_video(&self, msg: &Message) -> bool {
+        if msg.deleted || !is_video_message(msg) {
+            return false;
+        }
+        if msg.media_kind == Some(MediaKind::Gif) {
+            return true;
+        }
+        matches!(
+            self.video_thumb_state(&msg.chat, &msg.msg_id),
+            Some(VideoThumbState::Ready(thumb))
+                if should_autoplay_inline_video(msg.media_kind, thumb.has_audio, thumb.duration_ms)
+        )
+    }
+
+    /// Downloaded inline loops in the open thread and chat, most wanted first: the selected
+    /// message, then newest to oldest. Quote thumbnails stay still.
+    pub fn inline_video_loops_to_decode(&self) -> Vec<(ChatKey, String, PathBuf)> {
+        let thread_msgs: &[Message] = self
+            .thread_panel()
+            .map_or(&[], |panel| panel.messages.as_slice());
+        let mut seen: HashSet<(ChatKey, String)> = HashSet::new();
+        self.selected_message()
+            .into_iter()
+            .chain(thread_msgs.iter().rev())
+            .chain(self.messages.iter().rev())
+            .filter(|msg| self.is_inline_loop_video(msg))
+            .filter_map(|msg| {
+                let path = self.media_path_for(&msg.chat, &msg.msg_id)?;
+                seen.insert((msg.chat.clone(), msg.msg_id.clone()))
+                    .then(|| (msg.chat.clone(), msg.msg_id.clone(), path.clone()))
+            })
+            .collect()
     }
 
     /// Video content SHA-256 for a message: cached in `M6State` after a download event, else
@@ -442,7 +480,15 @@ impl PostboxViewModel {
     /// Resolves a video message into a play request. The shell answers it by opening a
     /// `VideoPlaybackSession` and calling `attach_video_session`.
     pub fn request_video_player(&mut self, msg_id: &str, now_ms: u64) -> Option<VideoPlayRequest> {
-        let msg = self.messages.iter().find(|m| m.msg_id == msg_id)?.clone();
+        let thread_msgs: &[Message] = self
+            .thread_panel()
+            .map_or(&[], |panel| panel.messages.as_slice());
+        let msg = self
+            .messages
+            .iter()
+            .chain(thread_msgs)
+            .find(|m| m.msg_id == msg_id)?
+            .clone();
         if !is_video_message(&msg) {
             return None;
         }
@@ -827,7 +873,7 @@ impl PostboxViewModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use postbox_core::{Account, Chat, MediaKind, Provider};
+    use postbox_core::{Account, Chat, Provider};
     use postbox_keymap::Keymap;
     use postbox_platform::{MockVideoBackend, MockVideoConfig, VideoBackend};
     use postbox_store::Store;
@@ -1231,6 +1277,7 @@ mod tests {
                 height: frame.height,
                 duration_ms: 65_000,
                 hardware_accelerated: true,
+                has_audio: true,
             },
         );
         let ready = match vm.video_thumb_state(&chat, "vid1").unwrap() {
@@ -1245,6 +1292,39 @@ mod tests {
             vm.video_thumb_state(&chat, "vid1"),
             Some(VideoThumbState::Failed { .. })
         ));
+    }
+
+    #[test]
+    fn inline_loops_need_a_file_and_a_gif_or_a_short_silent_video() {
+        let (mut vm, chat) = seeded_vm();
+        let thumb = |has_audio, duration_ms| VideoThumbReady {
+            path: PathBuf::from("/tmp/thumb.png"),
+            width: 420,
+            height: 236,
+            duration_ms,
+            hardware_accelerated: false,
+            has_audio,
+        };
+        seed_media_path(&mut vm, &chat, PathBuf::from("/tmp/clip.mp4"));
+        assert!(vm.inline_video_loops_to_decode().is_empty());
+        let cases = [(true, 5_000, 0), (false, 60_001, 0), (false, 5_000, 1)];
+        for (has_audio, duration_ms, expected) in cases {
+            vm.set_video_thumbnail_ready(&chat, "vid1", thumb(has_audio, duration_ms));
+            assert_eq!(vm.inline_video_loops_to_decode().len(), expected);
+        }
+
+        // An MP4 GIF qualifies before any metadata exists, but never once it is deleted.
+        let mut gif = vm
+            .messages
+            .iter()
+            .find(|m| m.msg_id == "vid1")
+            .unwrap()
+            .clone();
+        gif.media_kind = Some(MediaKind::Gif);
+        vm.set_video_thumbnail_failed(&chat, "vid1", "decode_failed");
+        assert!(vm.is_inline_loop_video(&gif));
+        gif.deleted = true;
+        assert!(!vm.is_inline_loop_video(&gif));
     }
 
     #[test]

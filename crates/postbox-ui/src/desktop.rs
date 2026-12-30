@@ -15389,8 +15389,67 @@ mod desktop_tests {
         cx.run_until_parked();
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            // Two 16px name lines plus the card's padding: neither name wrapped.
+            // `:rocket:` and two names, 16px each, plus the card's padding: nothing wrapped.
             let (_, _, height) = edges(window, "reaction-tooltip");
+            assert!(height > 56.0, "the tooltip is {height}px tall");
+            assert!(height < 80.0, "the tooltip is {height}px tall");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn hovering_a_reaction_chip_without_names_shows_its_shortcode(cx: &mut TestAppContext) {
+        let (ctx, channel) = slack_grouped_launch_ctx();
+        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                this.vm.select_chat_key(&channel);
+                this.sync_after_vm_change(window, cx);
+            });
+            window.render_frame(cx);
+            window.hover("msg-react-1-0", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.background_executor
+            .advance_clock(std::time::Duration::from_millis(150));
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let (_, _, height) = edges(window, "reaction-tooltip");
+            assert!(height < 40.0, "the tooltip is {height}px tall");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn hovering_an_emoji_picker_cell_shows_its_shortcode(cx: &mut TestAppContext) {
+        let (handle, shell) = open_shell_with_ctx(cx, seeded_launch_ctx());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            shell.update(cx, |this, cx| {
+                assert!(this.vm.open_insert_emoji_picker());
+                this.sync_after_vm_change(window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.hover("emoji-cell-0", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("emoji-shortcode-tooltip").is_none());
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.background_executor
+            .advance_clock(std::time::Duration::from_millis(150));
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // `:thumbsup:` over `thumbs up` is about 46px; one wrapped line would pass 56px.
+            let (_, _, height) = edges(window, "emoji-shortcode-tooltip");
             assert!(height < 56.0, "the tooltip is {height}px tall");
         })
         .unwrap();

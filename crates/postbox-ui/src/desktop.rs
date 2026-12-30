@@ -15149,23 +15149,7 @@ mod desktop_tests {
         .unwrap();
         cx.run_until_parked();
 
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
-            window.press("j", cx);
-            window.press("k", cx);
-        })
-        .unwrap();
-        cx.run_until_parked();
-        cx.update(|cx| {
-            let vm = shell.read(cx).view_model();
-            assert!(vm.palette_open());
-            assert_eq!(
-                vm.palette_selected_index(),
-                0,
-                "bare j and k must not move the palette selection while typing"
-            );
-        });
-
+        // Ctrl+J and Ctrl+K navigate the palette list without stealing bare letters.
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             window.press("ctrl-j", cx);
@@ -15184,6 +15168,22 @@ mod desktop_tests {
         cx.run_until_parked();
         cx.update(|cx| {
             assert_eq!(shell.read(cx).view_model().palette_selected_index(), 0);
+        });
+
+        // Pressing bare `k` and `j` types straight into the search box instead of navigating.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            for key in ["k", "a", "r", "i", "n", "j"] {
+                window.press(key, cx);
+            }
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let vm = shell.read(cx).view_model();
+            assert!(vm.palette_open());
+            assert_eq!(vm.palette_query(), "karinj");
+            assert_eq!(vm.palette_selected_index(), 0);
         });
     }
 

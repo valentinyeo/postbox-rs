@@ -108,6 +108,11 @@ fn i64_field(obj: &Map<String, Value>, keys: &[&str]) -> i64 {
     0
 }
 
+/// Self-destruct timer in seconds, clamped to ten years.
+fn ttl_period_field(obj: &Map<String, Value>) -> u32 {
+    i64_field(obj, &["TTLPeriod", "ttl_period"]).clamp(0, 315_360_000) as u32
+}
+
 fn parse_strict_provider(raw: &str) -> Result<Provider, HubError> {
     match raw {
         "whatsapp" => Ok(Provider::Whatsapp),
@@ -197,6 +202,7 @@ pub fn normalize_chats(raw: &str, fallback_account: &str) -> Result<Vec<HubChat>
             is_group,
             saved,
             avatar_hash,
+            ttl_period: ttl_period_field(obj),
             raw: item.clone(),
         });
     }
@@ -644,6 +650,7 @@ pub fn normalize_messages(raw: &str, expected_chat: &str) -> Result<Vec<HubMessa
                 &["PlayedBy", "PlayedByCount", "played_by", "played_by_count"],
             )
             .clamp(0, 1000),
+            ttl_period: ttl_period_field(&obj),
             raw: Value::Object(obj),
         });
     }
@@ -1112,5 +1119,49 @@ mod tests {
         );
         assert_eq!(msgs[3].effective_text, "Sent image");
         assert_eq!(msgs[4].effective_text, "Sent audio");
+    }
+
+    #[test]
+    fn telegram_ttl_periods_parse_and_clamp() {
+        for (raw, expected) in [
+            (json!(86_400), 86_400),
+            (json!(0), 0),
+            (json!(-5), 0),
+            (json!(9_000_000_000_i64), 315_360_000),
+            (json!("60"), 0),
+            (Value::Null, 0),
+        ] {
+            for field in ["ttl_period", "TTLPeriod"] {
+                let mut chat = json!({"jid": "telegram:user:1", "provider": "telegram"});
+                chat[field] = raw.clone();
+                let chats = normalize_chats(&json!([chat]).to_string(), "telegram").unwrap();
+                assert_eq!(chats[0].ttl_period, expected, "chat {field} = {raw}");
+
+                let mut msg = json!({"MsgID": "1", "ChatJID": "telegram:user:1", "Text": "hi"});
+                msg[field] = raw.clone();
+                let msgs = normalize_messages(&json!([msg]).to_string(), "telegram:user:1");
+                assert_eq!(
+                    msgs.unwrap()[0].ttl_period,
+                    expected,
+                    "message {field} = {raw}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn missing_ttl_period_means_no_timer() {
+        let chats = normalize_chats(
+            r#"[{"jid":"telegram:user:1","provider":"telegram"}]"#,
+            "telegram",
+        )
+        .unwrap();
+        assert_eq!(chats[0].ttl_period, 0);
+        let msgs = normalize_messages(
+            r#"[{"MsgID":"1","ChatJID":"telegram:user:1","Text":"hi"}]"#,
+            "telegram:user:1",
+        )
+        .unwrap();
+        assert_eq!(msgs[0].ttl_period, 0);
     }
 }

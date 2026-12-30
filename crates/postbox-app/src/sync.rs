@@ -10,7 +10,9 @@ use postbox_core::outbox::{
     OutboxKind, OutboxPhase, OutboxRecord, classify_http_outcome, verify_attachment_bytes,
 };
 use postbox_core::read::{PendingReadEntry, select_read_message_id};
-use postbox_core::views::{format_account_label, resolve_slack_workspace_name};
+use postbox_core::views::{
+    canonical_ts_sort_key, format_account_label, resolve_slack_workspace_name,
+};
 use postbox_core::{Account, ChatKey, MediaKind, Message, Provider, ReadStatus};
 use postbox_hub::{
     ArchiveOutcome, AvatarFetchState, Endpoint, EventStream, HubChat, HubClient, HubError,
@@ -39,12 +41,12 @@ use postbox_media::giphy::{
 use postbox_media::mrkdwn::reaction_display_emoji;
 use postbox_media::unfurl::{ClassifiedUrl, UnfurlCard, UnfurlService};
 use postbox_platform::{AudioBackend, FormatProviderConfig, NativePlatform, VideoBackend};
-use postbox_store::{MediaCacheEntry, PendingArchiveRow, Store};
+use postbox_store::{MediaCacheEntry, PendingArchiveRow, Store, WipedMediaArtifacts};
 use postbox_ui::{
     HubConnectionStatus, MediaDownloadTarget, SyncCommand, SyncEvent, SyncWorkerHandle,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, watch};
@@ -294,6 +296,10 @@ pub(crate) fn sse_batch_hits_open_chat(events: &[SseEvent], open_chat: &ChatKey)
 }
 
 const MAX_PREFETCH_CHATS: usize = 4;
+/// How often expired messages are wiped locally, with or without a Hub connection.
+const EXPIRY_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+/// How often chats with a self-destruct timer are compared with Telegram again.
+const TELEGRAM_RECONCILE_INTERVAL: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone)]
 pub enum StoreLocation {
@@ -320,6 +326,42 @@ fn now_epoch_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// Deletes the files behind wiped messages. Files that are already gone are fine.
+fn unlink_wiped_media(hub_media_dir: &Path, artifacts: &WipedMediaArtifacts) {
+    let mut paths = Vec::new();
+    for rel in &artifacts.rel_paths {
+        let path = hub_media_dir.join(rel);
+        paths.push(postbox_media::mp4_alias_path(&path));
+        paths.push(path);
+    }
+    for sha in &artifacts.orphaned_video_sha256s {
+        paths.push(hub_media_dir.join(postbox_media::video_thumbnail_rel_path(sha)));
+        paths.push(hub_media_dir.join(postbox_media::video_thumbnail_meta_rel_path(sha)));
+    }
+    for path in paths {
+        if let Err(err) = std::fs::remove_file(&path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("could not delete wiped media: {}", err.kind());
+        }
+    }
+}
+
+/// When a message self-destructs. A Telegram message without its own timer takes the chat's.
+fn message_expires_at(chat: &ChatKey, msg: &HubMessage, chat_ttl: u32) -> Option<i64> {
+    let ttl = if msg.ttl_period > 0 {
+        msg.ttl_period
+    } else if chat.provider == Provider::Telegram {
+        chat_ttl
+    } else {
+        0
+    };
+    if ttl == 0 {
+        return None;
+    }
+    Some(unix_seconds(&msg.ts)?.saturating_add(i64::from(ttl)))
 }
 
 fn now_epoch_millis() -> i64 {
@@ -541,6 +583,13 @@ struct SyncEngine {
     messages_in_flight: HashSet<(ChatKey, Option<String>)>,
     messages_refetch_queued: HashMap<(ChatKey, Option<String>), usize>,
     messages_prefetch_pending: VecDeque<ChatKey>,
+    /// Chats waiting for a reconcile fetch. They run one at a time, after every prefetch, so
+    /// slow Telegram calls never hold up new messages.
+    telegram_reconcile_pending: VecDeque<ChatKey>,
+    /// Telegram chats compared with Telegram's own history since the app started.
+    reconciled_telegram_once: HashSet<ChatKey>,
+    last_telegram_reconcile: Option<Instant>,
+    next_expiry_sweep: tokio::time::Instant,
     pending_sse_messages: Vec<SseEvent>,
     chats_in_flight: bool,
     chats_refresh_queued: Option<bool>,
@@ -663,6 +712,10 @@ impl SyncEngine {
             messages_in_flight: HashSet::new(),
             messages_refetch_queued: HashMap::new(),
             messages_prefetch_pending: VecDeque::new(),
+            telegram_reconcile_pending: VecDeque::new(),
+            reconciled_telegram_once: HashSet::new(),
+            last_telegram_reconcile: None,
+            next_expiry_sweep: tokio::time::Instant::now() + EXPIRY_SWEEP_INTERVAL,
             pending_sse_messages: Vec::new(),
             chats_in_flight: false,
             chats_refresh_queued: None,
@@ -743,7 +796,56 @@ impl SyncEngine {
         let _ = self.worker.event_tx.try_send(ev);
     }
 
+    /// Wipes every message whose self-destruct timer has run out: rows, search index and files.
+    fn run_expired_message_purge(&mut self) {
+        self.next_expiry_sweep = tokio::time::Instant::now() + EXPIRY_SWEEP_INTERVAL;
+        let Ok((chats, artifacts)) = self
+            .store
+            .purge_expired_messages(now_epoch_secs(), media_cache_key)
+        else {
+            return;
+        };
+        unlink_wiped_media(self.downloader.cache_dir(), &artifacts);
+        if chats.is_empty() {
+            return;
+        }
+        for chat in chats {
+            self.emit(SyncEvent::MessagesUpdated {
+                chat,
+                prepended: 0,
+                exhausted: false,
+            });
+        }
+        self.emit(SyncEvent::ChatsUpdated { reset: false });
+    }
+
+    /// Queues a fetch of the newest page for Telegram chats whose cache may hold messages
+    /// Telegram has deleted: every cached chat once per app start, then chats with a timer.
+    /// `commit_fetched_messages` does the comparing. A failed chat is retried next round.
+    fn reconcile_telegram_chats(&mut self) {
+        if self
+            .last_telegram_reconcile
+            .is_some_and(|last| last.elapsed() < TELEGRAM_RECONCILE_INTERVAL)
+        {
+            return;
+        }
+        let Ok(chats) = self.store.list_telegram_chats_for_reconcile() else {
+            return;
+        };
+        self.last_telegram_reconcile = Some(Instant::now());
+        for (chat, ttl_period, has_cached_messages) in chats {
+            let first_pass = has_cached_messages && !self.reconciled_telegram_once.contains(&chat);
+            let in_flight = self.messages_in_flight.contains(&(chat.clone(), None));
+            let queued = self.telegram_reconcile_pending.contains(&chat);
+            if (first_pass || ttl_period > 0) && !in_flight && !queued {
+                self.telegram_reconcile_pending.push_back(chat);
+            }
+        }
+        self.start_pending_message_prefetches();
+    }
+
     async fn run(&mut self) {
+        self.run_expired_message_purge();
         let url = self.client.endpoint().base_url();
         self.emit(SyncEvent::StatusChanged(HubConnectionStatus::Connecting {
             url: url.clone(),
@@ -886,6 +988,9 @@ impl SyncEngine {
                 Some(bg) = self.bg_rx.recv() => {
                     self.handle_bg_result(bg);
                 }
+                _ = tokio::time::sleep_until(self.next_expiry_sweep) => {
+                    self.run_expired_message_purge();
+                }
             }
         }
     }
@@ -916,6 +1021,9 @@ impl SyncEngine {
                 }
                 Some(bg) = self.bg_rx.recv() => {
                     self.handle_bg_result(bg);
+                }
+                _ = tokio::time::sleep_until(self.next_expiry_sweep) => {
+                    self.run_expired_message_purge();
                 }
                 _ = &mut media_sleep => {
                     self.process_media_timers();
@@ -982,6 +1090,9 @@ impl SyncEngine {
                 }
                 Some(bg) = self.bg_rx.recv() => {
                     self.handle_bg_result(bg);
+                }
+                _ = tokio::time::sleep_until(self.next_expiry_sweep) => {
+                    self.run_expired_message_purge();
                 }
                 _ = &mut media_sleep => {
                     self.process_media_timers();
@@ -1659,6 +1770,27 @@ impl SyncEngine {
         });
     }
 
+    /// Drops a download that finished after its Telegram message was wiped, so the file does not
+    /// come back. Returns whether the message was gone.
+    fn discard_media_of_wiped_message(&mut self, chat: &ChatKey, media_id: &str) -> bool {
+        if chat.provider != Provider::Telegram {
+            return false;
+        }
+        let msg_id = media_id
+            .split_once(":file:")
+            .map_or(media_id, |(msg_id, _)| msg_id);
+        if !matches!(self.store.get_message(chat, msg_id), Ok(None)) {
+            return false;
+        }
+        let wiped =
+            self.store
+                .wipe_messages_completely(chat, &[media_id.to_owned()], media_cache_key);
+        if let Ok((_, artifacts)) = wiped {
+            unlink_wiped_media(self.downloader.cache_dir(), &artifacts);
+        }
+        true
+    }
+
     fn handle_gone_outcome(
         &mut self,
         chat: ChatKey,
@@ -1720,6 +1852,10 @@ impl SyncEngine {
         }
         self.messages_prefetch_pending
             .retain(|pending| pending != chat);
+        if before.is_none() {
+            self.telegram_reconcile_pending
+                .retain(|pending| pending != chat);
+        }
         let client = Arc::clone(&self.client);
         let bg_tx = self.bg_tx.clone();
         let chat = chat.clone();
@@ -1746,14 +1882,20 @@ impl SyncEngine {
     }
 
     fn start_pending_message_prefetches(&mut self) {
-        while self
-            .messages_in_flight
-            .iter()
-            .filter(|(chat, before)| before.is_none() && Some(chat) != self.open_chat.as_ref())
-            .count()
-            < MAX_PREFETCH_CHATS
-        {
-            let Some(chat) = self.messages_prefetch_pending.pop_front() else {
+        loop {
+            let in_flight = self
+                .messages_in_flight
+                .iter()
+                .filter(|(chat, before)| before.is_none() && Some(chat) != self.open_chat.as_ref())
+                .count();
+            if in_flight >= MAX_PREFETCH_CHATS {
+                break;
+            }
+            let mut next = self.messages_prefetch_pending.pop_front();
+            if next.is_none() && in_flight == 0 {
+                next = self.telegram_reconcile_pending.pop_front();
+            }
+            let Some(chat) = next else {
                 break;
             };
             self.spawn_chat_messages_fetch(&chat, OLDER_PAGE_LIMIT, None, false);
@@ -1937,6 +2079,28 @@ impl SyncEngine {
                             &claimed.client_id,
                             &confirmed,
                         );
+                        if claimed.chat.provider == Provider::Telegram {
+                            let chat_ttl =
+                                self.store.get_chat_ttl_period(&claimed.chat).unwrap_or(0);
+                            if chat_ttl > 0 {
+                                let expires_at = now_epoch_secs() + i64::from(chat_ttl);
+                                let _ = self.store.update_message_expiries(
+                                    &claimed.chat,
+                                    &[(confirmed.msg_id.clone(), Some(expires_at))],
+                                );
+                            }
+                            // A fetch that started before this send does not list it yet. The
+                            // queued refetch keeps the stale page from wiping the new message.
+                            let live_fetch = (claimed.chat.clone(), None);
+                            if self.messages_in_flight.contains(&live_fetch) {
+                                self.spawn_chat_messages_fetch(
+                                    &claimed.chat,
+                                    OLDER_PAGE_LIMIT,
+                                    None,
+                                    true,
+                                );
+                            }
+                        }
                         let mut downloaded_event = None;
                         if claimed.kind == OutboxKind::Voice
                             && let Some(staged) = claimed.staged_file_path.as_deref()
@@ -2126,7 +2290,13 @@ impl SyncEngine {
                             .ok()
                             .flatten()
                             .is_some_and(|c| c.is_group);
-                        self.commit_fetched_messages(&chat, &hub_msgs, is_group, before.as_deref());
+                        self.commit_fetched_messages(
+                            &chat,
+                            &hub_msgs,
+                            is_group,
+                            before.as_deref(),
+                            limit,
+                        );
                     }
                     Err(_) => self.emit(SyncEvent::MessagesFetchFailed { chat: chat.clone() }),
                 }
@@ -2223,6 +2393,10 @@ impl SyncEngine {
                     Err(err) => Err(err),
                 };
                 match outcome {
+                    _ if self.discard_media_of_wiped_message(&chat, &target.msg_id) => {
+                        self.drain_tracker.note_success(&key);
+                        self.retry_targets.remove(&key);
+                    }
                     Ok(DownloadOutcome::Ready {
                         path,
                         mime_type,
@@ -2308,7 +2482,13 @@ impl SyncEngine {
                 match result {
                     Ok(hub_msgs) => {
                         self.bg_read_failures.remove(&chat);
-                        let added = self.commit_fetched_messages(&chat, &hub_msgs, is_group, None);
+                        let added = self.commit_fetched_messages(
+                            &chat,
+                            &hub_msgs,
+                            is_group,
+                            None,
+                            BACKGROUND_MEDIA_LIMIT,
+                        );
                         if added == 0 {
                             self.background_swept_chats.insert(chat, last_msg_ts);
                         } else {
@@ -2719,6 +2899,13 @@ impl SyncEngine {
             }
         }
         let _ = self.store.upsert_chats_batch(&core_chats, now_s);
+        for hc in hub_chats {
+            if hc.provider == Provider::Telegram {
+                let _ = self
+                    .store
+                    .set_chat_ttl_period(&hc.chat_key(), hc.ttl_period);
+            }
+        }
         if let Some(chat) = open_chat_to_refetch {
             self.spawn_chat_messages_fetch(&chat, OLDER_PAGE_LIMIT, None, true);
         }
@@ -2747,6 +2934,8 @@ impl SyncEngine {
         self.last_sync_wall = now_epoch_secs();
         let _ = self.store.shrink_memory();
         self.emit(SyncEvent::ChatsUpdated { reset });
+        self.run_expired_message_purge();
+        self.reconcile_telegram_chats();
 
         for (chat, row_ts) in probe_candidates {
             if !self.probes_in_flight.insert(chat.clone()) {
@@ -2789,7 +2978,7 @@ impl SyncEngine {
             .ok()
             .flatten()
             .is_some_and(|c| c.is_group);
-        Ok(self.commit_fetched_messages(chat, &hub_msgs, is_group, before))
+        Ok(self.commit_fetched_messages(chat, &hub_msgs, is_group, before, limit))
     }
 
     fn commit_fetched_messages(
@@ -2798,12 +2987,34 @@ impl SyncEngine {
         hub_msgs: &[HubMessage],
         is_group: bool,
         before: Option<&str>,
+        requested_limit: usize,
     ) -> usize {
-        let (core_msgs, reaction_row_ids, orphan_reactions) =
+        let (mut core_msgs, reaction_row_ids, orphan_reactions) =
             fold_hub_messages_and_reactions(hub_msgs, chat, is_group);
+        let oldest_live_ts_key = core_msgs
+            .iter()
+            .map(|msg| canonical_ts_sort_key(&msg.ts))
+            .filter(|ts_key| !ts_key.is_empty())
+            .min();
+        let chat_ttl = self.store.get_chat_ttl_period(chat).unwrap_or(0);
+        let now = now_epoch_secs();
+        let expiries: Vec<(String, Option<i64>)> = hub_msgs
+            .iter()
+            .map(|hm| (hm.msg_id.clone(), message_expires_at(chat, hm, chat_ttl)))
+            .collect();
+        let expired: HashSet<&str> = expiries
+            .iter()
+            .filter(|(_, expires_at)| expires_at.is_some_and(|at| at <= now))
+            .map(|(msg_id, _)| msg_id.as_str())
+            .collect();
+        core_msgs.retain(|msg| !expired.contains(msg.msg_id.as_str()));
         let added = core_msgs.len();
         let _ = self.store.upsert_messages_batch(&core_msgs);
+        let _ = self.store.update_message_expiries(chat, &expiries);
         for hm in hub_msgs {
+            if expired.contains(hm.msg_id.as_str()) {
+                continue;
+            }
             if !hm.extra_files.is_empty() || hm.raw.get("files").is_some() {
                 let _ = self
                     .store
@@ -2819,6 +3030,22 @@ impl SyncEngine {
                 let _ = self.store.upsert_messages_batch(&[existing]);
             }
         }
+        let mut chat_row_changed = false;
+        // A queued refetch means this page may predate a message that is already cached, so the
+        // newer page does the comparing.
+        let superseded = self
+            .messages_refetch_queued
+            .contains_key(&(chat.clone(), None));
+        if chat.provider == Provider::Telegram && before.is_none() && !superseded {
+            let live_msg_ids: HashSet<String> =
+                core_msgs.iter().map(|msg| msg.msg_id.clone()).collect();
+            chat_row_changed = self.reconcile_telegram_chat(
+                chat,
+                &live_msg_ids,
+                oldest_live_ts_key.as_deref(),
+                hub_msgs.len() >= requested_limit,
+            );
+        }
         // M5.5 RAM diet: release the page cache after every message batch ingest.
         let _ = self.store.shrink_memory();
         let prepended = if before.is_some() { added } else { 0 };
@@ -2828,7 +3055,36 @@ impl SyncEngine {
             prepended,
             exhausted,
         });
+        if chat_row_changed {
+            self.emit(SyncEvent::ChatsUpdated { reset: false });
+        }
+        if !expired.is_empty() {
+            self.run_expired_message_purge();
+        }
         added
+    }
+
+    /// Wipes what Telegram no longer has. Returns whether the chat's sidebar row may differ now.
+    fn reconcile_telegram_chat(
+        &mut self,
+        chat: &ChatKey,
+        live_msg_ids: &HashSet<String>,
+        oldest_live_ts_key: Option<&str>,
+        hub_returned_full_page: bool,
+    ) -> bool {
+        let row_before = self.store.get_chat(chat).ok().flatten();
+        let Ok((wiped, artifacts)) = self.store.reconcile_telegram_messages(
+            chat,
+            live_msg_ids,
+            oldest_live_ts_key,
+            hub_returned_full_page,
+            media_cache_key,
+        ) else {
+            return false;
+        };
+        unlink_wiped_media(self.downloader.cache_dir(), &artifacts);
+        self.reconciled_telegram_once.insert(chat.clone());
+        wiped > 0 || self.store.get_chat(chat).ok().flatten() != row_before
     }
 
     fn kick_outbox(&mut self) {
@@ -4321,6 +4577,11 @@ mod tests {
                         "ChatJID": chat.id,
                         "Text": "missing until catch-up",
                         "Timestamp": "2026-11-28T12:00:00Z",
+                    }, {
+                        "MsgID": "old",
+                        "ChatJID": chat.id,
+                        "Text": "already cached",
+                        "Timestamp": "2026-11-28T11:00:00Z",
                     }])
                     .to_string(),
                 )]),
@@ -4379,6 +4640,292 @@ mod tests {
                 })
             );
             server.abort();
+        }
+    }
+
+    /// A Telegram chat with one cached video (file, thumbnail, transcript) sent on 2026-11-28.
+    struct SelfDestructFixture {
+        engine: SyncEngine,
+        bridge: postbox_ui::SyncBridge,
+        chat: ChatKey,
+        files: Vec<PathBuf>,
+        _dir: TestDir,
+    }
+
+    const FIXTURE_SENT_AT: &str = "2026-11-28T12:00:00Z";
+
+    impl SelfDestructFixture {
+        fn new() -> Self {
+            let dir = TestDir::new("self-destruct");
+            let chat = ChatKey::new(Provider::Telegram, "telegram", "telegram:user:1");
+            let endpoint = Endpoint::parse("http://127.0.0.1:9", true).unwrap();
+            let client = HubClient::new(endpoint, "test-token").unwrap();
+            let (bridge, worker) = create_sync_bridge();
+            let store = Store::open_in_memory().unwrap();
+            let data_dir = dir.path().to_owned();
+            let mut engine = SyncEngine::with_m3(client, store, worker, data_dir, None);
+
+            let hub_chats = Self::hub_chats(&chat, 0);
+            let mut row = hub_chats[0].to_core_chat(false, false);
+            row.last_msg_preview = "secret plan".into();
+            row.unread_count = 1;
+            engine.store.upsert_chat(&row, 1).unwrap();
+            let cached = Self::hub_messages(&chat, &[("m1", FIXTURE_SENT_AT, 0)]);
+            engine
+                .store
+                .upsert_message(&cached[0].to_core_message(&chat, false))
+                .unwrap();
+
+            let cache_dir = engine.downloader.cache_dir().to_owned();
+            let sha = "ab12";
+            let thumb_rel = postbox_media::video_thumbnail_rel_path(sha);
+            let meta_rel = postbox_media::video_thumbnail_meta_rel_path(sha);
+            for (cache_key, rel_path) in [
+                (media_cache_key(&chat, "m1"), "clip.f4v"),
+                (
+                    postbox_media::video_thumbnail_cache_key(sha),
+                    thumb_rel.as_str(),
+                ),
+            ] {
+                let entry = MediaCacheEntry {
+                    cache_key,
+                    sha256: sha.into(),
+                    rel_path: rel_path.into(),
+                    mime_type: "video/mp4".into(),
+                    byte_size: 1,
+                    last_accessed_at: 1,
+                };
+                engine.store.upsert_media_cache(&entry).unwrap();
+            }
+            engine
+                .store
+                .cache_raw_transcript(sha, "en", "secret words", 1)
+                .unwrap();
+            let files = vec![
+                cache_dir.join("clip.f4v"),
+                cache_dir.join("clip.f4v.mp4"),
+                cache_dir.join(&thumb_rel),
+                cache_dir.join(&meta_rel),
+            ];
+            for file in &files {
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, b"x").unwrap();
+            }
+            while bridge.event_rx.try_recv().is_ok() {}
+            Self {
+                engine,
+                bridge,
+                chat,
+                files,
+                _dir: dir,
+            }
+        }
+
+        fn hub_chats(chat: &ChatKey, ttl_period: u32) -> Vec<HubChat> {
+            let rows = serde_json::json!([{
+                "jid": chat.id,
+                "provider": "telegram",
+                "last_message_ts": FIXTURE_SENT_AT,
+                "ttl_period": ttl_period,
+            }]);
+            postbox_hub::normalize_chats(&rows.to_string(), "telegram").unwrap()
+        }
+
+        /// Hub rows from `(msg_id, timestamp, ttl)`.
+        fn hub_messages(chat: &ChatKey, rows: &[(&str, &str, u32)]) -> Vec<HubMessage> {
+            let rows: Vec<_> = rows
+                .iter()
+                .map(|(msg_id, ts, ttl)| {
+                    serde_json::json!({
+                        "MsgID": msg_id,
+                        "ChatJID": chat.id,
+                        "Text": "secret plan",
+                        "Timestamp": ts,
+                        "TTLPeriod": ttl,
+                    })
+                })
+                .collect();
+            let raw = serde_json::Value::from(rows).to_string();
+            postbox_hub::normalize_messages(&raw, &chat.id).unwrap()
+        }
+
+        fn assert_wiped(&self) {
+            for file in &self.files {
+                assert!(!file.exists(), "{} is still there", file.display());
+            }
+            let store = &self.engine.store;
+            assert!(store.get_message(&self.chat, "m1").unwrap().is_none());
+            assert!(store.search_messages_fts("secret", 10).unwrap().is_empty());
+            assert!(store.get_transcript_record("ab12").unwrap().is_none());
+            assert!(store.list_live_media_rel_paths().unwrap().is_empty());
+            let row = store.get_chat(&self.chat).unwrap().unwrap();
+            assert_eq!(row.last_msg_preview, "");
+            assert_eq!(row.unread_count, 0);
+
+            let events: Vec<_> =
+                std::iter::from_fn(|| self.bridge.event_rx.try_recv().ok()).collect();
+            assert!(events.contains(&SyncEvent::MessagesUpdated {
+                chat: self.chat.clone(),
+                prepended: 0,
+                exhausted: false,
+            }));
+            assert!(events.contains(&SyncEvent::ChatsUpdated { reset: false }));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_telegram_history_wipes_the_chat_and_its_files() {
+        let mut fx = SelfDestructFixture::new();
+        let chat = fx.chat.clone();
+        fx.engine
+            .commit_fetched_messages(&chat, &[], false, None, OLDER_PAGE_LIMIT);
+        fx.assert_wiped();
+    }
+
+    #[tokio::test]
+    async fn an_older_page_never_wipes_the_cached_chat() {
+        let mut fx = SelfDestructFixture::new();
+        let chat = fx.chat.clone();
+        let before = Some("m1:2026-11-28T12:00:00Z");
+        fx.engine
+            .commit_fetched_messages(&chat, &[], false, before, OLDER_PAGE_LIMIT);
+        assert!(fx.engine.store.get_message(&chat, "m1").unwrap().is_some());
+        assert!(fx.files.iter().all(|file| file.exists()));
+    }
+
+    #[tokio::test]
+    async fn a_page_with_a_queued_refetch_leaves_the_comparing_to_the_newer_page() {
+        let mut fx = SelfDestructFixture::new();
+        let chat = fx.chat.clone();
+        fx.engine
+            .messages_refetch_queued
+            .insert((chat.clone(), None), OLDER_PAGE_LIMIT);
+        fx.engine
+            .commit_fetched_messages(&chat, &[], false, None, OLDER_PAGE_LIMIT);
+        assert!(fx.engine.store.get_message(&chat, "m1").unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn an_expired_message_is_wiped_even_while_the_hub_still_lists_it() {
+        // The timer comes from the message in one case and from the chat in the other.
+        for (message_ttl, chat_ttl) in [(60, 0), (0, 60)] {
+            let mut fx = SelfDestructFixture::new();
+            let chat = fx.chat.clone();
+            fx.engine
+                .store
+                .set_chat_ttl_period(&chat, chat_ttl)
+                .unwrap();
+            let rows = [("m1", FIXTURE_SENT_AT, message_ttl)];
+            let page = SelfDestructFixture::hub_messages(&chat, &rows);
+            fx.engine
+                .commit_fetched_messages(&chat, &page, false, None, OLDER_PAGE_LIMIT);
+            fx.assert_wiped();
+        }
+    }
+
+    #[tokio::test]
+    async fn the_sweep_wipes_a_message_once_its_timer_runs_out() {
+        let mut fx = SelfDestructFixture::new();
+        let chat = fx.chat.clone();
+        let now = now_epoch_secs();
+        for (expires_at, survives) in [(now + 3_600, true), (now - 1, false)] {
+            fx.engine
+                .store
+                .update_message_expiries(&chat, &[("m1".to_owned(), Some(expires_at))])
+                .unwrap();
+            fx.engine.run_expired_message_purge();
+            let cached = fx.engine.store.get_message(&chat, "m1").unwrap();
+            assert_eq!(cached.is_some(), survives);
+        }
+        fx.assert_wiped();
+    }
+
+    #[tokio::test]
+    async fn a_download_that_finishes_after_the_wipe_leaves_no_file() {
+        let mut fx = SelfDestructFixture::new();
+        let chat = fx.chat.clone();
+        fx.engine
+            .commit_fetched_messages(&chat, &[], false, None, OLDER_PAGE_LIMIT);
+        let cache_key = media_cache_key(&chat, "m1");
+        let path = fx.engine.downloader.cache_dir().join("late.jpg");
+        std::fs::write(&path, b"x").unwrap();
+        let done = BackgroundTaskResult::MediaDownloadDone {
+            chat: chat.clone(),
+            target: MediaDownloadTarget {
+                msg_id: "m1".into(),
+                filename: None,
+                mime_type: None,
+                media_kind: Some(MediaKind::Image),
+                file_size: None,
+            },
+            automatic: true,
+            is_background: false,
+            result: Ok(CachedDownloadResult::Ready {
+                path: path.clone(),
+                cache_entry: MediaCacheEntry {
+                    cache_key: cache_key.clone(),
+                    sha256: "cd34".into(),
+                    rel_path: "late.jpg".into(),
+                    mime_type: "image/jpeg".into(),
+                    byte_size: 1,
+                    last_accessed_at: 1,
+                },
+            }),
+        };
+        fx.engine.handle_bg_result(done);
+        assert!(!path.exists());
+        let entry = fx.engine.store.get_media_cache(&cache_key).unwrap();
+        assert!(entry.is_none());
+    }
+
+    #[tokio::test]
+    async fn reconciles_run_one_at_a_time_and_after_prefetches() {
+        let mut fx = SelfDestructFixture::new();
+        for index in 0..3 {
+            let chat = ChatKey::new(Provider::Telegram, "telegram", format!("telegram:{index}"));
+            fx.engine.telegram_reconcile_pending.push_back(chat);
+        }
+        let urgent = ChatKey::new(Provider::Slack, "T1", "slack:T1:C1");
+        fx.engine.prefetch_chat_messages(&urgent);
+        assert_eq!(fx.engine.messages_in_flight.len(), 1);
+        assert_eq!(fx.engine.telegram_reconcile_pending.len(), 3);
+
+        fx.engine.messages_in_flight.remove(&(urgent, None));
+        fx.engine.start_pending_message_prefetches();
+        assert_eq!(fx.engine.messages_in_flight.len(), 1);
+        assert_eq!(fx.engine.telegram_reconcile_pending.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn cached_telegram_chats_reconcile_once_and_timed_chats_keep_reconciling() {
+        for (ttl_period, second_round) in [(0, false), (86_400, true)] {
+            let mut fx = SelfDestructFixture::new();
+            let chat = fx.chat.clone();
+            let key = (chat.clone(), None);
+            let hub_chats = SelfDestructFixture::hub_chats(&chat, ttl_period);
+            fx.engine.commit_fetched_chats(true, &hub_chats, false);
+            assert_eq!(
+                fx.engine.store.get_chat_ttl_period(&chat).unwrap(),
+                ttl_period
+            );
+            assert!(fx.engine.messages_in_flight.remove(&key));
+
+            // Within the interval nothing is fetched again.
+            fx.engine.reconcile_telegram_chats();
+            assert!(!fx.engine.messages_in_flight.contains(&key));
+
+            // The live page still has the message, so the chat counts as reconciled.
+            let page = SelfDestructFixture::hub_messages(&chat, &[("m1", FIXTURE_SENT_AT, 0)]);
+            fx.engine.store.set_chat_ttl_period(&chat, 0).unwrap();
+            fx.engine
+                .commit_fetched_messages(&chat, &page, false, None, OLDER_PAGE_LIMIT);
+            fx.engine
+                .store
+                .set_chat_ttl_period(&chat, ttl_period)
+                .unwrap();
+            fx.engine.last_telegram_reconcile = None;
+            fx.engine.reconcile_telegram_chats();
+            assert_eq!(fx.engine.messages_in_flight.contains(&key), second_round);
         }
     }
 

@@ -46,6 +46,7 @@ use postbox_media::paste::PasteStageResult;
 use postbox_media::unfurl::omit_unfurled_url_from_body;
 use postbox_platform::{ClipboardBackend, MemoryPressure, NativePlatform};
 use std::borrow::Cow;
+use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
 use std::time::Instant;
@@ -126,6 +127,31 @@ pub fn composer_card_radius_px(has_attachments: bool, has_reply: bool, composer_
         COMPOSER_EXPANDED_RADIUS_PX
     } else {
         COMPOSER_CARD_RADIUS_PX
+    }
+}
+
+/// Timeline rows from the first visible one whose media decodes while reading history. Enough
+/// short text rows to fill a maximized window; the image caps bound the decodes.
+const SCROLLED_TO_ROWS: usize = 40;
+
+/// What the shell draws around a composer. The text box repaints itself, so typing only needs
+/// a shell repaint when one of these is affected.
+struct ComposerChrome {
+    empty: bool,
+    radius: f32,
+    popup_open: bool,
+    dictating: bool,
+}
+
+impl ComposerChrome {
+    /// An open popup or live dictation can change on any key, so either one always repaints.
+    fn needs_repaint(&self, after: &Self) -> bool {
+        self.empty != after.empty
+            || self.radius != after.radius
+            || self.popup_open
+            || after.popup_open
+            || self.dictating
+            || after.dictating
     }
 }
 
@@ -797,6 +823,8 @@ pub struct PostboxShell {
     sidebar_scroll: VirtualListScrollHandle,
     sidebar_item_sizes: Rc<Vec<Size<Pixels>>>,
     pub(crate) sidebar_rows_cache: Vec<SidebarChatRow>,
+    /// Sidebar rows on screen in the last painted frame; their avatars decode first.
+    pub(crate) sidebar_visible_rows: Range<usize>,
     /// Right-click context menu for a sidebar chat row, when one is open.
     pub(crate) chat_menu: Option<ChatContextMenu>,
     /// Right-click menu for a message bubble, when one is open.
@@ -809,6 +837,9 @@ pub struct PostboxShell {
     composer_menu_chat: Option<String>,
     timeline_state: Entity<MessageScrollerState>,
     thread_timeline_state: Entity<MessageScrollerState>,
+    /// First visible row of the main and thread timelines the last time media was queued for a
+    /// scroll; `None` at the tail.
+    media_scroll_anchors: [Option<usize>; 2],
     composer: Entity<TextareaState>,
     thread_composer: Entity<TextareaState>,
     pub(crate) emoji_search_input: Entity<InputState>,
@@ -1020,9 +1051,9 @@ impl PostboxShell {
             |this: &mut Self, state: &Entity<InputState>, event: &InputEvent, window, cx| {
                 match event {
                     InputEvent::Change => {
+                        // The search field repaints itself, and nothing else shows the query.
                         let q = state.read(cx).value().to_string();
                         this.vm.set_giphy_query(q);
-                        cx.notify();
                     }
                     InputEvent::PressEnter { .. } => {
                         let q = state.read(cx).value().to_string();
@@ -1049,17 +1080,22 @@ impl PostboxShell {
                             let st = state.read(cx);
                             (st.value().to_string(), st.selected_range())
                         };
+                        let before = this.composer_chrome(ComposerTarget::Main);
                         this.vm.set_composer_selection(sel);
                         this.vm.set_composer_text(value);
                         // Sync back immediately if closed `:shortcode:` auto-replaced!
                         let updated = this.vm.composer_text().to_owned();
-                        if state.read(cx).value().as_ref() != updated.as_str() {
+                        let replaced = state.read(cx).value().as_ref() != updated.as_str();
+                        if replaced {
                             this.applying_dictation_sync = true;
                             state.update(cx, |input, cx| input.set_value(updated, window, cx));
                             this.applying_dictation_sync = false;
                         }
-                        this.sync_sidebar_cache();
-                        cx.notify();
+                        let sidebar_changed = this.update_selected_sidebar_draft_preview();
+                        let after = this.composer_chrome(ComposerTarget::Main);
+                        if replaced || sidebar_changed || before.needs_repaint(&after) {
+                            cx.notify();
+                        }
                     }
                     InputEvent::PressEnter { shift, .. } if !shift => {
                         if this.vm.has_composer_popup_for(ComposerTarget::Main) {
@@ -1106,6 +1142,7 @@ impl PostboxShell {
                             let st = state.read(cx);
                             (st.value().to_string(), st.selected_range())
                         };
+                        let before = this.composer_chrome(ComposerTarget::Thread);
                         this.vm.set_thread_selection(sel);
                         this.vm.set_thread_composer_text(value);
                         // A closed `:shortcode:` auto-replaces, so write the vm text back.
@@ -1114,12 +1151,16 @@ impl PostboxShell {
                             .thread_panel()
                             .map(|p| p.composer_text.clone())
                             .unwrap_or_default();
-                        if state.read(cx).value().as_ref() != updated.as_str() {
+                        let replaced = state.read(cx).value().as_ref() != updated.as_str();
+                        if replaced {
                             this.applying_dictation_sync = true;
                             state.update(cx, |input, cx| input.set_value(updated, window, cx));
                             this.applying_dictation_sync = false;
                         }
-                        cx.notify();
+                        let after = this.composer_chrome(ComposerTarget::Thread);
+                        if replaced || before.needs_repaint(&after) {
+                            cx.notify();
+                        }
                     }
                     InputEvent::PressEnter { shift, .. } if !shift => {
                         if this.vm.has_composer_popup_for(ComposerTarget::Thread) {
@@ -1164,6 +1205,14 @@ impl PostboxShell {
                 cx.notify();
             }
         });
+
+        let timeline_scroll_sub = cx.observe_in(&timeline_state, window, |this, _, window, cx| {
+            this.refresh_media_after_scroll(window, cx);
+        });
+        let thread_scroll_sub =
+            cx.observe_in(&thread_timeline_state, window, |this, _, window, cx| {
+                this.refresh_media_after_scroll(window, cx);
+            });
 
         let sync_cmd_tx = sync_bridge.as_ref().map(|b| b.cmd_tx.clone());
         let sync_task = sync_bridge.map(|bridge| {
@@ -1217,6 +1266,7 @@ impl PostboxShell {
             sidebar_scroll: VirtualListScrollHandle::new(),
             sidebar_item_sizes,
             sidebar_rows_cache,
+            sidebar_visible_rows: 0..0,
             chat_menu: None,
             message_menu: None,
             lightbox_menu: None,
@@ -1224,6 +1274,7 @@ impl PostboxShell {
             composer_menu_chat: None,
             timeline_state,
             thread_timeline_state,
+            media_scroll_anchors: [None, None],
             composer,
             thread_composer,
             emoji_search_input,
@@ -1266,6 +1317,8 @@ impl PostboxShell {
                 emoji_search_sub,
                 giphy_search_sub,
                 activation_sub,
+                timeline_scroll_sub,
+                thread_scroll_sub,
             ],
             os_runtime: None,
             notifier: None,
@@ -1406,6 +1459,124 @@ impl PostboxShell {
             size(px(SIDEBAR_WIDTH_PX), px(row_h));
             self.sidebar_rows_cache.len()
         ]);
+    }
+
+    /// Refreshes the open chat's `DRAFT:` line in place while the user types, without cloning
+    /// the other rows or making the sidebar list measure itself again. Returns whether the
+    /// sidebar changed; past the preview's length limit it does not.
+    fn update_selected_sidebar_draft_preview(&mut self) -> bool {
+        let Some(ix) = self.vm.selected_chat_idx() else {
+            return false;
+        };
+        let Some(chat) = self.vm.selected_chat() else {
+            return false;
+        };
+        let cache_matches = self.sidebar_rows_cache.len() == self.vm.chats().len()
+            && self
+                .sidebar_rows_cache
+                .get(ix)
+                .is_some_and(|row| row.chat.key == chat.key);
+        let next_preview = self
+            .vm
+            .draft_for_chat(&chat.key)
+            .filter(|draft| !draft.text_body.is_empty())
+            .map(postbox_core::Draft::sidebar_preview);
+        if !cache_matches {
+            self.sync_sidebar_cache();
+            return true;
+        }
+        let row = &mut self.sidebar_rows_cache[ix];
+        if row.draft_preview == next_preview {
+            return false;
+        }
+        row.draft_preview = next_preview;
+        true
+    }
+
+    /// Reads what the shell itself draws around one composer.
+    fn composer_chrome(&self, target: ComposerTarget) -> ComposerChrome {
+        let popup_open = self.vm.has_composer_popup_for(target);
+        let dictating = self.vm.is_dictation_active();
+        match target {
+            ComposerTarget::Main => ComposerChrome {
+                empty: self.vm.composer_text().is_empty(),
+                radius: composer_card_radius_px(
+                    !self.vm.staged_attachments().is_empty(),
+                    self.vm.reply_preview_target().is_some(),
+                    self.vm.composer_text(),
+                ),
+                popup_open,
+                dictating,
+            },
+            ComposerTarget::Thread => ComposerChrome {
+                empty: self
+                    .vm
+                    .thread_panel()
+                    .is_none_or(|panel| panel.composer_text.is_empty()),
+                radius: 0.0,
+                popup_open,
+                dictating,
+            },
+        }
+    }
+
+    /// Messages on screen in a timeline scrolled away from its newest row. At the tail the
+    /// newest messages already are what is visible, so that timeline adds nothing.
+    pub(crate) fn scrolled_to_messages(&self, cx: &App) -> Vec<&postbox_core::Message> {
+        let thread_items: &[TimelineItem] = self
+            .vm
+            .thread_panel()
+            .map_or(&[], |panel| panel.timeline_items.as_slice());
+        let mut visible: Vec<&postbox_core::Message> = Vec::new();
+        for (state, items) in [
+            (&self.timeline_state, self.vm.timeline_items()),
+            (&self.thread_timeline_state, thread_items),
+        ] {
+            let state = state.read(cx);
+            if !state.is_scrolled_up() {
+                continue;
+            }
+            let rows = items
+                .iter()
+                .skip(state.logical_scroll_top().item_ix)
+                .take(SCROLLED_TO_ROWS);
+            visible.extend(rows.filter_map(|item| match item {
+                TimelineItem::MessageRow { message, .. } => Some(message.as_ref()),
+                TimelineItem::DateDivider { .. } => None,
+            }));
+        }
+        visible
+    }
+
+    /// Decodes the media a scroll brought on screen, once per newly reached row.
+    fn refresh_media_after_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let anchors = [&self.timeline_state, &self.thread_timeline_state].map(|state| {
+            let state = state.read(cx);
+            state
+                .is_scrolled_up()
+                .then(|| state.logical_scroll_top().item_ix)
+        });
+        if anchors != self.media_scroll_anchors {
+            self.media_scroll_anchors = anchors;
+            self.refresh_visible_gpu_textures(window, cx);
+        }
+    }
+
+    /// Decodes the avatars of sidebar rows that just came on screen.
+    fn track_visible_sidebar_rows(
+        &mut self,
+        rows: &Range<usize>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The list also renders row 0 alone every frame, only to measure its width.
+        if rows.len() <= 1 || *rows == self.sidebar_visible_rows {
+            return;
+        }
+        self.sidebar_visible_rows = rows.clone();
+        cx.defer_in(window, |this, window, cx| {
+            this.refresh_visible_gpu_textures(window, cx);
+        });
     }
 
     fn sync_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5172,7 +5343,8 @@ impl Render for PostboxShell {
                 cx.entity(),
                 "chat-sidebar-list",
                 self.sidebar_item_sizes.clone(),
-                |this, visible_range, _window, cx| {
+                |this, visible_range, window, cx| {
+                    this.track_visible_sidebar_rows(&visible_range, window, cx);
                     visible_range
                         .map(|ix| this.render_chat_row(ix, cx))
                         .collect()
@@ -17031,5 +17203,243 @@ mod desktop_tests {
             cx.opened_url().as_deref(),
             Some("https://click-blades-v0qnjz9h.myshopify.com")
         );
+    }
+
+    /// PORU-105: advances the OS pump by whole ticks and lets the window settle.
+    fn run_pump_ticks(cx: &mut TestAppContext, ticks: usize) {
+        let tick = std::time::Duration::from_millis(crate::desktop_m7::CONTROL_POLL_MS);
+        for _ in 0..ticks {
+            cx.background_executor.advance_clock(tick);
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_os_pump_paints_only_when_something_on_screen_changed(cx: &mut TestAppContext) {
+        use crate::desktop_m7::{ControlReply, OsJob, OsRuntime};
+        use postbox_core::control::ControlRequest;
+
+        let (handle, shell) = open_shell(cx);
+        let os = OsRuntime::disabled(&std::env::temp_dir());
+        let queue = os.queue.clone();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            shell.update(cx, |this, cx| {
+                this.os_runtime = Some(os);
+                this.os_pump_task = this.start_os_pump(window, cx);
+                assert!(this.os_pump_task.is_some());
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // An idle window paints nothing.
+        let idle = cx.update(|cx| shell.read(cx).frames_rendered);
+        run_pump_ticks(cx, 4);
+        assert_eq!(cx.update(|cx| shell.read(cx).frames_rendered), idle);
+
+        // A status poll is answered without a frame.
+        let status = ControlReply::default();
+        let status_job = OsJob::control(ControlRequest::Status, status.clone());
+        assert!(queue.push(status_job));
+        run_pump_ticks(cx, 1);
+        let line = status.take().expect("the status request is answered");
+        assert!(line.contains("frames_rendered"), "{line}");
+        assert_eq!(cx.update(|cx| shell.read(cx).frames_rendered), idle);
+
+        // A request that changes the shell does paint.
+        let font = ControlReply::default();
+        let font_job = OsJob::control(ControlRequest::Font { percent: 110 }, font.clone());
+        assert!(queue.push(font_job));
+        run_pump_ticks(cx, 1);
+        assert!(font.take().is_some());
+        let after_font = cx.update(|cx| shell.read(cx).frames_rendered);
+        assert!(after_font > idle, "a font change must repaint");
+
+        // An expired status card still folds away with nothing else painting.
+        cx.update(|cx| {
+            shell.update(cx, |this, _| {
+                this.vm.m7_mut().card = Some(crate::m7::StatusCard::update_status("done", 0));
+            });
+        });
+        run_pump_ticks(cx, 1);
+        cx.update(|cx| {
+            let this = shell.read(cx);
+            assert!(this.vm.m7().card.is_none(), "the card folds while idle");
+            assert!(this.frames_rendered > after_font);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn typing_updates_only_the_open_chats_draft_line(cx: &mut TestAppContext) {
+        let (_handle, shell) = open_shell(cx);
+        cx.update(|cx| {
+            shell.update(cx, |this, _| {
+                assert!(this.vm.select_chat_index(0));
+                this.sync_sidebar_cache();
+                let sizes = this.sidebar_item_sizes.clone();
+                let other_row = this.sidebar_rows_cache[1].clone();
+
+                this.vm.set_composer_text("hello");
+                assert!(this.update_selected_sidebar_draft_preview());
+                assert_eq!(
+                    this.sidebar_rows_cache[0].draft_preview.as_deref(),
+                    Some("DRAFT: hello")
+                );
+                assert!(!this.update_selected_sidebar_draft_preview());
+
+                // Past the preview's length limit, more typing leaves the sidebar alone.
+                this.vm.set_composer_text("x".repeat(200));
+                assert!(this.update_selected_sidebar_draft_preview());
+                this.vm.set_composer_text("x".repeat(201));
+                assert!(!this.update_selected_sidebar_draft_preview());
+
+                this.vm.set_composer_text("");
+                assert!(this.update_selected_sidebar_draft_preview());
+                assert_eq!(this.sidebar_rows_cache[0].draft_preview, None);
+
+                assert_eq!(this.sidebar_rows_cache[1], other_row);
+                assert!(Rc::ptr_eq(&sizes, &this.sidebar_item_sizes));
+            });
+        });
+    }
+
+    /// PORU-105: more photos and avatars than the texture budget holds. The newest photos stay
+    /// resident, the queues stay capped, and scrolling still loads what it brings on screen.
+    #[gpui_kit::test]
+    fn newest_photos_stay_resident_in_a_photo_heavy_chat(cx: &mut TestAppContext) {
+        use crate::desktop_m3::{
+            AVATAR_KEY_PREFIX, INLINE_MEDIA_KEY_PREFIX, MAX_PRIORITY_NEWEST_INLINE_IMAGES,
+            MAX_QUEUED_INLINE_IMAGES, MAX_QUEUED_SIDEBAR_AVATARS,
+        };
+        const PHOTOS: usize = 45;
+        const EXTRA_CHATS: usize = 60;
+        fn count(keys: &[String], prefix: &str) -> usize {
+            keys.iter().filter(|key| key.starts_with(prefix)).count()
+        }
+
+        let (width, height) = (postbox_media::PREVIEW_MAX_W, postbox_media::PREVIEW_MAX_H);
+        let photo_bytes = (width * height * 4) as usize;
+
+        let data_dir = unique_desktop_test_dir("texture_thrash");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let png =
+            postbox_media::paste::encode_png(width, height, &vec![120u8; photo_bytes]).unwrap();
+        let image_path = data_dir.join("photo.png");
+        std::fs::write(&image_path, &png).unwrap();
+
+        let mut ctx = seeded_launch_ctx();
+        let alice_key = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
+        let photo_ids: Vec<String> = (0..PHOTOS).map(|ix| format!("photo-{ix:02}")).collect();
+        assert!(photo_ids.len() * photo_bytes > postbox_media::VRAM_TEXTURE_BUDGET_BYTES);
+        for (ix, msg_id) in photo_ids.iter().enumerate() {
+            let ts = format!("2025-01-15T13:{ix:02}:00Z");
+            ctx.store
+                .upsert_message(&lightbox_photo_message(&alice_key, msg_id, &ts))
+                .unwrap();
+        }
+        for ix in 0..EXTRA_CHATS {
+            let chat = Chat {
+                key: ChatKey::new(Provider::Whatsapp, "main", format!("peer-{ix}")),
+                title: format!("Peer {ix}"),
+                is_group: false,
+                archived_local: false,
+                archived_remote: false,
+                pinned: false,
+                unread_count: 0,
+                last_msg_ts: format!("2025-01-14T10:{:02}:00Z", 59 - ix),
+                last_msg_preview: "Hi".into(),
+                avatar_hash: None,
+            };
+            ctx.store.upsert_chat(&chat, 10).unwrap();
+        }
+
+        let photo_key = |msg_id: &str| inline_media_tex_key(&alice_key.id, msg_id, &image_path);
+        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                assert!(this.vm.select_chat_key(&alice_key));
+                for msg_id in &photo_ids {
+                    this.vm.apply_sync_event(SyncEvent::MediaDownloaded {
+                        chat: alice_key.clone(),
+                        msg_id: msg_id.clone(),
+                        path: image_path.clone(),
+                        mime_type: "image/png".into(),
+                        sha256: format!("sha-{msg_id}"),
+                    });
+                }
+                let chats: Vec<ChatKey> = this.vm.chats().iter().map(|c| c.key.clone()).collect();
+                assert!(chats.len() > MAX_QUEUED_SIDEBAR_AVATARS);
+                for chat in chats {
+                    this.vm.apply_sync_event(SyncEvent::AvatarReady {
+                        chat,
+                        path: Some(image_path.clone()),
+                    });
+                }
+                assert_eq!(this.vm.selected_message_idx(), None);
+                this.sync_after_vm_change(window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let resident = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                let this = shell.read(cx);
+                assert!(this.gpu_vram_bytes() <= postbox_media::VRAM_TEXTURE_BUDGET_BYTES);
+                this.gpu_textures.resident_keys()
+            })
+        };
+        let newest: Vec<String> = photo_ids
+            .iter()
+            .rev()
+            .take(MAX_PRIORITY_NEWEST_INLINE_IMAGES)
+            .map(|msg_id| photo_key(msg_id))
+            .collect();
+
+        let keys = resident(cx);
+        assert!(newest.iter().all(|key| keys.contains(key)), "{keys:?}");
+        assert!(count(&keys, INLINE_MEDIA_KEY_PREFIX) <= MAX_QUEUED_INLINE_IMAGES);
+        assert!(count(&keys, AVATAR_KEY_PREFIX) <= MAX_QUEUED_SIDEBAR_AVATARS);
+        assert!(count(&keys, AVATAR_KEY_PREFIX) > 0);
+        cx.update(|cx| {
+            let priority = shell.read(cx).gpu_textures.priority_keys();
+            assert!(newest.iter().all(|key| priority.contains(key)));
+            assert!(priority.len() <= MAX_QUEUED_INLINE_IMAGES);
+        });
+
+        // Scrolling up decodes the old photos it reaches and keeps the newest ones.
+        let oldest = photo_key(&photo_ids[0]);
+        assert!(!keys.contains(&oldest), "old photos are not decoded early");
+        cx.update(|cx| {
+            let timeline = shell.read(cx).timeline_state.clone();
+            timeline.update(cx, |state, cx| assert!(state.scroll_to_item(1, cx)));
+        });
+        cx.run_until_parked();
+        let keys = resident(cx);
+        assert!(keys.contains(&oldest), "a scrolled-to photo loads");
+        assert!(newest.iter().all(|key| keys.contains(key)), "{keys:?}");
+
+        // Scrolling the sidebar decodes the avatars it reaches.
+        let far_row = 45;
+        let far_avatar = cx.update(|cx| {
+            let key = &shell.read(cx).sidebar_rows_cache[far_row].chat.key;
+            avatar_tex_key(key, &image_path)
+        });
+        assert!(!keys.contains(&far_avatar));
+        cx.update(|cx| {
+            shell.update(cx, |this, cx| {
+                this.sidebar_scroll
+                    .scroll_to_item(far_row, ScrollStrategy::Top);
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        assert!(
+            resident(cx).contains(&far_avatar),
+            "a scrolled-to avatar loads"
+        );
+
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

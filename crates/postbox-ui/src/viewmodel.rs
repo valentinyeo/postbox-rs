@@ -619,6 +619,7 @@ impl PostboxViewModel {
                     }
                     let old_len = self.timeline_items.len();
                     self.refresh_messages();
+                    self.drop_references_to_wiped_messages(&chat);
                     if prepended > 0 && self.timeline_items.len() > old_len {
                         timeline_prepended = self.timeline_items.len() - old_len;
                     }
@@ -1703,6 +1704,42 @@ impl PostboxViewModel {
         self.refresh_quoted_messages();
         self.trigger_open_chat_media_and_metadata();
         self.schedule_chat_transcriptions();
+    }
+
+    /// Telegram messages can self-destruct while the photo viewer shows them or a reply quotes
+    /// them. The store decides, because `messages` is only the loaded window.
+    fn drop_references_to_wiped_messages(&mut self, chat: &ChatKey) {
+        if chat.provider != Provider::Telegram {
+            return;
+        }
+        let wiped = |media_id: &str| {
+            let msg_id = media_id
+                .split_once(":file:")
+                .map_or(media_id, |(msg_id, _)| msg_id);
+            matches!(self.store.get_message(chat, msg_id), Ok(None))
+        };
+        let drop_reply = self.reply_to_msg_id.as_deref().is_some_and(wiped);
+        let mut close_viewer = false;
+        if let Some(lb) = &mut self.m3.lightbox
+            && lb.chat == *chat
+        {
+            let shown = lb.current().map(|item| item.msg_id.clone());
+            lb.items.retain(|item| !wiped(&item.msg_id));
+            let still_there = lb
+                .items
+                .iter()
+                .position(|item| Some(&item.msg_id) == shown.as_ref());
+            match still_there {
+                Some(index) => lb.index = index,
+                None => close_viewer = true,
+            }
+        }
+        if close_viewer {
+            self.close_lightbox();
+        }
+        if drop_reply {
+            self.cancel_reply();
+        }
     }
 
     /// Looks up the parents of loaded replies that are not loaded themselves, so their quote
@@ -6157,6 +6194,54 @@ mod tests {
         let m1 = vm.messages.iter().position(|m| m.msg_id == "m1").unwrap();
         vm.messages[m1].deleted = true;
         assert!(!vm.start_reply_to_message("m1"));
+    }
+
+    #[test]
+    fn a_wiped_telegram_message_leaves_the_timeline_reply_and_photo_viewer() {
+        let mut store = seeded_store();
+        let mut chat = store.list_inbox_chats(false, 10).unwrap().remove(0);
+        chat.key = ChatKey::new(Provider::Telegram, "telegram", "telegram:user:1");
+        store.upsert_chat(&chat, 100).unwrap();
+        let photo = Message {
+            chat: chat.key.clone(),
+            msg_id: "p1".into(),
+            sender_id: "u1".into(),
+            sender_name: "Karin".into(),
+            from_me: false,
+            ts: "2025-01-15T12:00:00Z".into(),
+            body: "look".into(),
+            reply_to_id: None,
+            reply_broadcast: false,
+            media_kind: Some(postbox_core::MediaKind::Image),
+            mime_type: Some("image/png".into()),
+            filename: Some("p1.png".into()),
+            file_size: None,
+            reactions: Vec::new(),
+            read_status: ReadStatus::None,
+            deleted: false,
+        };
+        store.upsert_message(&photo).unwrap();
+        let mut vm = PostboxViewModel::new(store, Keymap::postbox_defaults(), "0.1.0");
+        assert!(vm.select_chat_key(&chat.key));
+        assert!(vm.start_reply_to_message("p1"));
+        assert!(vm.open_lightbox_for_message("p1", 0));
+        let updated = SyncEvent::MessagesUpdated {
+            chat: chat.key.clone(),
+            prepended: 0,
+            exhausted: false,
+        };
+
+        vm.apply_sync_event(updated.clone());
+        assert!(vm.lightbox().is_some());
+        assert_eq!(vm.reply_to_msg_id(), Some("p1"));
+
+        vm.store
+            .wipe_messages_completely(&chat.key, &["p1".to_owned()], |_, id| id.to_owned())
+            .unwrap();
+        vm.apply_sync_event(updated);
+        assert!(vm.messages().is_empty());
+        assert!(vm.lightbox().is_none());
+        assert_eq!(vm.reply_to_msg_id(), None);
     }
 
     #[test]

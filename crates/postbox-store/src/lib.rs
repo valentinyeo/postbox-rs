@@ -1,6 +1,7 @@
 pub mod media;
 pub mod outbox;
 pub mod state;
+pub mod ttl;
 pub mod voice;
 
 use postbox_core::archive::unix_seconds;
@@ -21,6 +22,7 @@ use thiserror::Error;
 pub use media::{FetchMarker, MediaCacheEntry, SETTING_EMOJI_RECENTS, gone_media_pair_key};
 pub use postbox_core::outbox::{OutboxKind, OutboxPhase, OutboxRecord};
 pub use state::{MAX_PINS, PendingArchiveRow};
+pub use ttl::{VIDEO_THUMB_CACHE_PREFIX, WipedMediaArtifacts};
 pub use voice::{SETTING_DICTATION_LANGUAGE, SETTING_MICROPHONE, SETTING_PLAYBACK_SPEED};
 
 pub const MEDIA_TTL_SECS: i64 = 14 * 24 * 60 * 60;
@@ -183,6 +185,7 @@ CREATE TABLE IF NOT EXISTS chats (
     last_msg_preview TEXT NOT NULL DEFAULT '',
     avatar_hash TEXT,
     updated_at INTEGER NOT NULL DEFAULT 0,
+    ttl_period INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (provider, account_id, chat_id)
 );
 
@@ -206,6 +209,7 @@ CREATE TABLE IF NOT EXISTS messages (
     reactions_json TEXT NOT NULL DEFAULT '[]',
     read_status TEXT NOT NULL DEFAULT 'none',
     deleted INTEGER NOT NULL DEFAULT 0,
+    expires_at INTEGER,
     PRIMARY KEY (provider, account_id, chat_id, msg_id)
 );
 
@@ -501,6 +505,8 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        // Self-destructed messages must not stay readable in free pages of the database file.
+        conn.pragma_update(None, "secure_delete", "ON")?;
         // M5.5 RAM diet: no memory-mapped pages (the OS cannot reclaim them under pressure)
         // and a 2 MiB page cache per connection instead of the previous 16 MiB.
         conn.pragma_update(None, "mmap_size", 0_i64)?;
@@ -546,6 +552,22 @@ impl Store {
         if !table_has_column(&conn, "messages", "file_size")? {
             conn.execute("ALTER TABLE messages ADD COLUMN file_size INTEGER", [])?;
         }
+        // Forward-migrations for databases older than Telegram self-destruct support. The index
+        // needs the column, so it cannot live in `SCHEMA_SQL`.
+        if !table_has_column(&conn, "chats", "ttl_period")? {
+            conn.execute(
+                "ALTER TABLE chats ADD COLUMN ttl_period INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !table_has_column(&conn, "messages", "expires_at")? {
+            conn.execute("ALTER TABLE messages ADD COLUMN expires_at INTEGER", [])?;
+        }
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_expires_at
+             ON messages (expires_at) WHERE expires_at IS NOT NULL",
+            [],
+        )?;
         // Forward-migration for existing M0-M3 databases missing `formatted_text`/`updated_at` on `transcripts`.
         if !table_has_column(&conn, "transcripts", "formatted_text")? {
             conn.execute("ALTER TABLE transcripts ADD COLUMN formatted_text TEXT", [])?;

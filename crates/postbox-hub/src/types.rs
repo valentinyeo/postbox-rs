@@ -169,6 +169,8 @@ pub struct HubChat {
     pub is_group: bool,
     pub saved: bool,
     pub avatar_hash: Option<String>,
+    /// Self-destruct timer in seconds; `0` when the chat has none.
+    pub ttl_period: u32,
     pub raw: Value,
 }
 
@@ -232,6 +234,8 @@ pub struct HubMessage {
     pub delivered_count: i64,
     pub read_by_count: i64,
     pub played_by_count: i64,
+    /// Self-destruct timer in seconds; `0` when the message has none.
+    pub ttl_period: u32,
     pub raw: Value,
 }
 

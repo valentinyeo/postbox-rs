@@ -12,14 +12,13 @@
 
 use crate::{MediaError, PREVIEW_MAX_H, PREVIEW_MAX_W};
 use postbox_platform::{VideoBackend, VideoFrame};
+pub use postbox_store::VIDEO_THUMB_CACHE_PREFIX;
 use postbox_store::{MediaCacheEntry, Store};
 use serde::{Deserialize, Serialize};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// `media_cache` key prefix for video thumbnails (`videothumb-v2:<video sha256>`).
-pub const VIDEO_THUMB_CACHE_PREFIX: &str = "videothumb-v2:";
 /// Sub-directory inside the Hub media cache root that holds video thumbnails.
 pub const VIDEO_THUMB_DIR: &str = "video-thumbs-v2";
 /// Encoded thumbnail format (lossless, tiny at preview size).

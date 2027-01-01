@@ -1491,6 +1491,7 @@ impl PostboxViewModel {
         let _ = self
             .store
             .update_message_reactions(chat, msg_id, &next_reactions);
+        self.advance_read_watermark_now(chat);
         self.rebuild_timeline_public();
         self.refresh_thread_panel_if_chat(chat);
 

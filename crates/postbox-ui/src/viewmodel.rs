@@ -1870,6 +1870,24 @@ impl PostboxViewModel {
         self.m5.pending_composer_selection = Some(end..end);
     }
 
+    pub(crate) fn advance_read_watermark_for_chat(&mut self, chat_key: &ChatKey, ts_unix: i64) {
+        if self.read_state.mark_read(chat_key, ts_unix) {
+            let wm = self.read_state.get(chat_key);
+            let _ = self.store.upsert_read_watermark(chat_key, &wm);
+        }
+    }
+
+    pub(crate) fn advance_read_watermark_now(&mut self, chat_key: &ChatKey) {
+        let chat_ts = self
+            .chats
+            .iter()
+            .find(|c| &c.key == chat_key)
+            .and_then(|c| unix_seconds(&c.last_msg_ts))
+            .unwrap_or(0);
+        let target = now_epoch_secs().max(chat_ts);
+        self.advance_read_watermark_for_chat(chat_key, target);
+    }
+
     fn maybe_mark_selected_chat_read(&mut self) {
         let Some(mut chat) = self.selected_chat().cloned() else {
             return;
@@ -1878,18 +1896,16 @@ impl PostboxViewModel {
         if !should_auto_mark_read(self.user_viewed, has_unread) {
             return;
         }
-        let newest_ts = self
-            .messages
-            .iter()
-            .rev()
-            .find_map(|m| unix_seconds(&m.ts))
-            .or_else(|| unix_seconds(&chat.last_msg_ts))
-            .unwrap_or_else(now_epoch_secs);
+        let msg_ts = self.messages.iter().rev().find_map(|m| unix_seconds(&m.ts));
+        let chat_ts = unix_seconds(&chat.last_msg_ts);
+        let newest_ts = match (msg_ts, chat_ts) {
+            (Some(a), Some(b)) => a.max(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => now_epoch_secs(),
+        };
 
-        if self.read_state.mark_read(&chat.key, newest_ts) {
-            let wm = self.read_state.get(&chat.key);
-            let _ = self.store.upsert_read_watermark(&chat.key, &wm);
-        }
+        self.advance_read_watermark_for_chat(&chat.key, newest_ts);
 
         if chat.unread_count > 0 {
             chat.unread_count = 0;
@@ -2929,7 +2945,9 @@ impl PostboxViewModel {
         self.auto_unarchive_chat_on_send(&mut chat, now_ms);
         chat.last_msg_ts = ts;
         chat.last_msg_preview = trimmed.to_owned();
+        chat.unread_count = 0;
         let _ = self.store.upsert_chat(&chat, now_s);
+        self.advance_read_watermark_for_chat(chat_key, now_s);
         self.emit_sync_command(SyncCommand::WakeOutbox);
         self.refresh_chats_after_send(chat_key);
         self.scroll_to_latest_pending = true;
@@ -7081,6 +7099,69 @@ mod tests {
             vm.take_pending_clipboard_text().as_deref(),
             Some("No links here & plain")
         );
+    }
+
+    #[test]
+    fn viewing_chat_advances_read_watermark_past_folded_reaction_last_msg_ts() {
+        let mut store = seeded_store();
+        let key = ChatKey::new(Provider::Signal, "signal", "signal:paul");
+        store
+            .upsert_account(&Account {
+                provider: Provider::Signal,
+                account_id: "signal".into(),
+                label: "Signal".into(),
+                state: "connected".into(),
+                sort_order: 4,
+                last_event_at: None,
+            })
+            .unwrap();
+        // Chat last_msg_ts is 17:36:02Z (from a folded reaction) while the newest visible message
+        // row is at 17:34:55Z.
+        store
+            .upsert_chat(
+                &Chat {
+                    key: key.clone(),
+                    title: "Paul Pesce".into(),
+                    is_group: false,
+                    archived_local: false,
+                    archived_remote: false,
+                    pinned: false,
+                    unread_count: 2,
+                    last_msg_ts: "2026-12-31T17:36:02.576Z".into(),
+                    last_msg_preview: String::new(),
+                    avatar_hash: None,
+                },
+                100,
+            )
+            .unwrap();
+        let msg = Message {
+            chat: key.clone(),
+            msg_id: "paul:1798738495100".into(),
+            sender_id: "paul".into(),
+            sender_name: "Paul Pesce".into(),
+            from_me: false,
+            ts: "2026-12-31T17:34:55.1Z".into(),
+            body: "Nice one bravs".into(),
+            reply_to_id: None,
+            reply_broadcast: false,
+            media_kind: None,
+            mime_type: None,
+            filename: None,
+            file_size: None,
+            reactions: Vec::new(),
+            read_status: ReadStatus::None,
+            deleted: false,
+        };
+        store.upsert_message(&msg).unwrap();
+
+        let mut vm = PostboxViewModel::new(store, Keymap::postbox_defaults(), "0.1.0");
+        assert!(vm.select_chat_key(&key));
+
+        let reaction_ts = unix_seconds("2026-12-31T17:36:02.576Z").unwrap();
+        assert_eq!(vm.read_state().get(&key).read_ts, reaction_ts);
+        assert_eq!(vm.selected_chat().unwrap().unread_count, 0);
+        let persisted = vm.store().load_read_state().unwrap();
+        assert_eq!(persisted.get(&key).read_ts, reaction_ts);
     }
 }
 

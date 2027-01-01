@@ -3087,6 +3087,39 @@ impl SyncEngine {
             }
         }
         let mut chat_row_changed = false;
+        // Own reactions or replies sent after `read_ts` advance `chat.last_msg_ts` without any new
+        // incoming message; fold them into `read_ts` so stale hub unread counts cannot resurface.
+        if before.is_none() && !hub_msgs.is_empty() {
+            let mut read_state = self.store.load_read_state().unwrap_or_default();
+            let read_ts = read_state.get(chat).read_ts;
+            if read_ts > 0 {
+                let newest_any_ts = hub_msgs
+                    .iter()
+                    .filter_map(|hm| unix_seconds(&hm.ts))
+                    .max()
+                    .unwrap_or(0);
+                let newest_incoming_ts = hub_msgs
+                    .iter()
+                    .filter(|hm| !hm.from_me)
+                    .filter_map(|hm| unix_seconds(&hm.ts))
+                    .max()
+                    .unwrap_or(0);
+                if newest_any_ts > read_ts
+                    && newest_incoming_ts <= read_ts
+                    && read_state.mark_read(chat, newest_any_ts)
+                {
+                    let wm = read_state.get(chat);
+                    let _ = self.store.upsert_read_watermark(chat, &wm);
+                    if let Ok(Some(mut row)) = self.store.get_chat(chat)
+                        && row.unread_count > 0
+                    {
+                        row.unread_count = 0;
+                        let _ = self.store.upsert_chat(&row, now);
+                        chat_row_changed = true;
+                    }
+                }
+            }
+        }
         // A queued refetch means this page may predate a message that is already cached, so the
         // newer page does the comparing.
         let superseded = self
@@ -6967,5 +7000,62 @@ mod tests {
         cancel_giphy_request(&mut slot, 3);
         assert!(slot.is_none());
         assert!(*cancel_rx.borrow());
+    }
+
+    #[tokio::test]
+    async fn own_reaction_after_read_watermark_does_not_resurface_signal_unread() {
+        let paul = ChatKey::new(Provider::Signal, "signal", "signal:paul");
+        let store = Store::open_in_memory().unwrap();
+        let msg_ts = unix_seconds("2026-12-31T17:34:55.1Z").unwrap();
+        let react_ts = unix_seconds("2026-12-31T17:36:02.576Z").unwrap();
+        store
+            .upsert_read_watermark(
+                &paul,
+                &ReadWatermark {
+                    read_ts: msg_ts,
+                    incoming_ts: 0,
+                    checked_ts: 0,
+                },
+            )
+            .unwrap();
+
+        let state = Arc::new(Mutex::new(MockState {
+            chats_archived: "[]".to_owned(),
+            chats_inbox: r#"[
+                {"jid":"signal:paul","provider":"signal","account":"signal","name":"Paul Pesce","last_message_ts":"2026-12-31T17:36:02.576Z","unread":true,"unread_count":2,"archived":false}
+            ]"#
+            .to_owned(),
+            messages_by_chat: HashMap::from([(
+                "signal:paul".to_owned(),
+                r#"[
+                    {"MsgID":"me:1798738562576","ChatJID":"signal:paul","FromMe":true,"Timestamp":"2026-12-31T17:36:02.576Z","ReactionEmoji":"❤️","ReactionToID":"paul:1798738495100","Text":""},
+                    {"MsgID":"paul:1798738495100","ChatJID":"signal:paul","FromMe":false,"Timestamp":"2026-12-31T17:34:55.1Z","SenderName":"Paul Pesce","Text":"Nice one bravs"}
+                ]"#
+                .to_owned(),
+            )]),
+            ..Default::default()
+        }));
+
+        let (endpoint, server) = start_mock_server(state).await;
+        let client = HubClient::new(endpoint, "test-token").unwrap();
+        let (_bridge, worker) = create_sync_bridge();
+        let mut engine = SyncEngine::new(client, store, worker);
+
+        engine.sync_chats(true).await.unwrap();
+        finish_message_and_chat_fetches(&mut engine).await;
+        engine.spawn_chat_messages_fetch(&paul, 50, None, false);
+        finish_message_and_chat_fetches(&mut engine).await;
+
+        let rs = engine.store.load_read_state().unwrap();
+        assert_eq!(rs.get(&paul).read_ts, react_ts);
+        let row = engine.store.get_chat(&paul).unwrap().unwrap();
+        assert_eq!(row.unread_count, 0);
+
+        // Subsequent chat refresh with the hub still reporting unread_count=2 stays at 0.
+        engine.sync_chats(true).await.unwrap();
+        finish_message_and_chat_fetches(&mut engine).await;
+        let row_after = engine.store.get_chat(&paul).unwrap().unwrap();
+        assert_eq!(row_after.unread_count, 0);
+        server.abort();
     }
 }

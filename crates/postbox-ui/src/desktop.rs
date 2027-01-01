@@ -7599,7 +7599,7 @@ mod desktop_tests {
     fn open_shell_with_staged_reply(
         cx: &mut TestAppContext,
     ) -> (WindowHandle<Root>, Entity<PostboxShell>, String) {
-        let ctx = seeded_launch_ctx();
+        let mut ctx = seeded_launch_ctx();
         let chat = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
         let mut later = ctx.store.get_message(&chat, "m1").unwrap().unwrap();
         later.msg_id = "m2".into();
@@ -7624,15 +7624,6 @@ mod desktop_tests {
             .unwrap();
         cx.run_until_parked();
         (handle, shell, draft_id)
-    }
-
-    fn click_and_settle(cx: &mut TestAppContext, handle: WindowHandle<Root>, id: String) {
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
-            window.click(id, cx);
-        })
-        .unwrap();
-        cx.run_until_parked();
     }
 
     /// The card and both pills are gone, and nothing is left staged.

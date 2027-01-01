@@ -14,7 +14,7 @@ use crate::palette::{
 use crate::sync_bridge::{HubConnectionStatus, SyncBridge, SyncCommand, SyncEvent};
 use crate::timeline::{
     TimelineItem, TimelineOptions, build_timeline_items_with_options, extract_links_and_media,
-    is_safe_link_target,
+    interleave_staged_reply_drafts, is_safe_link_target,
 };
 use postbox_core::archive::{
     ArchiveStatus, ArchiveTable, PendingArchiveIntent, archive_baseline, unix_seconds,
@@ -28,8 +28,8 @@ use postbox_core::read::{PendingReadQueue, ReadState, should_auto_mark_read};
 use postbox_core::threads::{can_broadcast, in_thread, local_thread_root, replies_fold};
 use postbox_core::views::{merge_order, save_order};
 use postbox_core::{
-    Account, Chat, ChatKey, Draft, FontScale, Message, Provider, ReadStatus, ThemeChoice,
-    UiSettings, ViewTab,
+    Account, Chat, ChatKey, Draft, FontScale, Message, Provider, ReadStatus, StagedReplyDraft,
+    ThemeChoice, UiSettings, ViewTab,
 };
 use postbox_keymap::{
     Action, CtrlBadgeState, InboxChord, Keymap, LatestChord, LatestChordOutcome,
@@ -111,6 +111,7 @@ pub struct SidebarChatRow {
     pub bulk_selected: bool,
     pub active: bool,
     pub slot_badge: Option<u8>,
+    pub staged_reply_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -197,7 +198,7 @@ pub(crate) fn new_client_id_public(seq: &mut u64) -> String {
 }
 
 /// Index of `msg_id` in `messages`: the exact id first, then ignoring account prefixes.
-fn position_by_msg_id(messages: &[Message], msg_id: &str) -> Option<usize> {
+pub(crate) fn position_by_msg_id(messages: &[Message], msg_id: &str) -> Option<usize> {
     if let Some(idx) = messages.iter().position(|m| m.msg_id == msg_id) {
         return Some(idx);
     }
@@ -211,7 +212,7 @@ fn position_by_msg_id(messages: &[Message], msg_id: &str) -> Option<usize> {
 }
 
 /// Timeline row that shows the message at `msg_idx`, or `None` when it is folded away.
-fn timeline_row_ix(items: &[TimelineItem], msg_idx: usize) -> Option<usize> {
+pub(crate) fn timeline_row_ix(items: &[TimelineItem], msg_idx: usize) -> Option<usize> {
     items.iter().position(
         |item| matches!(item, TimelineItem::MessageRow { index, .. } if *index == msg_idx),
     )
@@ -341,6 +342,11 @@ pub struct PostboxViewModel {
     last_fetched_chat_ts: HashMap<ChatKey, String>,
     bulk_selected: BTreeSet<ChatKey>,
     pub(crate) drafts: BTreeMap<ChatKey, Draft>,
+    staged_reply_drafts: HashMap<ChatKey, Vec<StagedReplyDraft>>,
+    staged_reply_revision: u64,
+    staged_reply_seq: u64,
+    /// The staged reply loaded into its chat's composer by Edit.
+    editing_staged_reply_id: Option<String>,
 
     pub(crate) messages: Vec<Message>,
     /// Parents of loaded replies that sit outside the loaded history, by the reply's quoted id.
@@ -418,6 +424,13 @@ impl PostboxViewModel {
                 }
             }
         }
+        let mut staged_reply_drafts: HashMap<ChatKey, Vec<StagedReplyDraft>> = HashMap::new();
+        for draft in store.list_staged_reply_drafts(None).unwrap_or_default() {
+            staged_reply_drafts
+                .entry(draft.chat.clone())
+                .or_default()
+                .push(draft);
+        }
         let mut show_archived_by_view = BTreeMap::new();
         if settings.show_archived {
             show_archived_by_view.insert("all".to_owned(), true);
@@ -475,6 +488,10 @@ impl PostboxViewModel {
             last_fetched_chat_ts: HashMap::new(),
             bulk_selected: BTreeSet::new(),
             drafts,
+            staged_reply_drafts,
+            staged_reply_revision: 0,
+            staged_reply_seq: 0,
+            editing_staged_reply_id: None,
             messages: Vec::new(),
             quoted_messages: HashMap::new(),
             loaded_message_limit: MAX_MESSAGES_QUERY,
@@ -1152,6 +1169,12 @@ impl PostboxViewModel {
             next.truncate(end);
         }
         self.composer_text = next;
+        if self.composer_text.is_empty()
+            && let Some(chat) = self.selected_chat().map(|c| c.key.clone())
+        {
+            // An emptied composer no longer holds the staged reply, so its card must survive.
+            self.take_edited_staged_reply(&chat);
+        }
         self.persist_active_draft();
         let current = self.composer_text.clone();
         self.on_composer_user_edit(false, &current);
@@ -1359,6 +1382,7 @@ impl PostboxViewModel {
                     } else {
                         None
                     },
+                    staged_reply_count: self.staged_reply_count_for_chat(&chat.key),
                 }
             })
             .collect()
@@ -1783,7 +1807,7 @@ impl PostboxViewModel {
             .iter()
             .map(|r| (r.client_id.clone(), r))
             .collect();
-        self.timeline_items = build_timeline_items_with_options(
+        let mut items = build_timeline_items_with_options(
             &self.messages,
             self.selected_message_idx,
             &self.marked_messages,
@@ -1795,6 +1819,10 @@ impl PostboxViewModel {
                 now_unix: now_epoch_secs(),
             },
         );
+        if let Some(drafts) = self.staged_reply_drafts.get(&chat.key) {
+            interleave_staged_reply_drafts(&mut items, drafts, &self.messages);
+        }
+        self.timeline_items = items;
     }
 
     fn persist_active_draft(&mut self) {
@@ -2926,6 +2954,7 @@ impl PostboxViewModel {
                 self.close_composer_popup();
                 self.drafts.remove(&chat_key);
                 let _ = self.store.delete_draft(&chat_key);
+                self.finish_staged_reply_edit(&chat_key);
                 return true;
             }
         }
@@ -2941,7 +2970,216 @@ impl PostboxViewModel {
         self.close_composer_popup();
         self.drafts.remove(&chat_key);
         let _ = self.store.delete_draft(&chat_key);
+        self.finish_staged_reply_edit(&chat_key);
         true
+    }
+
+    // -------------------------------------------------------------------------
+    // Staged reply drafts fed in by an external agent (PORU-106)
+    // -------------------------------------------------------------------------
+
+    /// Changes whenever a staged reply is added, edited or removed.
+    pub fn staged_reply_revision(&self) -> u64 {
+        self.staged_reply_revision
+    }
+
+    pub fn staged_reply_count_for_chat(&self, chat: &ChatKey) -> usize {
+        self.staged_reply_drafts.get(chat).map_or(0, Vec::len)
+    }
+
+    pub fn staged_reply_count_for_selected_chat(&self) -> usize {
+        self.selected_chat()
+            .map_or(0, |chat| self.staged_reply_count_for_chat(&chat.key))
+    }
+
+    /// Stages a reply under `reply_to_id`, replacing the draft already staged there.
+    pub fn stage_reply_draft(
+        &mut self,
+        chat: &ChatKey,
+        reply_to_id: Option<String>,
+        source: Option<String>,
+        text: String,
+    ) -> Result<StagedReplyDraft, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("draft text is empty".to_owned());
+        }
+        let now = now_epoch_secs();
+        self.staged_reply_seq += 1;
+        let draft = StagedReplyDraft {
+            // Sorts by creation, so drafts staged within one second keep their order.
+            draft_id: format!("{:x}-{:04}", now_epoch_millis(), self.staged_reply_seq),
+            chat: chat.clone(),
+            reply_to_id: reply_to_id.and_then(|id| self.stored_msg_id(chat, &id)),
+            source: source.unwrap_or_default().trim().to_owned(),
+            text_body: text.to_owned(),
+            created_at: now,
+            updated_at: now,
+        };
+        let stored = self
+            .store
+            .upsert_staged_reply_draft(&draft)
+            .map_err(|err| err.to_string())?;
+        let drafts = self.staged_reply_drafts.entry(chat.clone()).or_default();
+        match drafts.iter_mut().find(|d| d.draft_id == stored.draft_id) {
+            Some(existing) => *existing = stored.clone(),
+            None => drafts.push(stored.clone()),
+        }
+        self.on_staged_replies_changed(chat);
+        Ok(stored)
+    }
+
+    /// Staged replies for one chat, or every chat, oldest first.
+    pub fn list_staged_reply_drafts(&self, chat: Option<&ChatKey>) -> Vec<StagedReplyDraft> {
+        self.store
+            .list_staged_reply_drafts(chat)
+            .unwrap_or_default()
+    }
+
+    /// Removes the chat's staged replies that match every given filter and returns the count.
+    pub fn clear_staged_reply_drafts(
+        &mut self,
+        chat: &ChatKey,
+        draft_id: Option<&str>,
+        reply_to_id: Option<&str>,
+    ) -> usize {
+        let target = reply_to_id.and_then(|id| self.stored_msg_id(chat, id));
+        // A blank message id is a caller's mistake, never a request to clear the whole chat.
+        if reply_to_id.is_some() && target.is_none() {
+            return 0;
+        }
+        let matching: Vec<String> = self
+            .staged_reply_drafts
+            .get(chat)
+            .into_iter()
+            .flatten()
+            .filter(|d| draft_id.is_none_or(|id| d.draft_id == id))
+            .filter(|d| target.is_none() || d.reply_to_id == target)
+            .map(|d| d.draft_id.clone())
+            .collect();
+        for id in &matching {
+            self.remove_staged_reply(id);
+        }
+        matching.len()
+    }
+
+    /// Sends a staged reply through the durable outbox. The card stays when the send is refused.
+    pub fn send_staged_reply_draft(&mut self, draft_id: &str) -> bool {
+        let Some(draft) = self.staged_reply(draft_id).cloned() else {
+            return false;
+        };
+        let text = draft.text_body.trim();
+        if !self.enqueue_and_optimistic_send(&draft.chat, text, draft.reply_to_id.clone(), false) {
+            return false;
+        }
+        // The same text may still sit in the composer after Edit; leaving it invites a double send.
+        if self.editing_staged_reply_id.as_deref() == Some(draft_id)
+            && self.is_selected_chat(&draft.chat)
+            && self.composer_text.trim() == text
+        {
+            self.composer_text.clear();
+            self.reply_to_msg_id = None;
+            self.persist_active_draft();
+        }
+        self.remove_staged_reply(draft_id);
+        self.status_notice = Some("Sent reply".into());
+        true
+    }
+
+    /// Loads a staged reply into the composer. Its card stays until the message is sent.
+    pub fn edit_staged_reply_draft(&mut self, draft_id: &str) -> bool {
+        let Some(draft) = self.staged_reply(draft_id).cloned() else {
+            return false;
+        };
+        if !self.is_selected_chat(&draft.chat) && !self.select_chat_key(&draft.chat) {
+            return false;
+        }
+        let end = draft.text_body.len();
+        self.composer_text = draft.text_body;
+        self.reply_to_msg_id = draft.reply_to_id;
+        self.editing_staged_reply_id = Some(draft.draft_id);
+        self.focus = FocusTarget::Composer;
+        self.m5.pending_composer_selection = Some(end..end);
+        self.persist_active_draft();
+        self.observe_dictation_context();
+        true
+    }
+
+    pub fn dismiss_staged_reply_draft(&mut self, draft_id: &str) -> bool {
+        self.remove_staged_reply(draft_id)
+    }
+
+    /// Scrolls to the first staged reply in the open chat.
+    pub fn jump_to_next_staged_reply(&mut self) -> bool {
+        let row = self
+            .timeline_items
+            .iter()
+            .position(|item| matches!(item, TimelineItem::StagedReplyDraft { .. }));
+        if row.is_some() {
+            self.scroll_to_latest_pending = false;
+            self.scroll_to_timeline_index_pending = row;
+        }
+        row.is_some()
+    }
+
+    fn staged_reply(&self, draft_id: &str) -> Option<&StagedReplyDraft> {
+        self.staged_reply_drafts
+            .values()
+            .flatten()
+            .find(|d| d.draft_id == draft_id)
+    }
+
+    fn is_selected_chat(&self, chat: &ChatKey) -> bool {
+        self.selected_chat().is_some_and(|c| &c.key == chat)
+    }
+
+    /// The id a message is stored under. A caller may leave off the bridge's account prefix, and
+    /// both spellings must land on one draft and quote the right message.
+    fn stored_msg_id(&self, chat: &ChatKey, msg_id: &str) -> Option<String> {
+        let msg_id = msg_id.trim();
+        if msg_id.is_empty() {
+            return None;
+        }
+        let found = self.store.find_quoted_message(chat, msg_id).ok().flatten();
+        Some(found.map_or_else(|| msg_id.to_owned(), |msg| msg.msg_id))
+    }
+
+    fn remove_staged_reply(&mut self, draft_id: &str) -> bool {
+        let Some(chat) = self.staged_reply(draft_id).map(|d| d.chat.clone()) else {
+            return false;
+        };
+        let _ = self.store.delete_staged_reply_draft(draft_id);
+        if let Some(drafts) = self.staged_reply_drafts.get_mut(&chat) {
+            drafts.retain(|d| d.draft_id != draft_id);
+        }
+        if self.editing_staged_reply_id.as_deref() == Some(draft_id) {
+            self.editing_staged_reply_id = None;
+        }
+        self.on_staged_replies_changed(&chat);
+        true
+    }
+
+    fn on_staged_replies_changed(&mut self, chat: &ChatKey) {
+        self.staged_reply_revision += 1;
+        if self.is_selected_chat(chat) {
+            self.rebuild_timeline();
+        }
+    }
+
+    /// The staged reply loaded in `chat`'s composer. Another chat's edit stays linked to it.
+    fn take_edited_staged_reply(&mut self, chat: &ChatKey) -> Option<String> {
+        let id = self.editing_staged_reply_id.as_deref()?;
+        if self.staged_reply(id).is_some_and(|d| &d.chat != chat) {
+            return None;
+        }
+        self.editing_staged_reply_id.take()
+    }
+
+    /// Removes the staged reply whose edited text `chat`'s composer just sent.
+    fn finish_staged_reply_edit(&mut self, chat: &ChatKey) {
+        if let Some(id) = self.take_edited_staged_reply(chat) {
+            self.remove_staged_reply(&id);
+        }
     }
 
     /// Explicit user retry of a failed/held outbox message: mints a fresh 32-hex `client_id`

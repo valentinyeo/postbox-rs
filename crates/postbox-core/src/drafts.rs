@@ -1,10 +1,25 @@
 use crate::{ChatKey, Draft};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const MAX_DRAFTS: usize = 500;
 pub const MAX_DRAFT_TEXT_BYTES: usize = 64 * 1024;
 pub const MAX_DRAFT_ACCOUNT_LEN: usize = 32;
 pub const MAX_DRAFT_JID_LEN: usize = 191;
+
+/// A reply an external agent staged for the user to send, edit or dismiss.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedReplyDraft {
+    pub draft_id: String,
+    pub chat: ChatKey,
+    /// The incoming message this answers; `None` shows the draft at the end of the chat.
+    pub reply_to_id: Option<String>,
+    /// Who wrote it, such as `Project Agent`. Empty when the caller gave no label.
+    pub source: String,
+    pub text_body: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum DraftError {

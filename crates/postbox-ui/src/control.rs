@@ -7,8 +7,8 @@
 use crate::sync_bridge::HubConnectionStatus;
 use crate::viewmodel::PostboxViewModel;
 use postbox_core::control::{
-    ChatSummary, ControlRequest, ControlResponse, MessageSummary, StatusReport, TelemetryCounters,
-    page_limit,
+    ChatSummary, ControlRequest, ControlResponse, MessageSummary, StagedReplySummary, StatusReport,
+    TelemetryCounters, page_limit,
 };
 use postbox_core::views::compare_message_order;
 use postbox_core::{ChatKey, Provider, ViewTab};
@@ -198,6 +198,59 @@ pub fn handle(
                 "{} {changed} chats",
                 if *archived { "Archived" } else { "Unarchived" }
             ))
+        }
+        ControlRequest::DraftReplyAdd {
+            chat,
+            provider,
+            account,
+            reply_to,
+            source,
+            text,
+        } => {
+            let Some(key) = resolve_chat(vm, chat, *provider, account.as_deref()) else {
+                return ControlResponse::error(format!("no such chat: {chat}"));
+            };
+            match vm.stage_reply_draft(&key, reply_to.clone(), source.clone(), text.clone()) {
+                Ok(draft) => {
+                    ControlResponse::with_drafts(vec![StagedReplySummary::from_draft(&draft)])
+                }
+                Err(err) => ControlResponse::error(err),
+            }
+        }
+        ControlRequest::DraftReplyList {
+            chat,
+            provider,
+            account,
+        } => {
+            let key = match chat {
+                Some(id) => match resolve_chat(vm, id, *provider, account.as_deref()) {
+                    Some(key) => Some(key),
+                    None => return ControlResponse::error(format!("no such chat: {id}")),
+                },
+                None => None,
+            };
+            let rows = vm
+                .list_staged_reply_drafts(key.as_ref())
+                .iter()
+                .filter(|draft| provider.is_none_or(|p| draft.chat.provider == p))
+                .filter(|draft| account.as_ref().is_none_or(|a| &draft.chat.account == a))
+                .map(StagedReplySummary::from_draft)
+                .collect();
+            ControlResponse::with_drafts(rows)
+        }
+        ControlRequest::DraftReplyClear {
+            chat,
+            provider,
+            account,
+            draft_id,
+            reply_to,
+        } => {
+            let Some(key) = resolve_chat(vm, chat, *provider, account.as_deref()) else {
+                return ControlResponse::error(format!("no such chat: {chat}"));
+            };
+            let cleared =
+                vm.clear_staged_reply_drafts(&key, draft_id.as_deref(), reply_to.as_deref());
+            ControlResponse::with_message(format!("Cleared {cleared} staged replies"))
         }
     }
 }
@@ -644,6 +697,65 @@ mod tests {
             &h.telemetry,
         );
         assert!(!missing.ok);
+    }
+
+    #[test]
+    fn staged_replies_are_added_updated_listed_and_cleared() {
+        let mut h = Harness::new("stagedreplies");
+        let add = |chat: &str, reply_to: Option<&str>, text: &str| ControlRequest::DraftReplyAdd {
+            chat: chat.into(),
+            provider: None,
+            account: None,
+            reply_to: reply_to.map(str::to_owned),
+            source: Some("Project Agent".into()),
+            text: text.into(),
+        };
+        let list = |chat: Option<&str>| ControlRequest::DraftReplyList {
+            chat: chat.map(str::to_owned),
+            provider: None,
+            account: None,
+        };
+        let clear = |draft_id: Option<String>| ControlRequest::DraftReplyClear {
+            chat: "C02".into(),
+            provider: None,
+            account: None,
+            draft_id,
+            reply_to: None,
+        };
+
+        let first = handle(&mut h.vm, &add("C02", Some("m1"), "One"), &h.telemetry);
+        let first = first.drafts.expect("the stored draft").remove(0);
+        assert_eq!(first.chat_id, "C02");
+        assert_eq!(first.source, "Project Agent");
+        let again = handle(&mut h.vm, &add("C02", Some("m1"), "Two"), &h.telemetry);
+        let again = again.drafts.expect("the stored draft").remove(0);
+        assert_eq!(again.draft_id, first.draft_id);
+        assert_eq!(again.text, "Two");
+        handle(&mut h.vm, &add("C02", None, "Loose"), &h.telemetry);
+        handle(&mut h.vm, &add("wa-1", None, "Other chat"), &h.telemetry);
+
+        let count = |vm: &mut PostboxViewModel, chat: Option<&str>| {
+            let response = handle(vm, &list(chat), &h.telemetry);
+            response.drafts.expect("a draft list").len()
+        };
+        assert_eq!(count(&mut h.vm, Some("C02")), 2);
+        assert_eq!(count(&mut h.vm, None), 3);
+
+        // An id that is not in this chat clears nothing, never the whole chat.
+        handle(&mut h.vm, &clear(Some("nope".into())), &h.telemetry);
+        assert_eq!(count(&mut h.vm, Some("C02")), 2);
+        // Neither does a blank message id.
+        let key = ChatKey::new(Provider::Slack, "T01", "C02");
+        assert_eq!(h.vm.clear_staged_reply_drafts(&key, None, Some("")), 0);
+        assert_eq!(count(&mut h.vm, Some("C02")), 2);
+        handle(&mut h.vm, &clear(Some(first.draft_id)), &h.telemetry);
+        assert_eq!(count(&mut h.vm, Some("C02")), 1);
+        handle(&mut h.vm, &clear(None), &h.telemetry);
+        assert_eq!(count(&mut h.vm, None), 1);
+
+        assert!(!handle(&mut h.vm, &add("nope", None, "x"), &h.telemetry).ok);
+        assert!(!handle(&mut h.vm, &add("C02", None, "  "), &h.telemetry).ok);
+        assert!(!handle(&mut h.vm, &list(Some("nope")), &h.telemetry).ok);
     }
 
     #[test]

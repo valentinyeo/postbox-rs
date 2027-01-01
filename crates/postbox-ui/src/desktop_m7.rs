@@ -1095,14 +1095,17 @@ fn control_request_mutates_ui(request: &ControlRequest) -> bool {
         ControlRequest::Status
         | ControlRequest::Chats { .. }
         | ControlRequest::Search { .. }
-        | ControlRequest::Messages { .. } => false,
+        | ControlRequest::Messages { .. }
+        | ControlRequest::DraftReplyList { .. } => false,
         ControlRequest::Theme { .. }
         | ControlRequest::Font { .. }
         | ControlRequest::View { .. }
         | ControlRequest::Select { .. }
         | ControlRequest::Archive { .. }
         | ControlRequest::Unarchive { .. }
-        | ControlRequest::ArchiveMany { .. } => true,
+        | ControlRequest::ArchiveMany { .. }
+        | ControlRequest::DraftReplyAdd { .. }
+        | ControlRequest::DraftReplyClear { .. } => true,
     }
 }
 
@@ -1228,6 +1231,11 @@ mod update_scheduling_tests {
                 id: None,
                 limit: None,
             },
+            ControlRequest::DraftReplyList {
+                chat: None,
+                provider: None,
+                account: None,
+            },
         ];
         for request in &read_only {
             assert!(!control_request_mutates_ui(request), "{request:?}");
@@ -1250,6 +1258,21 @@ mod update_scheduling_tests {
             ControlRequest::ArchiveMany {
                 ids: vec![id()],
                 archived: true,
+            },
+            ControlRequest::DraftReplyAdd {
+                chat: id(),
+                provider: None,
+                account: None,
+                reply_to: None,
+                source: None,
+                text: "hi".into(),
+            },
+            ControlRequest::DraftReplyClear {
+                chat: id(),
+                provider: None,
+                account: None,
+                draft_id: None,
+                reply_to: None,
             },
         ];
         for request in &mutating {

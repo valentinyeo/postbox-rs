@@ -11,7 +11,7 @@ use postbox_core::views::{
 };
 use postbox_core::{
     Account, Chat, ChatKey, Draft, FontScale, MediaKind, Message, Provider, Reaction, ReadStatus,
-    ThemeChoice, UiSettings, ViewTab,
+    StagedReplyDraft, ThemeChoice, UiSettings, ViewTab,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 use std::collections::HashMap;
@@ -274,6 +274,21 @@ CREATE TABLE IF NOT EXISTS drafts (
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (provider, account_id, chat_id)
 );
+
+CREATE TABLE IF NOT EXISTS staged_reply_drafts (
+    draft_id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    reply_to_id TEXT,
+    source TEXT NOT NULL DEFAULT '',
+    text_body TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_staged_reply_drafts_chat
+    ON staged_reply_drafts (provider, account_id, chat_id, created_at ASC);
 
 CREATE TABLE IF NOT EXISTS media_cache (
     cache_key TEXT PRIMARY KEY,
@@ -1677,6 +1692,133 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    /// Stores a staged reply. A second draft for the same message updates the first in place, so
+    /// an agent that runs twice never stacks two cards under one question.
+    pub fn upsert_staged_reply_draft(
+        &self,
+        draft: &StagedReplyDraft,
+    ) -> Result<StagedReplyDraft, StoreError> {
+        validate_draft_key(&draft.chat).map_err(|_| StoreError::InvalidDraft)?;
+        validate_draft_text(&draft.text_body).map_err(|_| StoreError::InvalidDraft)?;
+        if draft.text_body.trim().is_empty() {
+            return Err(StoreError::InvalidDraft);
+        }
+        let mut stored = draft.clone();
+        if let Some(reply_to_id) = &draft.reply_to_id {
+            let existing = self
+                .conn
+                .query_row(
+                    r#"
+                    SELECT draft_id, created_at
+                    FROM staged_reply_drafts
+                    WHERE provider = ?1 AND account_id = ?2 AND chat_id = ?3 AND reply_to_id = ?4
+                    ORDER BY created_at ASC, draft_id ASC
+                    LIMIT 1
+                    "#,
+                    params![
+                        draft.chat.provider.as_str(),
+                        draft.chat.account,
+                        draft.chat.id,
+                        reply_to_id,
+                    ],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .optional()?;
+            if let Some((draft_id, created_at)) = existing {
+                stored.draft_id = draft_id;
+                stored.created_at = created_at;
+            }
+        }
+        self.conn.execute(
+            r#"
+            INSERT OR REPLACE INTO staged_reply_drafts (
+                draft_id, provider, account_id, chat_id, reply_to_id, source, text_body,
+                created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "#,
+            params![
+                stored.draft_id,
+                stored.chat.provider.as_str(),
+                stored.chat.account,
+                stored.chat.id,
+                stored.reply_to_id,
+                stored.source,
+                stored.text_body,
+                stored.created_at,
+                stored.updated_at,
+            ],
+        )?;
+        Ok(stored)
+    }
+
+    /// Staged replies for one chat, or for every chat when `chat` is `None`, oldest first.
+    pub fn list_staged_reply_drafts(
+        &self,
+        chat: Option<&ChatKey>,
+    ) -> Result<Vec<StagedReplyDraft>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT draft_id, provider, account_id, chat_id, reply_to_id, source, text_body,
+                created_at, updated_at
+            FROM staged_reply_drafts
+            WHERE ?1 IS NULL OR (provider = ?1 AND account_id = ?2 AND chat_id = ?3)
+            ORDER BY created_at ASC, draft_id ASC
+            "#,
+        )?;
+        let rows = stmt.query_map(
+            params![
+                chat.map(|key| key.provider.as_str()),
+                chat.map(|key| key.account.as_str()),
+                chat.map(|key| key.id.as_str()),
+            ],
+            |row| {
+                let provider =
+                    Provider::parse(&row.get::<_, String>(1)?).unwrap_or(Provider::Whatsapp);
+                Ok(StagedReplyDraft {
+                    draft_id: row.get(0)?,
+                    chat: ChatKey::new(
+                        provider,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ),
+                    reply_to_id: row.get(4)?,
+                    source: row.get(5)?,
+                    text_body: row.get(6)?,
+                    created_at: row.get(7)?,
+                    updated_at: row.get(8)?,
+                })
+            },
+        )?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Returns `false` when no staged reply has that id.
+    pub fn delete_staged_reply_draft(&self, draft_id: &str) -> Result<bool, StoreError> {
+        let removed = self.conn.execute(
+            "DELETE FROM staged_reply_drafts WHERE draft_id = ?1",
+            params![draft_id],
+        )?;
+        Ok(removed > 0)
+    }
+
+    /// Removes a chat's staged replies, or only those for `reply_to_id`, and returns the count.
+    pub fn clear_staged_reply_drafts(
+        &self,
+        chat: &ChatKey,
+        reply_to_id: Option<&str>,
+    ) -> Result<usize, StoreError> {
+        let removed = self.conn.execute(
+            r#"
+            DELETE FROM staged_reply_drafts
+            WHERE provider = ?1 AND account_id = ?2 AND chat_id = ?3
+                AND (?4 IS NULL OR reply_to_id = ?4)
+            "#,
+            params![chat.provider.as_str(), chat.account, chat.id, reply_to_id],
+        )?;
+        Ok(removed)
+    }
+
     pub fn cache_transcript(
         &self,
         media_sha256: &str,
@@ -2872,6 +3014,97 @@ mod tests {
         assert_eq!(store.list_drafts().unwrap(), vec![draft]);
         store.delete_draft(&key).unwrap();
         assert_eq!(store.load_draft(&key).unwrap(), None);
+    }
+
+    fn staged_reply(id: &str, chat: &ChatKey, reply_to: Option<&str>) -> StagedReplyDraft {
+        StagedReplyDraft {
+            draft_id: id.into(),
+            chat: chat.clone(),
+            reply_to_id: reply_to.map(str::to_owned),
+            source: "Project Agent".into(),
+            text_body: format!("Reply {id}"),
+            created_at: 100,
+            updated_at: 100,
+        }
+    }
+
+    #[test]
+    fn staged_replies_update_in_place_list_delete_and_clear() {
+        let store = Store::open_in_memory().unwrap();
+        let ada = ChatKey::new(Provider::Whatsapp, "main", "ada");
+        let eng = ChatKey::new(Provider::Slack, "T1", "C1");
+        let first = staged_reply("a1", &ada, Some("m1"));
+        assert_eq!(store.upsert_staged_reply_draft(&first).unwrap(), first);
+
+        let mut again = staged_reply("a2", &ada, Some("m1"));
+        again.created_at = 200;
+        again.updated_at = 200;
+        let updated = store.upsert_staged_reply_draft(&again).unwrap();
+        assert_eq!(updated.draft_id, "a1");
+        assert_eq!(updated.created_at, 100);
+        assert_eq!(updated.updated_at, 200);
+        assert_eq!(updated.text_body, "Reply a2");
+        assert_eq!(
+            store.list_staged_reply_drafts(Some(&ada)).unwrap(),
+            vec![updated]
+        );
+
+        for draft in [
+            staged_reply("b1", &ada, None),
+            staged_reply("b2", &ada, None),
+            staged_reply("c1", &eng, Some("m1")),
+        ] {
+            store.upsert_staged_reply_draft(&draft).unwrap();
+        }
+        let ids = |chat: Option<&ChatKey>| -> Vec<String> {
+            let drafts = store.list_staged_reply_drafts(chat).unwrap();
+            drafts.into_iter().map(|d| d.draft_id).collect()
+        };
+        assert_eq!(ids(Some(&ada)), ["a1", "b1", "b2"]);
+        assert_eq!(ids(None), ["a1", "b1", "b2", "c1"]);
+
+        assert!(store.delete_staged_reply_draft("b1").unwrap());
+        assert!(!store.delete_staged_reply_draft("b1").unwrap());
+        assert_eq!(
+            store.clear_staged_reply_drafts(&ada, Some("m1")).unwrap(),
+            1
+        );
+        assert_eq!(ids(Some(&ada)), ["b2"]);
+        assert_eq!(store.clear_staged_reply_drafts(&ada, None).unwrap(), 1);
+        assert_eq!(ids(None), ["c1"]);
+    }
+
+    #[test]
+    fn staged_replies_refuse_blank_text() {
+        let store = Store::open_in_memory().unwrap();
+        let chat = ChatKey::new(Provider::Whatsapp, "main", "ada");
+        let mut draft = staged_reply("a1", &chat, None);
+        draft.text_body = " \n ".into();
+        assert!(matches!(
+            store.upsert_staged_reply_draft(&draft),
+            Err(StoreError::InvalidDraft)
+        ));
+    }
+
+    #[test]
+    fn staged_replies_survive_reopening_the_database() {
+        let dir = std::env::temp_dir().join(format!("postbox-staged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("postbox.db");
+        let chat = ChatKey::new(Provider::Whatsapp, "main", "ada");
+        let draft = staged_reply("a1", &chat, Some("m1"));
+        let store = Store::open(&path).unwrap();
+        store.upsert_staged_reply_draft(&draft).unwrap();
+        drop(store);
+
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(
+            reopened.list_staged_reply_drafts(None).unwrap(),
+            vec![draft]
+        );
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

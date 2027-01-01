@@ -5,8 +5,8 @@ use crate::desktop_m3::{
 use crate::desktop_m6::video_thumb_tex_key;
 use crate::desktop_message_menu::{MessageContextMenu, format_message_menu_timestamp};
 use crate::geometry::{
-    CHAT_COLUMN_MAX_WIDTH_PX, SIDEBAR_WIDTH_PX, TYPE_CHAT_NAME_PX, TYPE_LABEL_PX, TYPE_PREVIEW_PX,
-    TYPE_TIME_PX, VIEW_RAIL_WIDTH_PX,
+    CHAT_COLUMN_MAX_WIDTH_PX, SIDEBAR_WIDTH_PX, TYPE_BODY_PX, TYPE_CHAT_NAME_PX, TYPE_LABEL_PX,
+    TYPE_PREVIEW_PX, TYPE_TIME_PX, VIEW_RAIL_WIDTH_PX,
 };
 use crate::m3::ComposerTarget;
 use crate::m6::{VideoSizeStep, VideoThumbState, is_video_message};
@@ -20,8 +20,8 @@ use crate::timeline::{
 use crate::viewmodel::{FocusTarget, PostboxLaunchContext, PostboxViewModel, SidebarChatRow};
 use crate::{BASE_FONT_PX, FONT_MONO, FONT_SANS, scaled_px};
 use gpui_kit::assets::{AllAssets, IconName};
-use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::base::actions::Cancel;
+use gpui_kit::base::{SelectableText, TestSupportExt as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
 use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
@@ -30,16 +30,16 @@ use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerStat
 use gpui_kit::component::{IndexPath, Theme, ThemeMode, VirtualListScrollHandle, v_virtual_list};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Action as GpuiAction, AnyElement, App, AppContext as _, AsyncWindowContext, Context, Entity,
-    ExternalPaths, FocusHandle, Focusable, Hsla, InteractiveElement as _, IntoElement, KeyBinding,
-    KeyBindingContextPredicate, KeyDownEvent, Keystroke, Modifiers, ModifiersChangedEvent,
-    MouseButton, MouseDownEvent, ObjectFit, ParentElement as _, Pixels, Point, Render,
-    ScrollStrategy, SharedString, Size, StatefulInteractiveElement as _, Styled as _,
+    Action as GpuiAction, AnyElement, App, AppContext as _, AsyncWindowContext, ClickEvent, Context,
+    Entity, ExternalPaths, FocusHandle, Focusable, Hsla, InteractiveElement as _, IntoElement,
+    KeyBinding, KeyBindingContextPredicate, KeyDownEvent, Keystroke, Modifiers,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, ObjectFit, ParentElement as _, Pixels,
+    Point, Render, ScrollStrategy, SharedString, Size, StatefulInteractiveElement as _, Styled as _,
     StyledImage as _, Subscription, Task, TitlebarOptions, WeakEntity, Window, WindowOptions, div,
     hsla, img, px, rgb, size,
 };
 use postbox_core::threads::replies_line;
-use postbox_core::{ChatKey, FontScale, Provider, ThemeChoice};
+use postbox_core::{ChatKey, FontScale, Provider, StagedReplyDraft, ThemeChoice};
 use postbox_keymap::{Action as PbAction, Keymap, f1_shortcut_groups};
 use postbox_media::markdown_paste::convert_markdown_for_provider;
 use postbox_media::paste::PasteStageResult;
@@ -58,6 +58,8 @@ pub const RADIUS_ROW_PX: f32 = 12.0;
 pub const RADIUS_CHIP_PX: f32 = 9999.0;
 /// Nested reply quotes and the composer reply preview keep the row radius, never a pill.
 pub const REPLY_PREVIEW_RADIUS_PX: f32 = RADIUS_ROW_PX;
+/// Widest a staged reply card grows inside the chat column.
+const STAGED_REPLY_MAX_WIDTH_PX: f32 = 560.0;
 /// Glyph size of the compact icon buttons on the hover bar and the reply preview.
 const SMALL_ICON_PX: f32 = 14.0;
 
@@ -65,6 +67,14 @@ fn small_icon(name: gpui_kit::assets::IconName) -> gpui_kit::component::Icon {
     gpui_kit::component::Icon::new(name)
         .w(px(SMALL_ICON_PX))
         .h(px(SMALL_ICON_PX))
+}
+
+fn staged_drafts_label(count: usize) -> String {
+    if count == 1 {
+        "1 draft".to_owned()
+    } else {
+        format!("{count} drafts")
+    }
 }
 
 /// One header height for the sidebar, the chat column and the thread panel.
@@ -849,6 +859,7 @@ pub struct PostboxShell {
     last_applied_theme: ThemeChoice,
     last_applied_scale: FontScale,
     last_applied_reply_style: bool,
+    last_staged_reply_revision: u64,
     pub(crate) gpu_textures: GpuTextureLru,
     pub(crate) gif_tick: usize,
     pub(crate) gif_timer_task: Option<Task<()>>,
@@ -1284,6 +1295,7 @@ impl PostboxShell {
             last_applied_theme: initial_theme,
             last_applied_scale: initial_scale,
             last_applied_reply_style: initial_reply_style,
+            last_staged_reply_revision: 0,
             gpu_textures: GpuTextureLru::default(),
             gif_tick: 0,
             gif_timer_task: None,
@@ -1542,7 +1554,7 @@ impl PostboxShell {
                 .take(SCROLLED_TO_ROWS);
             visible.extend(rows.filter_map(|item| match item {
                 TimelineItem::MessageRow { message, .. } => Some(message.as_ref()),
-                TimelineItem::DateDivider { .. } => None,
+                TimelineItem::DateDivider { .. } | TimelineItem::StagedReplyDraft { .. } => None,
             }));
         }
         visible
@@ -1732,6 +1744,12 @@ impl PostboxShell {
             self.last_applied_reply_style = reply_style;
             self.timeline_state
                 .update(cx, |state, cx| state.remeasure(cx));
+        }
+        // A staged reply can change its text, and so its height, without changing the row count.
+        let staged_revision = self.vm.staged_reply_revision();
+        if staged_revision != self.last_staged_reply_revision {
+            self.last_staged_reply_revision = staged_revision;
+            self.timeline_state.update(cx, |s, cx| s.remeasure(cx));
         }
         let new_timeline_len = self.vm.timeline_items().len();
         let scroll_latest = self.vm.take_scroll_to_latest_pending();
@@ -2731,6 +2749,21 @@ impl PostboxShell {
             );
         }
 
+        if row.staged_reply_count > 0 {
+            bottom_line = bottom_line.child(
+                div()
+                    .id(SharedString::from(format!("chat-staged-drafts-{ix}")))
+                    .test_support()
+                    .flex_shrink_0()
+                    .px_1p5()
+                    .rounded(px(RADIUS_CHIP_PX))
+                    .bg(rgb(p.primary))
+                    .text_size(px(TYPE_LABEL_PX))
+                    .text_color(rgb(p.primary_foreground))
+                    .child(staged_drafts_label(row.staged_reply_count)),
+            );
+        }
+
         if row.chat.unread_count > 0 {
             bottom_line = bottom_line.child(
                 div()
@@ -2962,6 +2995,7 @@ impl PostboxShell {
             self.vm.chat_replies_fold(),
             match item {
                 TimelineItem::MessageRow { message, .. } => message.chat.provider,
+                TimelineItem::StagedReplyDraft { draft, .. } => draft.chat.provider,
                 TimelineItem::DateDivider { .. } => Provider::Slack,
             },
         );
@@ -2974,6 +3008,20 @@ impl PostboxShell {
         let bar_outside = beside_bubble || slack_bar_outside;
 
         match item {
+            TimelineItem::StagedReplyDraft {
+                draft,
+                target_sender,
+                target_snippet,
+            } => {
+                let label = match (target_sender, target_snippet) {
+                    (Some(sender), Some(snippet)) => {
+                        format!("AI draft reply to {sender}: {snippet}")
+                    }
+                    _ => "AI draft reply".to_owned(),
+                };
+                self.render_staged_reply_card(draft, label, shell)
+            }
+
             TimelineItem::DateDivider { date_label } => {
                 // A hairline that runs to the trailing edge, never a floating pill.
                 let mut divider = div()
@@ -3862,6 +3910,190 @@ impl PostboxShell {
         }
     }
 
+    /// Click handler for one staged reply button. It never reaches the message underneath.
+    fn staged_reply_click(
+        shell: Entity<Self>,
+        draft_id: String,
+        action: fn(&mut PostboxViewModel, &str) -> bool,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        move |_, window, cx| {
+            cx.stop_propagation();
+            shell.update(cx, |this, cx| {
+                action(&mut this.vm, &draft_id);
+                this.sync_after_vm_change(window, cx);
+            });
+        }
+    }
+
+    /// The card for one reply an agent staged: badge and source, the text, then the actions.
+    fn render_staged_reply_card(
+        &self,
+        draft: &StagedReplyDraft,
+        label: String,
+        shell: Entity<Self>,
+    ) -> AnyElement {
+        let p = ShadcnPalette::for_choice(self.vm.theme());
+        let scale = self.vm.font_scale().percent();
+        let body_px = scaled_px(TYPE_BODY_PX, scale);
+        let time_px = scaled_px(TYPE_TIME_PX, scale);
+        let label_px = scaled_px(TYPE_LABEL_PX, scale);
+        let id = draft.draft_id.as_str();
+        let source = if draft.source.is_empty() {
+            "Staged reply".to_owned()
+        } else {
+            format!("via {}", draft.source)
+        };
+        let hint = if draft.reply_to_id.is_some() {
+            "Quoted reply attached"
+        } else {
+            "Reply draft"
+        };
+
+        let dismiss = div()
+            .id(SharedString::from(format!("staged-draft-dismiss-{id}")))
+            .test_support()
+            .aria_label("Dismiss draft")
+            .w(px(24.0))
+            .h(px(24.0))
+            .flex_shrink_0()
+            .rounded(px(RADIUS_CHIP_PX))
+            .text_color(rgb(p.muted_foreground))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(p.accent)))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(Self::staged_reply_click(
+                shell.clone(),
+                draft.draft_id.clone(),
+                PostboxViewModel::dismiss_staged_reply_draft,
+            ))
+            .child(small_icon(IconName::X));
+        let header = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(RADIUS_CHIP_PX))
+                    .bg(rgb(p.secondary))
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .text_size(px(label_px))
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(rgb(p.foreground))
+                    .child("AI Draft"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(time_px))
+                    .text_color(rgb(p.muted_foreground))
+                    .child(source),
+            )
+            .child(dismiss);
+
+        let body = div()
+            .w_full()
+            .min_w_0()
+            .text_size(px(body_px))
+            .text_color(rgb(p.foreground))
+            .child(SelectableText::new(
+                SharedString::from(format!("staged-draft-text-{id}")),
+                draft.text_body.clone(),
+            ));
+
+        let button = |kind: &str| {
+            div()
+                .id(SharedString::from(format!("staged-draft-{kind}-{id}")))
+                .test_support()
+                .flex_shrink_0()
+                .px_3()
+                .py_1()
+                .rounded(px(RADIUS_CHIP_PX))
+                .border_1()
+                .text_size(px(time_px))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        };
+        let edit = button("edit")
+            .bg(rgb(p.secondary))
+            .border_color(rgb(p.border))
+            .text_color(rgb(p.foreground))
+            .hover(|s| s.bg(rgb(p.accent)))
+            .on_click(Self::staged_reply_click(
+                shell.clone(),
+                draft.draft_id.clone(),
+                PostboxViewModel::edit_staged_reply_draft,
+            ))
+            .child("Edit");
+        let send = button("send")
+            .bg(rgb(p.primary))
+            .border_color(rgb(p.primary))
+            .text_color(rgb(p.primary_foreground))
+            .hover(|s| s.opacity(0.9))
+            .on_click(Self::staged_reply_click(
+                shell,
+                draft.draft_id.clone(),
+                PostboxViewModel::send_staged_reply_draft,
+            ))
+            .child("Send reply");
+        let actions = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(label_px))
+                    .text_color(rgb(p.muted_foreground))
+                    .child(hint),
+            )
+            .child(edit)
+            .child(send);
+
+        div()
+            .w_full()
+            .max_w(px(CHAT_COLUMN_MAX_WIDTH_PX))
+            .mx_auto()
+            .px_4()
+            .py_1p5()
+            .flex()
+            .justify_end()
+            .child(
+                div()
+                    .id(SharedString::from(format!("staged-draft-{id}")))
+                    .test_support()
+                    .aria_label(SharedString::from(label))
+                    .w_full()
+                    .max_w(px(STAGED_REPLY_MAX_WIDTH_PX))
+                    .min_w_0()
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .rounded(px(RADIUS_BUBBLE_PX))
+                    .bg(rgb(p.card))
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .child(header)
+                    .child(body)
+                    .child(actions),
+            )
+            .into_any_element()
+    }
+
     fn render_timeline_row(&self, ix: usize, shell: Entity<Self>, window: &Window) -> AnyElement {
         let Some(item) = self.vm.timeline_items().get(ix) else {
             return div().into_any_element();
@@ -4263,6 +4495,7 @@ impl PostboxShell {
             .items_center()
             .gap_2()
             .children(self.render_header_update_pill(p, cx))
+            .children(self.render_header_staged_drafts_pill(p, cx))
             .child(self.render_header_icon_button(
                 p,
                 HeaderButtonSpec {
@@ -4329,6 +4562,43 @@ impl PostboxShell {
             .child(title_group)
             .child(actions)
             .into_any_element()
+    }
+
+    /// `N drafts` in the header, which jumps to the first staged reply in the open chat.
+    fn render_header_staged_drafts_pill(
+        &self,
+        p: &ShadcnPalette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let count = self.vm.staged_reply_count_for_selected_chat();
+        if count == 0 {
+            return None;
+        }
+        Some(
+            div()
+                .id("chat-header-staged-drafts-btn")
+                .test_support()
+                .aria_label("Jump to staged reply")
+                .h(px(26.0))
+                .px_2p5()
+                .flex_shrink_0()
+                .rounded(px(RADIUS_CHIP_PX))
+                .bg(rgb(p.secondary))
+                .border_1()
+                .border_color(rgb(p.border))
+                .text_size(px(TYPE_TIME_PX))
+                .text_color(rgb(p.foreground))
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(p.accent)))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.vm.jump_to_next_staged_reply();
+                    this.sync_after_vm_change(window, cx);
+                }))
+                .child(staged_drafts_label(count))
+                .into_any_element(),
+        )
     }
 
     fn render_thread_panel(&self, p: &ShadcnPalette, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -7323,6 +7593,158 @@ mod desktop_tests {
                 );
             });
         }
+    }
+
+    /// Opens Alice's chat with a later message after `m1` and one reply staged under `m1`.
+    fn open_shell_with_staged_reply(
+        cx: &mut TestAppContext,
+    ) -> (WindowHandle<Root>, Entity<PostboxShell>, String) {
+        let ctx = seeded_launch_ctx();
+        let chat = ChatKey::new(Provider::Whatsapp, "main", "alice@s.whatsapp.net");
+        let mut later = ctx.store.get_message(&chat, "m1").unwrap().unwrap();
+        later.msg_id = "m2".into();
+        later.ts = "2025-01-15T12:01:00Z".into();
+        later.body = "Are you there?".into();
+        ctx.store.upsert_message(&later).unwrap();
+        let (handle, shell) = open_shell_with_ctx(cx, ctx);
+        let draft_id = cx
+            .update_window(handle.into(), |_, window, cx| {
+                shell.update(cx, |this, cx| {
+                    assert!(this.vm.select_chat_key(&chat));
+                    let source = Some("Project Agent".to_owned());
+                    let text = "Friday works for us".to_owned();
+                    let draft = this
+                        .vm
+                        .stage_reply_draft(&chat, Some("m1".into()), source, text)
+                        .unwrap();
+                    this.sync_after_vm_change(window, cx);
+                    draft.draft_id
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        (handle, shell, draft_id)
+    }
+
+    fn click_and_settle(cx: &mut TestAppContext, handle: WindowHandle<Root>, id: String) {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    /// The card and both pills are gone, and nothing is left staged.
+    fn assert_no_staged_reply(
+        cx: &mut TestAppContext,
+        handle: WindowHandle<Root>,
+        shell: &Entity<PostboxShell>,
+        draft_id: &str,
+    ) {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let card = format!("staged-draft-{draft_id}");
+            assert!(window.try_find(card).is_none());
+            assert!(window.try_find("chat-staged-drafts-0").is_none());
+            assert!(window.try_find("chat-header-staged-drafts-btn").is_none());
+            let store = shell.read(cx).vm.store();
+            assert!(store.list_staged_reply_drafts(None).unwrap().is_empty());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn staged_reply_renders_under_its_message_and_send_queues_a_quoted_reply(
+        cx: &mut TestAppContext,
+    ) {
+        let (handle, shell, draft_id) = open_shell_with_staged_reply(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let items = shell.read(cx).vm.timeline_items();
+            let (first, next) = (row_ix(items, "m1"), row_ix(items, "m2"));
+            assert_eq!(next, first + 2, "only the card sits between them");
+            let card = window.find(format!("staged-draft-{draft_id}")).bounds();
+            let above = window.find(format!("msg-bubble-{first}")).bounds();
+            let below = window.find(format!("msg-bubble-{next}")).bounds();
+            assert!(card.top() >= above.bottom() && card.bottom() <= below.top());
+            assert!(window.try_find("chat-staged-drafts-0").is_some());
+            assert!(window.try_find("chat-header-staged-drafts-btn").is_some());
+        })
+        .unwrap();
+
+        click_and_settle(cx, handle, format!("staged-draft-send-{draft_id}"));
+        assert_no_staged_reply(cx, handle, &shell, &draft_id);
+        cx.update(|cx| {
+            let vm = &shell.read(cx).vm;
+            let outbox = vm.store().list_outbox().unwrap();
+            assert_eq!(outbox.len(), 1);
+            assert_eq!(outbox[0].text_body, "Friday works for us");
+            assert_eq!(outbox[0].reply_to_id.as_deref(), Some("m1"));
+            let sent = row_ix(vm.timeline_items(), &outbox[0].client_id);
+            assert_eq!(sent + 1, vm.timeline_items().len());
+            assert_eq!(vm.selected_message_idx(), None);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn editing_a_staged_reply_loads_the_composer_and_sending_removes_it(cx: &mut TestAppContext) {
+        let (handle, shell, draft_id) = open_shell_with_staged_reply(cx);
+        click_and_settle(cx, handle, format!("staged-draft-edit-{draft_id}"));
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                assert_eq!(this.vm.composer_text(), "Friday works for us");
+                assert_eq!(this.vm.reply_to_msg_id(), Some("m1"));
+                assert_eq!(this.vm.staged_reply_count_for_selected_chat(), 1);
+                this.vm.set_composer_text("Friday at noon works");
+                this.sync_after_vm_change(window, cx);
+            });
+        })
+        .unwrap();
+        click_and_settle(cx, handle, "composer-send-btn".to_owned());
+        assert_no_staged_reply(cx, handle, &shell, &draft_id);
+        cx.update(|cx| {
+            let outbox = shell.read(cx).vm.store().list_outbox().unwrap();
+            assert_eq!(outbox.len(), 1);
+            assert_eq!(outbox[0].text_body, "Friday at noon works");
+            assert_eq!(outbox[0].reply_to_id.as_deref(), Some("m1"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn sending_in_another_chat_keeps_the_staged_reply_being_edited(cx: &mut TestAppContext) {
+        let (handle, shell, draft_id) = open_shell_with_staged_reply(cx);
+        click_and_settle(cx, handle, format!("staged-draft-edit-{draft_id}"));
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                let alice = this.vm.selected_chat().unwrap().key.clone();
+                let bob = ChatKey::new(Provider::Slack, "T1", "slack:T1:C-bob");
+                assert!(this.vm.select_chat_key(&bob));
+                this.vm.set_composer_text("Unrelated");
+                assert!(this.vm.submit_composer_message());
+                assert_eq!(this.vm.staged_reply_count_for_chat(&alice), 1);
+
+                assert!(this.vm.select_chat_key(&alice));
+                assert_eq!(this.vm.composer_text(), "Friday works for us");
+                assert!(this.vm.submit_composer_message());
+                assert_eq!(this.vm.staged_reply_count_for_chat(&alice), 0);
+                this.sync_after_vm_change(window, cx);
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn dismissing_a_staged_reply_removes_it_without_sending(cx: &mut TestAppContext) {
+        let (handle, shell, draft_id) = open_shell_with_staged_reply(cx);
+        click_and_settle(cx, handle, "chat-header-staged-drafts-btn".to_owned());
+        click_and_settle(cx, handle, format!("staged-draft-dismiss-{draft_id}"));
+        assert_no_staged_reply(cx, handle, &shell, &draft_id);
+        cx.update(|cx| {
+            let vm = &shell.read(cx).vm;
+            assert!(vm.store().list_outbox().unwrap().is_empty());
+            assert!(vm.composer_text().is_empty());
+        });
     }
 
     #[gpui_kit::test]

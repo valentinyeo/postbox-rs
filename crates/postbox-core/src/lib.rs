@@ -24,6 +24,7 @@ pub use dictation::{
     MIC_PILL_WIDTH_PX, PrepareDictationError, PreparedDictation, dictation_padding,
     prepare_dictation, truncate_mic_name,
 };
+pub use drafts::StagedReplyDraft;
 
 use serde::{Deserialize, Serialize};
 

@@ -1,4 +1,4 @@
-use crate::{Chat, FontScale, Message, Provider, ThemeChoice};
+use crate::{Chat, FontScale, Message, Provider, StagedReplyDraft, ThemeChoice};
 use serde::{Deserialize, Serialize};
 
 pub const CONTROL_PIPE_PREFIX: &str = r"\\.\pipe\postbox-control-";
@@ -55,6 +55,27 @@ pub enum ControlRequest {
     ArchiveMany {
         ids: Vec<String>,
         archived: bool,
+    },
+    /// Stages a reply for the user to send, edit or dismiss. Nothing is sent.
+    DraftReplyAdd {
+        chat: String,
+        provider: Option<Provider>,
+        account: Option<String>,
+        reply_to: Option<String>,
+        source: Option<String>,
+        text: String,
+    },
+    DraftReplyList {
+        chat: Option<String>,
+        provider: Option<Provider>,
+        account: Option<String>,
+    },
+    DraftReplyClear {
+        chat: String,
+        provider: Option<Provider>,
+        account: Option<String>,
+        draft_id: Option<String>,
+        reply_to: Option<String>,
     },
 }
 
@@ -168,6 +189,34 @@ impl MessageSummary {
     }
 }
 
+/// One staged reply as `postboxctl draft-replies` prints it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedReplySummary {
+    pub draft_id: String,
+    pub provider: Provider,
+    pub account: String,
+    pub chat_id: String,
+    pub reply_to_id: Option<String>,
+    pub source: String,
+    pub text: String,
+    pub updated_at: i64,
+}
+
+impl StagedReplySummary {
+    pub fn from_draft(draft: &StagedReplyDraft) -> Self {
+        Self {
+            draft_id: draft.draft_id.clone(),
+            provider: draft.chat.provider,
+            account: draft.chat.account.clone(),
+            chat_id: draft.chat.id.clone(),
+            reply_to_id: draft.reply_to_id.clone(),
+            source: draft.source.clone(),
+            text: draft.text_body.clone(),
+            updated_at: draft.updated_at,
+        }
+    }
+}
+
 /// One JSON line back to `postboxctl`. Exactly one payload field is set.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ControlResponse {
@@ -180,6 +229,8 @@ pub struct ControlResponse {
     pub chats: Option<Vec<ChatSummary>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub messages: Option<Vec<MessageSummary>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drafts: Option<Vec<StagedReplySummary>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -224,6 +275,14 @@ impl ControlResponse {
         }
     }
 
+    pub fn with_drafts(drafts: Vec<StagedReplySummary>) -> Self {
+        Self {
+            ok: true,
+            drafts: Some(drafts),
+            ..Self::default()
+        }
+    }
+
     pub fn error(error: impl Into<String>) -> Self {
         Self {
             ok: false,
@@ -237,6 +296,7 @@ impl ControlResponse {
         self.status.is_some()
             || self.chats.is_some()
             || self.messages.is_some()
+            || self.drafts.is_some()
             || self.message.is_some()
     }
 }
@@ -256,6 +316,9 @@ impl ControlRequest {
             Self::Archive { .. } => "archive",
             Self::Unarchive { .. } => "unarchive",
             Self::ArchiveMany { .. } => "archive-many",
+            Self::DraftReplyAdd { .. } => "draft-reply",
+            Self::DraftReplyList { .. } => "draft-replies",
+            Self::DraftReplyClear { .. } => "draft-reply-clear",
         }
     }
 
@@ -268,10 +331,14 @@ impl ControlRequest {
             | Self::Messages { .. }
             | Self::Archive { .. }
             | Self::Unarchive { .. }
-            | Self::ArchiveMany { .. } => false,
-            Self::Theme { .. } | Self::Font { .. } | Self::View { .. } | Self::Select { .. } => {
-                true
-            }
+            | Self::ArchiveMany { .. }
+            | Self::DraftReplyList { .. } => false,
+            Self::Theme { .. }
+            | Self::Font { .. }
+            | Self::View { .. }
+            | Self::Select { .. }
+            | Self::DraftReplyAdd { .. }
+            | Self::DraftReplyClear { .. } => true,
         }
     }
 }
@@ -505,6 +572,26 @@ mod protocol_tests {
                 ids: vec!["C02".into(), "C03".into()],
                 archived: true,
             },
+            ControlRequest::DraftReplyAdd {
+                chat: "C02".into(),
+                provider: Some(Provider::Slack),
+                account: Some("T01".into()),
+                reply_to: Some("1700.1".into()),
+                source: Some("Project Agent".into()),
+                text: "Friday works.\nSee you then".into(),
+            },
+            ControlRequest::DraftReplyList {
+                chat: None,
+                provider: None,
+                account: None,
+            },
+            ControlRequest::DraftReplyClear {
+                chat: "C02".into(),
+                provider: None,
+                account: None,
+                draft_id: Some("d1".into()),
+                reply_to: None,
+            },
         ];
         for request in requests {
             let line = encode_request(&request);
@@ -561,6 +648,26 @@ mod protocol_tests {
         let decoded = decode_response(&line).unwrap();
         assert_eq!(decoded, response);
         assert!(decoded.has_payload());
+    }
+
+    #[test]
+    fn staged_replies_round_trip_as_a_payload() {
+        let draft = StagedReplyDraft {
+            draft_id: "d1".into(),
+            chat: chat().key,
+            reply_to_id: Some("MSG-1".into()),
+            source: "Project Agent".into(),
+            text_body: "Friday works".into(),
+            created_at: 1,
+            updated_at: 2,
+        };
+        let summary = StagedReplySummary::from_draft(&draft);
+        assert_eq!(summary.chat_id, "491234@s.whatsapp.net");
+        assert_eq!(summary.text, "Friday works");
+        let response = ControlResponse::with_drafts(vec![summary]);
+        assert!(response.has_payload());
+        let decoded = decode_response(&encode_response(&response)).unwrap();
+        assert_eq!(decoded, response);
     }
 
     #[test]

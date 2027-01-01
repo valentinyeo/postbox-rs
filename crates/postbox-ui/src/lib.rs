@@ -66,7 +66,7 @@ pub use theme::{
 pub use timeline::{
     OutboxBadge, ReadTickDisplay, TextSegment, TimelineItem, TimelineOptions, build_timeline_items,
     build_timeline_items_with_options, extract_links, extract_links_and_media, format_time_hm,
-    is_safe_link_target, split_text_and_links,
+    interleave_staged_reply_drafts, is_safe_link_target, split_text_and_links,
 };
 pub use viewmodel::{
     FocusTarget, PostboxLaunchContext, PostboxViewModel, SidebarChatRow, ThreadPanelState,

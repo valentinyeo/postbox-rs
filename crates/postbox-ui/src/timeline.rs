@@ -1,7 +1,8 @@
+use crate::viewmodel::{position_by_msg_id, timeline_row_ix};
 use postbox_core::outbox::{OutboxPhase, OutboxRecord};
 use postbox_core::read::ReceiptCapability;
 use postbox_core::threads::{channel_message_visible, thread_reply_count};
-use postbox_core::{Message, Provider, ReadStatus};
+use postbox_core::{Message, Provider, ReadStatus, StagedReplyDraft};
 use postbox_media::date_label::format_date_label;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -46,6 +47,12 @@ pub enum TimelineItem {
         thread_reply_count: usize,
         outbox_status: Option<OutboxBadge>,
         read_ticks: ReadTickDisplay,
+    },
+    /// A reply an external agent staged, shown under the message it answers.
+    StagedReplyDraft {
+        draft: Box<StagedReplyDraft>,
+        target_sender: Option<String>,
+        target_snippet: Option<String>,
     },
 }
 
@@ -432,6 +439,51 @@ pub fn build_timeline_items_with_options(
     }
 
     items
+}
+
+/// Places each staged reply directly under the message it answers. A draft with no target, or
+/// whose target has no row, goes to the end so no staged reply is ever invisible.
+pub fn interleave_staged_reply_drafts(
+    items: &mut Vec<TimelineItem>,
+    drafts: &[StagedReplyDraft],
+    messages: &[Message],
+) {
+    let mut trailing = Vec::new();
+    for draft in drafts {
+        let target_ix = draft
+            .reply_to_id
+            .as_deref()
+            .and_then(|id| position_by_msg_id(messages, id));
+        let target = target_ix.and_then(|ix| messages.get(ix));
+        let card = TimelineItem::StagedReplyDraft {
+            draft: Box::new(draft.clone()),
+            target_sender: target.map(|msg| msg.sender_name.clone()),
+            target_snippet: target.map(|msg| truncate_reply_quote(&msg.body)),
+        };
+        let Some(row) = target_ix.and_then(|ix| timeline_row_ix(items, ix)) else {
+            trailing.push(card);
+            continue;
+        };
+        if let Some(TimelineItem::MessageRow {
+            grouped_with_next, ..
+        }) = items.get_mut(row)
+        {
+            *grouped_with_next = false;
+        }
+        let mut at = row + 1;
+        while matches!(items.get(at), Some(TimelineItem::StagedReplyDraft { .. })) {
+            at += 1;
+        }
+        // The card splits a sender's run of messages, so the next one starts a new group.
+        if let Some(TimelineItem::MessageRow {
+            grouped_with_prev, ..
+        }) = items.get_mut(at)
+        {
+            *grouped_with_prev = false;
+        }
+        items.insert(at, card);
+    }
+    items.append(&mut trailing);
 }
 
 /// One run of a message body: either plain text or a link the user can click.
@@ -847,6 +899,62 @@ mod tests {
             read_status: ReadStatus::Read,
             deleted: false,
         }
+    }
+
+    fn staged(id: &str, reply_to: Option<&str>) -> StagedReplyDraft {
+        StagedReplyDraft {
+            draft_id: id.into(),
+            chat: msg("1", "u1", false, "2026-11-25T10:00:00Z", "").chat,
+            reply_to_id: reply_to.map(str::to_owned),
+            source: String::new(),
+            text_body: "Draft".into(),
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn staged_replies_sit_under_their_message_and_orphans_go_last() {
+        let messages = [
+            msg("main:1", "u1", false, "2026-11-25T10:00:00Z", "Question"),
+            msg("main:2", "u1", false, "2026-11-25T10:01:00Z", "Still me"),
+        ];
+        let mut items = build_timeline_items(&messages, None, &BTreeSet::new());
+        let drafts = [
+            staged("x", Some("not-loaded")),
+            staged("a", Some("1")),
+            staged("loose", None),
+            staged("b", Some("main:1")),
+            staged("c", Some("main:2")),
+        ];
+        interleave_staged_reply_drafts(&mut items, &drafts, &messages);
+
+        let layout: Vec<&str> = items
+            .iter()
+            .map(|item| match item {
+                TimelineItem::DateDivider { .. } => "date",
+                TimelineItem::MessageRow { message, .. } => message.msg_id.as_str(),
+                TimelineItem::StagedReplyDraft { draft, .. } => draft.draft_id.as_str(),
+            })
+            .collect();
+        assert_eq!(
+            layout,
+            ["date", "main:1", "a", "b", "main:2", "c", "x", "loose"]
+        );
+        for item in &items {
+            if let TimelineItem::MessageRow {
+                grouped_with_prev,
+                grouped_with_next,
+                ..
+            } = item
+            {
+                assert!(!grouped_with_prev && !grouped_with_next);
+            }
+        }
+        assert!(matches!(
+            &items[2],
+            TimelineItem::StagedReplyDraft { target_snippet: Some(text), .. } if text == "Question"
+        ));
     }
 
     #[test]

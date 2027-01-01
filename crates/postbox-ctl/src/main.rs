@@ -26,11 +26,17 @@ commands:
   archive <id>
   unarchive <id>
   archive-many <id...> [--unarchive]
+  draft-reply <chat-id> [--reply-to <msg-id>] [--source <label>] <text...>
+  draft-reply --chat <id> [--reply-to <msg-id>] [--source <label>] --text <text>
+                                  stage a reply in the app; nothing is sent
+  draft-replies [chat-id] [--provider P] [--account A]
+  draft-reply-clear <chat-id> [--id <draft-id>] [--reply-to <msg-id>]
 
 options:
   --pipe <path>                   endpoint override (a named pipe name or a socket path)
   --timeout <ms>                  how long to wait for the app (default 2000)
   --dry-run                       print the request line and send nothing
+  --json                          print the raw JSON response line
 ";
 
 /// Parsed command line.
@@ -41,6 +47,8 @@ pub struct Cli {
     pub request: ControlRequest,
     /// Prints the request line instead of sending it, so the parser is drivable with no app.
     pub dry_run: bool,
+    /// Prints the response as its JSON line instead of the human summary.
+    pub as_json: bool,
 }
 
 /// Parses `argv` (without the program name).
@@ -48,6 +56,7 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
     let mut pipe = None;
     let mut timeout_ms = 2_000u64;
     let mut dry_run = false;
+    let mut as_json = false;
     let mut positional: Vec<String> = Vec::new();
     let mut options = Options::default();
 
@@ -91,7 +100,13 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
                         .map_err(|_| format!("--limit needs a number, got {raw}"))?,
                 );
             }
+            "--chat" => options.chat = Some(text_value(&mut iter, "--chat")?),
+            "--reply-to" => options.reply_to = Some(text_value(&mut iter, "--reply-to")?),
+            "--source" => options.source = Some(text_value(&mut iter, "--source")?),
+            "--text" => options.text = Some(text_value(&mut iter, "--text")?),
+            "--id" => options.id = Some(text_value(&mut iter, "--id")?),
             "--dry-run" => dry_run = true,
+            "--json" => as_json = true,
             "--archived" => options.archived = true,
             "--all" => options.all = true,
             "--unarchive" => options.unarchive = true,
@@ -109,7 +124,14 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
         timeout_ms,
         request,
         dry_run,
+        as_json,
     })
+}
+
+fn text_value(iter: &mut std::slice::Iter<'_, String>, flag: &str) -> Result<String, String> {
+    iter.next()
+        .cloned()
+        .ok_or_else(|| format!("{flag} needs a value"))
 }
 
 /// Switches a command line may set, already validated.
@@ -121,6 +143,26 @@ struct Options {
     archived: bool,
     all: bool,
     unarchive: bool,
+    chat: Option<String>,
+    reply_to: Option<String>,
+    source: Option<String>,
+    text: Option<String>,
+    id: Option<String>,
+}
+
+const DRAFT_REPLY_USAGE: &str = "usage: postboxctl draft-reply <chat-id> [--reply-to <msg-id>] \
+     [--source <label>] <text...>";
+const DRAFT_CLEAR_USAGE: &str =
+    "usage: postboxctl draft-reply-clear <chat-id> [--id <draft-id>] [--reply-to <msg-id>]";
+
+/// The chat a draft command names: `--chat`, else the first positional argument.
+fn take_chat(ids: &mut Vec<String>, options: &Options) -> Option<String> {
+    let chat = match &options.chat {
+        Some(chat) => Some(chat.clone()),
+        None if ids.is_empty() => None,
+        None => Some(ids.remove(0)),
+    };
+    chat.filter(|chat| !chat.trim().is_empty())
 }
 
 fn build_request(positional: &[String], options: &Options) -> Result<ControlRequest, String> {
@@ -207,6 +249,36 @@ fn build_request(positional: &[String], options: &Options) -> Result<ControlRequ
                 archived: !options.unarchive,
             })
         }
+        "draft-reply" => {
+            let chat = take_chat(&mut ids, options).ok_or_else(|| DRAFT_REPLY_USAGE.to_owned())?;
+            let text = options.text.clone().unwrap_or_else(|| ids.join(" "));
+            if text.trim().is_empty() {
+                return Err(format!("draft-reply needs text\n{DRAFT_REPLY_USAGE}"));
+            }
+            Ok(ControlRequest::DraftReplyAdd {
+                chat,
+                provider: options.provider,
+                account: options.account.clone(),
+                reply_to: options.reply_to.clone(),
+                source: options.source.clone(),
+                text,
+            })
+        }
+        "draft-replies" => Ok(ControlRequest::DraftReplyList {
+            chat: take_chat(&mut ids, options),
+            provider: options.provider,
+            account: options.account.clone(),
+        }),
+        "draft-reply-clear" => {
+            let chat = take_chat(&mut ids, options).ok_or_else(|| DRAFT_CLEAR_USAGE.to_owned())?;
+            Ok(ControlRequest::DraftReplyClear {
+                chat,
+                provider: options.provider,
+                account: options.account.clone(),
+                draft_id: options.id.clone(),
+                reply_to: options.reply_to.clone(),
+            })
+        }
         other => Err(format!("unknown command: {other}\n\n{USAGE}")),
     }
 }
@@ -275,6 +347,19 @@ pub fn print_response(response: &ControlResponse, raw: &str, as_json: bool) {
         }
         return;
     }
+    if let Some(drafts) = &response.drafts {
+        for draft in drafts {
+            println!(
+                "{}\t{}\t{}\t{}\t{}",
+                draft.draft_id,
+                draft.chat_id,
+                draft.reply_to_id.as_deref().unwrap_or(""),
+                draft.source,
+                draft.text
+            );
+        }
+        return;
+    }
     if let Some(message) = &response.message {
         println!("{message}");
         return;
@@ -307,7 +392,7 @@ fn main() {
     match send(&transport, &cli.request, cli.timeout_ms) {
         Ok(response) => {
             let line = postbox_core::control::encode_response(&response);
-            print_response(&response, &line, false);
+            print_response(&response, &line, cli.as_json);
             if !response.ok {
                 std::process::exit(1);
             }
@@ -444,6 +529,120 @@ mod tests {
             ControlRequest::ArchiveMany {
                 ids: vec!["a".into()],
                 archived: false,
+            }
+        );
+    }
+
+    #[test]
+    fn draft_reply_takes_flags_or_positional_arguments() {
+        let expected = ControlRequest::DraftReplyAdd {
+            chat: "C02".into(),
+            provider: None,
+            account: None,
+            reply_to: Some("m1".into()),
+            source: Some("Project Agent".into()),
+            text: "Friday works".into(),
+        };
+        let flags = parse_args(&args(&[
+            "draft-reply",
+            "--chat",
+            "C02",
+            "--reply-to",
+            "m1",
+            "--source",
+            "Project Agent",
+            "--text",
+            "Friday works",
+        ]))
+        .unwrap();
+        assert_eq!(flags.request, expected);
+        assert!(!flags.as_json);
+
+        let positional = parse_args(&args(&[
+            "--json",
+            "draft-reply",
+            "C02",
+            "--reply-to",
+            "m1",
+            "--source",
+            "Project Agent",
+            "Friday",
+            "works",
+        ]))
+        .unwrap();
+        assert_eq!(positional.request, expected);
+        assert!(positional.as_json);
+    }
+
+    #[test]
+    fn draft_reply_refuses_a_missing_chat_or_text() {
+        for bad in [
+            &["draft-reply"][..],
+            &["draft-reply", "C02"],
+            &["draft-reply", "C02", "--text", " "],
+            &["draft-reply", "--chat", "", "--text", "hi"],
+            &["draft-reply-clear"],
+        ] {
+            let err = parse_args(&args(bad)).unwrap_err();
+            assert!(err.contains("usage: postboxctl draft-reply"), "{err}");
+        }
+    }
+
+    #[test]
+    fn draft_replies_and_clear_parse_their_filters() {
+        assert_eq!(
+            parse_args(&args(&["draft-replies"])).unwrap().request,
+            ControlRequest::DraftReplyList {
+                chat: None,
+                provider: None,
+                account: None,
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&[
+                "draft-replies",
+                "C02",
+                "--provider",
+                "slack",
+                "--account",
+                "T01"
+            ]))
+            .unwrap()
+            .request,
+            ControlRequest::DraftReplyList {
+                chat: Some("C02".into()),
+                provider: Some(Provider::Slack),
+                account: Some("T01".into()),
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&["draft-reply-clear", "C02", "--id", "d1"]))
+                .unwrap()
+                .request,
+            ControlRequest::DraftReplyClear {
+                chat: "C02".into(),
+                provider: None,
+                account: None,
+                draft_id: Some("d1".into()),
+                reply_to: None,
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&[
+                "draft-reply-clear",
+                "--chat",
+                "C02",
+                "--reply-to",
+                "m1"
+            ]))
+            .unwrap()
+            .request,
+            ControlRequest::DraftReplyClear {
+                chat: "C02".into(),
+                provider: None,
+                account: None,
+                draft_id: None,
+                reply_to: Some("m1".into()),
             }
         );
     }

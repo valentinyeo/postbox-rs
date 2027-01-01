@@ -24,6 +24,7 @@
 //! that serves a plain binary stages the same way on every OS.
 
 use crate::PlatformError;
+use crate::zip::{CTL_ASSET_NAME, extract_entry, find_zip_entry};
 use postbox_core::update::{UpdateAsset, digest_matches};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -284,6 +285,8 @@ pub struct StagedUpdate {
     pub staged_archive: PathBuf,
     /// The extracted replacement executable beside the live one.
     pub pending_exe: PathBuf,
+    /// The extracted `postboxctl.exe`, when the release zip carries one.
+    pub pending_ctl: Option<PathBuf>,
     pub install_dir: PathBuf,
     pub exe_name: String,
 }
@@ -330,6 +333,7 @@ pub fn stage(
         sha256: asset.sha256.clone(),
         staged_archive: staged,
         pending_exe: extracted,
+        pending_ctl: None,
         install_dir: install_dir.to_path_buf(),
         exe_name: exe_name.to_owned(),
     })
@@ -350,13 +354,15 @@ pub fn stage_release(
     exe_name: &str,
 ) -> Result<StagedUpdate, UpdateError> {
     if is_zip_payload(archive_bytes) {
-        stage(
+        let mut staged = stage(
             asset,
             archive_bytes,
             install_dir,
             exe_name,
             &crate::zip::ZipExtractor,
-        )
+        )?;
+        staged.pending_ctl = stage_ctl(archive_bytes, install_dir);
+        Ok(staged)
     } else {
         stage(
             asset,
@@ -366,6 +372,20 @@ pub fn stage_release(
             &PlainFileExtractor,
         )
     }
+}
+
+/// Extracts the bundled `postboxctl.exe` beside the live one. Best effort: the app update must
+/// never fail over its command line tool, so any problem here only means no new tool.
+fn stage_ctl(archive_bytes: &[u8], install_dir: &Path) -> Option<PathBuf> {
+    let pending = pending_exe_path(install_dir, CTL_ASSET_NAME);
+    let _ = std::fs::remove_file(&pending);
+    let entry = find_zip_entry(archive_bytes, CTL_ASSET_NAME)?;
+    let payload = extract_entry(archive_bytes, &entry).ok()?;
+    if std::fs::write(&pending, payload).is_err() {
+        let _ = std::fs::remove_file(&pending);
+        return None;
+    }
+    Some(pending)
 }
 
 /// `true` when the download is a zip, so it must go through the zip reader.
@@ -378,6 +398,9 @@ fn is_zip_payload(archive_bytes: &[u8]) -> bool {
 pub fn discard(staged: &StagedUpdate) {
     let _ = std::fs::remove_file(&staged.staged_archive);
     let _ = std::fs::remove_file(&staged.pending_exe);
+    if let Some(pending_ctl) = &staged.pending_ctl {
+        let _ = std::fs::remove_file(pending_ctl);
+    }
 }
 
 /// Deletes the files of a superseded staged release, skipping any path the new release now
@@ -386,8 +409,12 @@ pub fn discard(staged: &StagedUpdate) {
 /// Both releases usually live at the same names beside the install directory, and the newer
 /// one has already overwritten them, so removing by name would delete the fresh download.
 pub fn discard_replaced(previous: &StagedUpdate, current: &StagedUpdate) {
-    for path in [&previous.staged_archive, &previous.pending_exe] {
-        if path == &current.staged_archive || path == &current.pending_exe {
+    let previous_paths = [&previous.staged_archive, &previous.pending_exe];
+    for path in previous_paths.into_iter().chain(&previous.pending_ctl) {
+        if path == &current.staged_archive
+            || path == &current.pending_exe
+            || Some(path) == current.pending_ctl.as_ref()
+        {
             continue;
         }
         let _ = std::fs::remove_file(path);
@@ -417,6 +444,14 @@ pub fn commit(
     }
 
     swap_with_rollback(replacer, &staged.pending_exe, &live, &backup)?;
+
+    // A `postboxctl.exe` that is running right now keeps its old build until the next update.
+    if let Some(pending_ctl) = &staged.pending_ctl {
+        let live_ctl = staged.install_dir.join(CTL_ASSET_NAME);
+        if replacer.replace(pending_ctl, &live_ctl).is_err() {
+            let _ = std::fs::remove_file(pending_ctl);
+        }
+    }
 
     let _ = std::fs::remove_file(&staged.staged_archive);
 
@@ -1062,45 +1097,98 @@ mod tests {
 
     /// A one-entry stored zip, so this module needs no archive builder from the zip tests.
     fn stored_zip(name: &str, payload: &[u8]) -> Vec<u8> {
-        let crc = crc32fast::hash(payload);
+        stored_zip_of(&[(name, payload)])
+    }
+
+    fn stored_zip_of(files: &[(&str, &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
-        out.extend_from_slice(&0u16.to_le_bytes()); // flags: sizes are in the header
-        out.extend_from_slice(&0u16.to_le_bytes()); // method: stored
-        out.extend_from_slice(&[0u8; 4]); // time, date
-        out.extend_from_slice(&crc.to_le_bytes());
-        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(name.as_bytes());
-        out.extend_from_slice(payload);
+        let mut central = Vec::new();
+        for (name, payload) in files {
+            let crc = crc32fast::hash(payload);
+            let local_offset = out.len() as u32;
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&0u16.to_le_bytes()); // flags: sizes are in the header
+            out.extend_from_slice(&0u16.to_le_bytes()); // method: stored
+            out.extend_from_slice(&[0u8; 4]); // time, date
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(payload);
+
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&[0u8; 4]);
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&[0u8; 12]);
+            central.extend_from_slice(&local_offset.to_le_bytes());
+            central.extend_from_slice(name.as_bytes());
+        }
 
         let central_offset = out.len();
-        out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-        out.extend_from_slice(&20u16.to_le_bytes());
-        out.extend_from_slice(&20u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&[0u8; 4]);
-        out.extend_from_slice(&crc.to_le_bytes());
-        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        out.extend_from_slice(&[0u8; 12]);
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(name.as_bytes());
-
-        let central_size = out.len() - central_offset;
+        out.extend_from_slice(&central);
         out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
         out.extend_from_slice(&[0u8; 4]);
-        out.extend_from_slice(&1u16.to_le_bytes());
-        out.extend_from_slice(&1u16.to_le_bytes());
-        out.extend_from_slice(&(central_size as u32).to_le_bytes());
+        out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(central.len() as u32).to_le_bytes());
         out.extend_from_slice(&(central_offset as u32).to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out
+    }
+
+    #[test]
+    fn a_release_zip_updates_postboxctl_only_when_it_carries_one() {
+        for with_ctl in [true, false] {
+            let dir = temp_dir(&format!("ctl-{with_ctl}"));
+            std::fs::write(dir.join("postbox.exe"), b"old app").unwrap();
+            std::fs::write(dir.join("postboxctl.exe"), b"old ctl").unwrap();
+            let mut files = vec![("postbox.exe", b"new app".as_slice())];
+            if with_ctl {
+                files.push(("postboxctl.exe", b"new ctl"));
+            }
+            let archive = stored_zip_of(&files);
+            let asset = asset_for(&archive);
+
+            let staged = stage_release(&asset, &archive, &dir, "postbox.exe").unwrap();
+            assert_eq!(staged.pending_ctl.is_some(), with_ctl);
+            let live_ctl = || std::fs::read(dir.join("postboxctl.exe")).unwrap();
+            assert_eq!(live_ctl(), b"old ctl", "staging leaves the live tool alone");
+
+            commit(&staged, &NativeReplacer).unwrap();
+            assert_eq!(std::fs::read(dir.join("postbox.exe")).unwrap(), b"new app");
+            let expected: &[u8] = if with_ctl { b"new ctl" } else { b"old ctl" };
+            assert_eq!(live_ctl(), expected);
+            assert!(!pending_exe_path(&dir, "postboxctl.exe").exists());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_busy_postboxctl_never_fails_the_app_update() {
+        let dir = temp_dir("ctlbusy");
+        std::fs::write(dir.join("postbox.exe"), b"old app").unwrap();
+        let archive = stored_zip_of(&[("postbox.exe", b"new app"), ("postboxctl.exe", b"ctl")]);
+        let asset = asset_for(&archive);
+        let staged = stage_release(&asset, &archive, &dir, "postbox.exe").unwrap();
+        // Moves: the live app aside, the new app in, then the tool, which fails.
+        let replacer = FailingReplacer::new(&[3]);
+
+        commit(&staged, &replacer).expect("the app update still succeeds");
+
+        assert_eq!(std::fs::read(dir.join("postbox.exe")).unwrap(), b"new app");
+        assert!(!dir.join("postboxctl.exe").exists());
+        assert!(!pending_exe_path(&dir, "postboxctl.exe").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

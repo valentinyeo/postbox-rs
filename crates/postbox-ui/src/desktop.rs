@@ -30,13 +30,13 @@ use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerStat
 use gpui_kit::component::{IndexPath, Theme, ThemeMode, VirtualListScrollHandle, v_virtual_list};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Action as GpuiAction, AnyElement, App, AppContext as _, AsyncWindowContext, ClickEvent, Context,
-    Entity, ExternalPaths, FocusHandle, Focusable, Hsla, InteractiveElement as _, IntoElement,
-    KeyBinding, KeyBindingContextPredicate, KeyDownEvent, Keystroke, Modifiers,
+    Action as GpuiAction, AnyElement, App, AppContext as _, AsyncWindowContext, ClickEvent,
+    Context, Entity, ExternalPaths, FocusHandle, Focusable, Hsla, InteractiveElement as _,
+    IntoElement, KeyBinding, KeyBindingContextPredicate, KeyDownEvent, Keystroke, Modifiers,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, ObjectFit, ParentElement as _, Pixels,
-    Point, Render, ScrollStrategy, SharedString, Size, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, Subscription, Task, TitlebarOptions, WeakEntity, Window, WindowOptions, div,
-    hsla, img, px, rgb, size,
+    Point, Render, ScrollStrategy, SharedString, Size, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, Subscription, Task, TitlebarOptions, WeakEntity, Window,
+    WindowOptions, div, hsla, img, px, rgb, size,
 };
 use postbox_core::threads::replies_line;
 use postbox_core::{ChatKey, FontScale, Provider, StagedReplyDraft, ThemeChoice};

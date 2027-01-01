@@ -347,6 +347,8 @@ pub struct PostboxViewModel {
     staged_reply_seq: u64,
     /// The staged reply loaded into its chat's composer by Edit.
     editing_staged_reply_id: Option<String>,
+    /// Last staged reply id jumped to from the header pill, so repeated clicks cycle cleanly.
+    staged_reply_jump_cursor: Option<String>,
 
     pub(crate) messages: Vec<Message>,
     /// Parents of loaded replies that sit outside the loaded history, by the reply's quoted id.
@@ -492,6 +494,7 @@ impl PostboxViewModel {
             staged_reply_revision: 0,
             staged_reply_seq: 0,
             editing_staged_reply_id: None,
+            staged_reply_jump_cursor: None,
             messages: Vec::new(),
             quoted_messages: HashMap::new(),
             loaded_message_limit: MAX_MESSAGES_QUERY,
@@ -3109,17 +3112,42 @@ impl PostboxViewModel {
         self.remove_staged_reply(draft_id)
     }
 
-    /// Scrolls to the first staged reply in the open chat.
+    pub fn dismiss_all_staged_reply_drafts_for_selected_chat(&mut self) -> usize {
+        let Some(chat) = self.selected_chat().map(|c| c.key.clone()) else {
+            return 0;
+        };
+        let removed = self.clear_staged_reply_drafts(&chat, None, None);
+        if removed > 0 {
+            self.staged_reply_jump_cursor = None;
+        }
+        removed
+    }
+
+    /// Cycles through staged replies in the open chat from oldest to newest.
     pub fn jump_to_next_staged_reply(&mut self) -> bool {
-        let row = self
+        let rows: Vec<(usize, String)> = self
             .timeline_items
             .iter()
-            .position(|item| matches!(item, TimelineItem::StagedReplyDraft { .. }));
-        if row.is_some() {
-            self.scroll_to_latest_pending = false;
-            self.scroll_to_timeline_index_pending = row;
+            .enumerate()
+            .filter_map(|(ix, item)| match item {
+                TimelineItem::StagedReplyDraft { draft, .. } => Some((ix, draft.draft_id.clone())),
+                _ => None,
+            })
+            .collect();
+        if rows.is_empty() {
+            self.staged_reply_jump_cursor = None;
+            return false;
         }
-        row.is_some()
+        let next_pos = self
+            .staged_reply_jump_cursor
+            .as_deref()
+            .and_then(|last| rows.iter().position(|(_, id)| id == last))
+            .map_or(0, |pos| (pos + 1) % rows.len());
+        let (row, ref id) = rows[next_pos];
+        self.staged_reply_jump_cursor = Some(id.clone());
+        self.scroll_to_latest_pending = false;
+        self.scroll_to_timeline_index_pending = Some(row);
+        true
     }
 
     fn staged_reply(&self, draft_id: &str) -> Option<&StagedReplyDraft> {

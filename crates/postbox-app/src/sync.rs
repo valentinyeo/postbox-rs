@@ -7042,7 +7042,7 @@ mod tests {
 
         engine.sync_chats(true).await.unwrap();
         finish_message_and_chat_fetches(&mut engine).await;
-        engine.fetch_chat_messages(&paul, 50, None).await.unwrap();
+        engine.spawn_chat_messages_fetch(&paul, 50, None, false);
         finish_message_and_chat_fetches(&mut engine).await;
 
         let rs = engine.store.load_read_state().unwrap();

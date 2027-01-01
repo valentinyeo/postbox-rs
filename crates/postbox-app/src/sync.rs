@@ -7020,6 +7020,7 @@ mod tests {
             .unwrap();
 
         let state = Arc::new(Mutex::new(MockState {
+            chats_archived: "[]".to_owned(),
             chats_inbox: r#"[
                 {"jid":"signal:paul","provider":"signal","account":"signal","name":"Paul Pesce","last_message_ts":"2026-12-31T17:36:02.576Z","unread":true,"unread_count":2,"archived":false}
             ]"#

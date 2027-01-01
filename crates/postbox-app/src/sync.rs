@@ -7005,7 +7005,7 @@ mod tests {
     #[tokio::test]
     async fn own_reaction_after_read_watermark_does_not_resurface_signal_unread() {
         let paul = ChatKey::new(Provider::Signal, "signal", "signal:paul");
-        let mut store = Store::open_in_memory().unwrap();
+        let store = Store::open_in_memory().unwrap();
         let msg_ts = unix_seconds("2026-12-31T17:34:55.1Z").unwrap();
         let react_ts = unix_seconds("2026-12-31T17:36:02.576Z").unwrap();
         store

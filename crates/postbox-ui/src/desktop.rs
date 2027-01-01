@@ -3959,11 +3959,10 @@ impl PostboxShell {
             .rounded(px(RADIUS_CHIP_PX))
             .text_color(rgb(p.muted_foreground))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(p.accent)))
+            .hover(|s| s.bg(rgb(p.accent)).text_color(rgb(p.foreground)))
             .flex()
             .items_center()
             .justify_center()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(Self::staged_reply_click(
                 shell.clone(),
                 draft.draft_id.clone(),
@@ -4022,8 +4021,18 @@ impl PostboxShell {
                 .text_size(px(time_px))
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                 .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         };
+        let dismiss_btn = button("dismiss-btn")
+            .bg(rgb(p.secondary))
+            .border_color(rgb(p.border))
+            .text_color(rgb(p.muted_foreground))
+            .hover(|s| s.bg(rgb(p.accent)).text_color(rgb(p.foreground)))
+            .on_click(Self::staged_reply_click(
+                shell.clone(),
+                draft.draft_id.clone(),
+                PostboxViewModel::dismiss_staged_reply_draft,
+            ))
+            .child("Dismiss");
         let edit = button("edit")
             .bg(rgb(p.secondary))
             .border_color(rgb(p.border))
@@ -4060,6 +4069,7 @@ impl PostboxShell {
                     .text_color(rgb(p.muted_foreground))
                     .child(hint),
             )
+            .child(dismiss_btn)
             .child(edit)
             .child(send);
 
@@ -4576,27 +4586,59 @@ impl PostboxShell {
         }
         Some(
             div()
-                .id("chat-header-staged-drafts-btn")
-                .test_support()
-                .aria_label("Jump to staged reply")
-                .h(px(26.0))
-                .px_2p5()
-                .flex_shrink_0()
-                .rounded(px(RADIUS_CHIP_PX))
-                .bg(rgb(p.secondary))
-                .border_1()
-                .border_color(rgb(p.border))
-                .text_size(px(TYPE_TIME_PX))
-                .text_color(rgb(p.foreground))
                 .flex()
                 .items_center()
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(p.accent)))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.vm.jump_to_next_staged_reply();
-                    this.sync_after_vm_change(window, cx);
-                }))
-                .child(staged_drafts_label(count))
+                .gap_1()
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .id("chat-header-staged-drafts-btn")
+                        .test_support()
+                        .aria_label("Jump to staged reply")
+                        .h(px(26.0))
+                        .px_2p5()
+                        .flex_shrink_0()
+                        .rounded(px(RADIUS_CHIP_PX))
+                        .bg(rgb(p.secondary))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .text_size(px(TYPE_TIME_PX))
+                        .text_color(rgb(p.foreground))
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(p.accent)))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.vm.jump_to_next_staged_reply();
+                            this.sync_after_vm_change(window, cx);
+                        }))
+                        .child(staged_drafts_label(count)),
+                )
+                .child(
+                    div()
+                        .id("chat-header-staged-drafts-dismiss-all-btn")
+                        .test_support()
+                        .aria_label("Dismiss all staged replies")
+                        .h(px(26.0))
+                        .px_2()
+                        .flex_shrink_0()
+                        .rounded(px(RADIUS_CHIP_PX))
+                        .bg(rgb(p.secondary))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .text_size(px(TYPE_TIME_PX))
+                        .text_color(rgb(p.muted_foreground))
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(p.accent)).text_color(rgb(p.foreground)))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if this.vm.dismiss_all_staged_reply_drafts_for_selected_chat() > 0 {
+                                this.sync_after_vm_change(window, cx);
+                            }
+                        }))
+                        .child("Dismiss all"),
+                )
                 .into_any_element(),
         )
     }
@@ -7728,13 +7770,61 @@ mod desktop_tests {
     #[gpui_kit::test]
     fn dismissing_a_staged_reply_removes_it_without_sending(cx: &mut TestAppContext) {
         let (handle, shell, draft_id) = open_shell_with_staged_reply(cx);
-        click_and_settle(cx, handle, "chat-header-staged-drafts-btn".to_owned());
+        click_and_settle(cx, handle, "chat-header-staged-drafts-btn");
         click_and_settle(cx, handle, format!("staged-draft-dismiss-{draft_id}"));
         assert_no_staged_reply(cx, handle, &shell, &draft_id);
         cx.update(|cx| {
             let vm = &shell.read(cx).vm;
             assert!(vm.store().list_outbox().unwrap().is_empty());
             assert!(vm.composer_text().is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn dismiss_button_and_dismiss_all_header_clear_staged_replies(cx: &mut TestAppContext) {
+        let (handle, shell, first_id) = open_shell_with_staged_reply(cx);
+        let second_id = cx
+            .update_window(handle.into(), |_, window, cx| {
+                shell.update(cx, |this, cx| {
+                    let chat = this.vm.selected_chat().unwrap().key.clone();
+                    let draft = this
+                        .vm
+                        .stage_reply_draft(
+                            &chat,
+                            Some("m2".into()),
+                            Some("Project Agent".into()),
+                            "Yes, still here".into(),
+                        )
+                        .unwrap();
+                    this.sync_after_vm_change(window, cx);
+                    draft.draft_id
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        // Dismiss the first card with the labeled action-bar Dismiss button.
+        click_and_settle(cx, handle, format!("staged-draft-dismiss-btn-{first_id}"));
+        cx.update(|cx| {
+            assert_eq!(shell.read(cx).vm.staged_reply_count_for_selected_chat(), 1);
+        });
+
+        // Stage one more and wipe every remaining draft in one click via Dismiss all.
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |this, cx| {
+                let chat = this.vm.selected_chat().unwrap().key.clone();
+                this.vm
+                    .stage_reply_draft(&chat, None, Some("Project Agent".into()), "Extra".into())
+                    .unwrap();
+                this.sync_after_vm_change(window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        click_and_settle(cx, handle, "chat-header-staged-drafts-dismiss-all-btn");
+        assert_no_staged_reply(cx, handle, &shell, &second_id);
+        cx.update(|cx| {
+            assert!(shell.read(cx).vm.store().list_outbox().unwrap().is_empty());
         });
     }
 

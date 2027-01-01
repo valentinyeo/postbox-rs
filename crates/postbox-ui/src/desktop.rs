@@ -16173,7 +16173,7 @@ mod desktop_tests {
                 TimelineItem::DateDivider { date_label } => date_label.clone(),
                 other => panic!("expected a date divider, got {other:?}"),
             };
-            assert!(!label.contains("20"), "{label} still looks like an ISO day");
+            assert!(!label.contains('-'), "{label} still looks like an ISO day");
             assert!(label.contains("Nov 2"), "{label}");
             assert!(window.try_find("msg-date-0").is_some());
 
